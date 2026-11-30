@@ -64,6 +64,9 @@ It can be adapted to other tasks by modifying a few parameter settings.
 - `--algorithm` includes options [ppo, mappo], ppo for SingleControl and SingleCombat, mappo for MultipleCombat
 
 The description of parameter setting refers to `config.py`.
+
+训练默认使用 CPU。在 `scripts/` 中可用 `USE_CUDA=1 CUDA_VISIBLE_DEVICES=0 sh train_heading.sh` 启用 GPU。直接运行 Python 训练入口时可传 `--cuda`，使用 Agent 时可勾选 `CUDA`。
+
 Note that we set parameters `--use-selfplay --selfplay-algorithm --n-choose-opponents --use-eval --n-eval-rollout-threads --eval-interval --eval-episodes` in selfplay-setting training. `--use-prior` is only set true for shoot missile tasks.
 训练默认使用 SwanLab 离线记录。实验按环境建项目、按场景分组，指标使用累计环境步数作为横轴。需要实时上传时，可传 `--swanlab-mode online`，通过 `SWANLAB_MODE=online` 启动 Shell 脚本，或在 Agent 里选择 `online`。在线模式从仓库根目录的 `.env` 或进程环境读取 `SWANLAB_API_KEY`。传入 `--swanlab-mode disabled` 可关闭 SwanLab。
 

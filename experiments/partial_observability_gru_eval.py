@@ -15,9 +15,11 @@ Actor B 始终接收完整观测，双方每回合按各自的编码器正常维
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import importlib.util
 import json
+import math
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass, replace
@@ -55,7 +57,7 @@ ACTOR_B_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 EVAL_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 
 # 基本评估参数。
-NUM_EPISODES_PER_CONDITION = 100
+NUM_EPISODES_PER_CONDITION = 500
 ENV_SEED = 20260716
 SENSOR_SEED = 31001
 BOOTSTRAP_SEED = 41001
@@ -63,6 +65,7 @@ DEVICE = "auto"                                  # auto / cpu / cuda:0
 DETERMINISTIC = True
 SWAP_ACTOR_ORDER = True                          # 奇偶回合交换双方物理阵营
 STRICT_WINNER = True                             # 超时双方存活时记为平局，不用训练奖励判胜
+USE_ARTILLERY: Optional[bool] = None             # None 沿用场景 YAML；True/False 强制开/关火炮
 
 # 随机初始态。fixed 使用 YAML 初始态；random 每局重新采样。
 INITIAL_STATE_MODE = "random"                    # fixed / random
@@ -72,10 +75,10 @@ RANDOM_INITIAL_STATE_CONFIG = {
     "distance_m": [4576.0, 6576.0],
     "center_north_m": [-1500.0, 1500.0],
     "center_east_m": [-1500.0, 1500.0],
-    "altitude_ft": [16000.0, 26000.0],
-    "altitude_difference_ft": [-3000.0, 3000.0],
+    "altitude_ft": [18000.0, 26000.0],
+    "altitude_difference_ft": [-2000.0, 2000.0],
     "speed_fps": [650.0, 950.0],
-    "heading_mode": "mixed",                   # mixed/head_on/tail_chase/crossing/random
+    "heading_mode": "mixed",                   # mixed(40% head_on/40% crossing/20% random)/head_on/tail_chase/crossing/random
     "heading_noise_deg": 20.0,
 }
 
@@ -121,7 +124,10 @@ SAVE_ACMI = True
 ACMI_EPISODES = {0}                              # 每个实验组保存哪些回合的轨迹
 SAVE_PLOTS = True
 PLOT_DPI = 180
-REWARD_MOVING_AVERAGE_WINDOW = 10                # 单局奖励曲线的滑动平均窗口
+REWARD_SMOOTH_METHODS = ("moving_average", "gaussian", "none")
+REWARD_SMOOTH_METHOD = "moving_average"          # 单局奖励曲线平滑方式：moving_average / gaussian / none
+REWARD_MOVING_AVERAGE_WINDOW = 20                # 平滑窗口局数；高斯未显式指定 sigma 时按 window / 3 联动
+REWARD_GAUSSIAN_SIGMA: Optional[float] = None    # 可选覆盖高斯平滑标准差；None 时按 window / 3 自动推导
 BOOTSTRAP_SAMPLES = 2000
 SUPPRESS_POLICY_DEBUG_PRINT = True
 
@@ -839,6 +845,12 @@ def summarize_condition(
         "actor_a_crash_rate": float(
             np.mean([row["actor_a_status"] == "crash" for row in rows])
         ),
+        "actor_a_shotdown_rate": float(
+            np.mean([row["actor_a_status"] == "shotdown" for row in rows])
+        ),
+        "actor_b_shotdown_rate": float(
+            np.mean([row["actor_b_status"] == "shotdown" for row in rows])
+        ),
         "actor_a_avg_reward": float(np.mean(values("actor_a_reward"))),
         "mean_reward_margin": float(np.mean(values("reward_margin"))),
         "advantage_window_occupancy": adv_mean,
@@ -979,19 +991,120 @@ def trailing_moving_average(values: Sequence[float], window: int) -> np.ndarray:
     return result
 
 
+def resolve_gaussian_sigma(window: int, sigma: Optional[float] = None) -> float:
+    """确定高斯平滑实际生效的标准差；未显式指定时按 window / 3 联动。"""
+    if sigma is not None:
+        value = float(sigma)
+        if not np.isfinite(value) or value <= 0.0:
+            raise ValueError("高斯平滑标准差 sigma 必须为正数。")
+        return value
+    if window <= 0:
+        raise ValueError("平滑窗口必须为正整数。")
+    if window == 1:
+        return 0.0
+    return window / 3.0
+
+
+def gaussian_smooth_1d(values: Sequence[float], sigma: float) -> np.ndarray:
+    """双侧中心对称一维高斯平滑，首尾采用有效核权重重归一化以避免边界塌陷。"""
+    if not np.isfinite(sigma) or sigma < 0.0:
+        raise ValueError("高斯平滑标准差不能为负数且必须有限。")
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 1:
+        raise ValueError("高斯平滑输入必须是一维序列。")
+    if array.size <= 1 or sigma == 0.0:
+        return array.copy()
+
+    radius = min(array.size - 1, max(1, int(math.ceil(3.0 * sigma))))
+    offsets = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (offsets / sigma) ** 2)
+    n = array.size
+    numerator = np.convolve(array, kernel, mode="full")[radius : radius + n]
+    denominator = np.convolve(np.ones_like(array), kernel, mode="full")[radius : radius + n]
+    return numerator / denominator
+
+
+def format_sigma_label(sigma: float) -> str:
+    """格式化图注中的高斯标准差数值。"""
+    return f"{sigma:.2f}".rstrip("0").rstrip(".")
+
+
+def smooth_reward_series(
+    values: Sequence[float],
+    *,
+    method: str = REWARD_SMOOTH_METHOD,
+    window: int = REWARD_MOVING_AVERAGE_WINDOW,
+    sigma: Optional[float] = REWARD_GAUSSIAN_SIGMA,
+) -> Tuple[np.ndarray, Optional[str]]:
+    """按指定方式平滑奖励序列，返回 (曲线数组, 平滑说明；未平滑时说明为 None)。"""
+    if method not in REWARD_SMOOTH_METHODS:
+        raise ValueError(f"不支持的平滑方式: {method}，可选 {', '.join(REWARD_SMOOTH_METHODS)}")
+    if window <= 0:
+        raise ValueError("平滑窗口必须为正整数。")
+    if sigma is not None and (not np.isfinite(sigma) or sigma <= 0.0):
+        raise ValueError("高斯平滑标准差 sigma 必须为正数。")
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 1:
+        raise ValueError("平滑输入必须是一维序列。")
+
+    if method == "none":
+        return array.copy(), None
+    if method == "moving_average":
+        if window == 1:
+            return array.copy(), None
+        return trailing_moving_average(array, window), f"{window} 局滑动平均"
+
+    effective_sigma = resolve_gaussian_sigma(window, sigma)
+    if effective_sigma == 0.0:
+        return array.copy(), None
+    return (
+        gaussian_smooth_1d(array, effective_sigma),
+        f"高斯平滑 σ={format_sigma_label(effective_sigma)}",
+    )
+
+
+def smoothed_figure_filename(filename: str) -> str:
+    """根据原图文件名生成单独平滑奖励图的文件名（追加 _smoothed 后缀）。"""
+    target = Path(filename)
+    suffix = target.suffix or ".png"
+    return str(target.with_name(f"{target.stem}_smoothed{suffix}"))
+
+
+def fit_axis_to_series(axis: Any, series_list: Sequence[np.ndarray], margin: float = 0.08) -> None:
+    """按当前子图内所有平滑曲线的上下界独立适配纵轴，放大算法间差异。"""
+    valid = [arr[np.isfinite(arr)] for arr in series_list if arr.size > 0]
+    valid = [arr for arr in valid if arr.size > 0]
+    if not valid:
+        return
+    y_min = float(min(np.min(arr) for arr in valid))
+    y_max = float(max(np.max(arr) for arr in valid))
+    span = y_max - y_min
+    pad = span * margin if span > 0.0 else max(1.0, abs(y_max) * 0.05)
+    axis.set_ylim(y_min - pad, y_max + pad)
+
+
 def plot_episode_reward_curves(
-    rows: List[Dict[str, object]], output_dir: Path
+    rows: List[Dict[str, object]],
+    output_dir: Path,
+    *,
+    smooth_method: Optional[str] = None,
+    reward_window: Optional[int] = None,
+    reward_sigma: Optional[float] = None,
 ) -> List[Path]:
-    """绘制各退化档位的 Actor A 单局奖励及其滑动平均。"""
+    """绘制各退化档位的 Actor A 单局奖励原图（原始+平滑）及单独纵轴适配的平滑图。"""
     plt = load_pyplot()
     if plt is None:
         return []
 
+    active_method = REWARD_SMOOTH_METHOD if smooth_method is None else smooth_method
+    active_window = REWARD_MOVING_AVERAGE_WINDOW if reward_window is None else reward_window
+    active_sigma = REWARD_GAUSSIAN_SIGMA if reward_sigma is None else reward_sigma
     plot_dir = output_dir / "plots"
     plot_dir.mkdir(parents=True, exist_ok=True)
-    figure, axis = plt.subplots(figsize=(12, 5))
     condition_ids = dict.fromkeys(str(row["condition_id"]) for row in rows)
     colors = plt.get_cmap("tab10").colors
+    smooth_desc: Optional[str] = None
+    prepared: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray, Any]] = []
 
     for color_index, condition_id in enumerate(condition_ids):
         condition_rows = sorted(
@@ -1000,25 +1113,53 @@ def plot_episode_reward_curves(
         )
         episodes = np.asarray([int(row["episode"]) + 1 for row in condition_rows], dtype=np.int64)
         rewards = np.asarray([float(row["actor_a_reward"]) for row in condition_rows], dtype=np.float64)
-        smoothed = trailing_moving_average(rewards, REWARD_MOVING_AVERAGE_WINDOW)
-        color = colors[color_index % len(colors)]
-        axis.plot(episodes, rewards, color=color, alpha=0.22, linewidth=0.9)
-        axis.plot(episodes, smoothed, color=color, linewidth=2.0, label=condition_id)
+        smoothed, smooth_desc = smooth_reward_series(
+            rewards, method=active_method, window=active_window, sigma=active_sigma,
+        )
+        prepared.append((condition_id, episodes, rewards, smoothed, colors[color_index % len(colors)]))
 
+    figure, axis = plt.subplots(figsize=(12, 5))
+    for condition_id, episodes, rewards, smoothed, color in prepared:
+        if smooth_desc is not None:
+            axis.plot(episodes, rewards, color=color, alpha=0.22, linewidth=0.9)
+        axis.plot(
+            episodes, smoothed, color=color, linewidth=2.0,
+            marker="o" if episodes.size == 1 else None, label=condition_id,
+        )
     axis.set_xlabel("测试局数")
     axis.set_ylabel("Actor A 单局累计奖励")
     axis.grid(alpha=0.25)
     axis.legend()
-
-    figure.suptitle(
-        "Actor A 单局奖励曲线"
-        f"（细线=单局奖励，粗线={REWARD_MOVING_AVERAGE_WINDOW}局滑动平均）"
-    )
+    title = "Actor A 单局奖励曲线"
+    if smooth_desc is not None:
+        title += f"（细线=单局奖励，粗线={smooth_desc}）"
+    figure.suptitle(title)
     figure.tight_layout()
     path = plot_dir / "episode_reward_curves.png"
     figure.savefig(path, dpi=PLOT_DPI, bbox_inches="tight")
     plt.close(figure)
-    return [path]
+    saved_paths = [path]
+
+    if smooth_desc is not None and prepared:
+        s_fig, s_axis = plt.subplots(figsize=(12, 5))
+        for condition_id, episodes, _, smoothed, color in prepared:
+            s_axis.plot(
+                episodes, smoothed, color=color, linewidth=2.0,
+                marker="o" if episodes.size == 1 else None, label=condition_id,
+            )
+        fit_axis_to_series(s_axis, [item[3] for item in prepared])
+        s_axis.set_xlabel(f"测试局数（{smooth_desc}，纵轴自适应）")
+        s_axis.set_ylabel("Actor A 平滑累计奖励")
+        s_axis.grid(alpha=0.25)
+        s_axis.legend()
+        s_fig.suptitle(f"Actor A 单局平滑奖励曲线（{smooth_desc}）")
+        s_fig.tight_layout()
+        s_path = plot_dir / smoothed_figure_filename("episode_reward_curves.png")
+        s_fig.savefig(s_path, dpi=PLOT_DPI, bbox_inches="tight")
+        plt.close(s_fig)
+        saved_paths.append(s_path)
+
+    return saved_paths
 
 
 def episode_reward_series(rows: Sequence[Dict[str, Any]]) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
@@ -1043,8 +1184,16 @@ def plot_model_reward_comparison(
     rows_by_model: Dict[str, List[Dict[str, Any]]],
     baseline_rows: List[Dict[str, Any]] | None,
     output_dir: Path,
+    *,
+    smooth_method: Optional[str] = None,
+    reward_window: Optional[int] = None,
+    reward_sigma: Optional[float] = None,
+    filename: str = "model_reward_curves_by_condition.png",
 ) -> Path | None:
     """每个档位一张子图，所有子图共用干净 A 的 E0 奖励作为基线。"""
+    active_method = REWARD_SMOOTH_METHOD if smooth_method is None else smooth_method
+    active_window = REWARD_MOVING_AVERAGE_WINDOW if reward_window is None else reward_window
+    active_sigma = REWARD_GAUSSIAN_SIGMA if reward_sigma is None else reward_sigma
     series_by_model = {name: episode_reward_series(rows) for name, rows in rows_by_model.items()}
     reference = next(iter(series_by_model.values()), {})
     if not reference:
@@ -1066,45 +1215,121 @@ def plot_model_reward_comparison(
         return None
     ncols = min(len(reference), 3)
     nrows = (len(reference) + ncols - 1) // ncols
-    figure, axes = plt.subplots(
-        nrows, ncols, figsize=(4.8 * ncols, 2.9 * nrows + 1.2),
-        sharex=True, sharey=True, squeeze=False,
-    )
     colors = plt.get_cmap("tab10").colors
-    for axis, condition_id in zip(axes.flat, reference):
-        lines = []
+    smooth_desc: Optional[str] = None
+    panels: List[Tuple[str, List[Tuple[str, np.ndarray, np.ndarray, np.ndarray, Any, str]]]] = []
+    for condition_id in reference:
+        raw_lines = []
         if baseline is not None:
-            lines.append(("干净 A 基线（E0）", baseline, "#454545", "--"))
+            raw_lines.append(("干净 A 基线（E0）", baseline, "#454545", "--"))
         for index, (name, series) in enumerate(series_by_model.items()):
-            lines.append((name, series[condition_id], colors[index % len(colors)], "-"))
-        for name, (episodes, rewards), color, linestyle in lines:
-            axis.plot(episodes, rewards, color=color, alpha=0.22, linewidth=0.8)
-            smoothed = trailing_moving_average(rewards, REWARD_MOVING_AVERAGE_WINDOW)
-            axis.plot(episodes, smoothed, color=color, linestyle=linestyle, linewidth=1.8,
-                      marker="o" if episodes.size == 1 else None, label=name)
-        axis.set_title(condition_id)
-        axis.grid(alpha=0.22)
-        axis.tick_params(labelbottom=True)
-    for axis in list(axes.flat)[len(reference):]:
-        axis.set_visible(False)
+            raw_lines.append((name, series[condition_id], colors[index % len(colors)], "-"))
+        panel_lines = []
+        for name, (episodes, rewards), color, linestyle in raw_lines:
+            smoothed, smooth_desc = smooth_reward_series(
+                rewards, method=active_method, window=active_window, sigma=active_sigma,
+            )
+            panel_lines.append((name, episodes, rewards, smoothed, color, linestyle))
+        panels.append((condition_id, panel_lines))
 
-    handles, labels = axes[0, 0].get_legend_handles_labels()
     min_episode = min(episodes[0] for episodes, _ in reference.values())
     max_episode = max(episodes[-1] for episodes, _ in reference.values())
-    if min_episode == max_episode:
-        axes[0, 0].set_xticks([min_episode])
-    else:
-        axes[0, 0].set_xlim(min_episode, max_episode)
-    figure.suptitle("各观测退化档位的 Actor A 奖励对比", y=0.98)
-    figure.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.925), ncol=min(len(labels), 5))
-    figure.supxlabel(f"测试局数（细线为每局奖励，粗线为 {REWARD_MOVING_AVERAGE_WINDOW} 局滑动平均）")
-    figure.supylabel("单局累计奖励")
-    figure.tight_layout(rect=(0.025, 0.035, 1.0, 0.87))
-    path = output_dir / "plots" / "model_reward_curves_by_condition.png"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(path, dpi=PLOT_DPI, bbox_inches="tight")
-    plt.close(figure)
-    return path
+    plot_dir = output_dir / "plots"
+    plot_dir.mkdir(parents=True, exist_ok=True)
+
+    def render_comparison_figure(*, smoothed_only: bool, target_name: str) -> Path:
+        fig, axes = plt.subplots(
+            nrows,
+            ncols,
+            figsize=(4.8 * ncols, 2.9 * nrows + 1.2),
+            sharex=True,
+            sharey=not smoothed_only,
+            squeeze=False,
+        )
+        for axis, (condition_id, panel_lines) in zip(axes.flat, panels):
+            for name, episodes, rewards, smoothed, color, linestyle in panel_lines:
+                if not smoothed_only and smooth_desc is not None:
+                    axis.plot(episodes, rewards, color=color, alpha=0.22, linewidth=0.8)
+                axis.plot(
+                    episodes,
+                    smoothed,
+                    color=color,
+                    linestyle=linestyle,
+                    linewidth=1.8,
+                    marker="o" if episodes.size == 1 else None,
+                    label=name,
+                )
+            if smoothed_only:
+                fit_axis_to_series(axis, [item[3] for item in panel_lines])
+                axis.tick_params(labelleft=True)
+            axis.set_title(condition_id)
+            axis.grid(alpha=0.22)
+            axis.tick_params(labelbottom=True)
+        for axis in list(axes.flat)[len(panels):]:
+            axis.set_visible(False)
+
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        if min_episode == max_episode:
+            axes[0, 0].set_xticks([min_episode])
+        else:
+            axes[0, 0].set_xlim(min_episode, max_episode)
+        title = "各观测退化档位的 Actor A 平滑奖励对比" if smoothed_only else "各观测退化档位的 Actor A 奖励对比"
+        fig.suptitle(title, y=0.98)
+        fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.925), ncol=min(len(labels), 5))
+        if smoothed_only:
+            xlabel = f"测试局数（{smooth_desc}，各档位独立适配纵轴）"
+            ylabel = "平滑累计奖励"
+        else:
+            xlabel = (
+                f"测试局数（细线为每局奖励，粗线为 {smooth_desc}）"
+                if smooth_desc is not None else "测试局数"
+            )
+            ylabel = "单局累计奖励"
+        fig.supxlabel(xlabel)
+        fig.supylabel(ylabel)
+        fig.tight_layout(rect=(0.025, 0.035, 1.0, 0.87))
+        out_path = plot_dir / target_name
+        fig.savefig(out_path, dpi=PLOT_DPI, bbox_inches="tight")
+        plt.close(fig)
+        return out_path
+
+    main_path = render_comparison_figure(smoothed_only=False, target_name=filename)
+    if smooth_desc is not None:
+        render_comparison_figure(
+            smoothed_only=True,
+            target_name=smoothed_figure_filename(filename),
+        )
+    return main_path
+
+
+def str_to_bool(value: Any) -> bool:
+    """把命令行中的布尔字符串解析为 bool。"""
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(f"无法解析布尔值: {value}")
+
+
+def resolve_use_artillery(eval_scenario: str, override: Optional[bool]) -> bool:
+    """确定评估环境最终生效的火炮开关；未指定覆盖时读取场景 YAML 默认值。"""
+    if override is not None:
+        return bool(override)
+    from envs.JSBSim.utils.utils import parse_config
+
+    return bool(getattr(parse_config(eval_scenario), "use_artillery", False))
+
+
+def apply_artillery_setting(env: Any, use_artillery: Optional[bool]) -> bool:
+    """按需覆盖评估环境的火炮开关，并返回当前生效状态。"""
+    if use_artillery is not None:
+        flag = bool(use_artillery)
+        env.config.use_artillery = flag
+        env.task.use_artillery = flag
+    return bool(getattr(env.task, "use_artillery", getattr(env.config, "use_artillery", False)))
 
 
 def load_reward_result(directory: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -1114,19 +1339,33 @@ def load_reward_result(directory: Path) -> Tuple[Dict[str, Any], List[Dict[str, 
     checkpoint = str(config["actor_b_path"]).replace("\\", "/")
     _, separator, relative = checkpoint.partition("/scripts/results/")
     config["actor_b_path"] = f"scripts/results/{relative}" if separator else checkpoint
+    if "use_artillery" not in config:
+        eval_scenario = str(config.get("eval_scenario_name", EVAL_SCENARIO_NAME))
+        try:
+            config["use_artillery"] = resolve_use_artillery(eval_scenario, None)
+        except Exception:
+            config["use_artillery"] = False
     with (directory / "all_episodes.csv").open(encoding="utf-8-sig", newline="") as file:
         rows = list(csv.DictReader(file))
     return config, rows
 
 
 def plot_saved_model_rewards(
-    results: Dict[str, Path], baseline_result: Path | None, output_dir: Path,
+    results: Dict[str, Path],
+    baseline_result: Path | None,
+    output_dir: Path,
+    *,
+    smooth_method: str = REWARD_SMOOTH_METHOD,
+    reward_window: int = REWARD_MOVING_AVERAGE_WINDOW,
+    reward_sigma: Optional[float] = REWARD_GAUSSIAN_SIGMA,
+    filename: str = "model_reward_curves_by_condition.png",
 ) -> Path | None:
     loaded = {name: load_reward_result(path) for name, path in results.items()}
     reference = next(iter(loaded.values()))[0]
     pairing_keys = (
         "actor_b_path", "actor_b_scenario_name", "eval_scenario_name", "env_seed",
         "deterministic", "swap_actor_order", "initial_state_mode", "random_initial_state_config",
+        "use_artillery",
     )
     comparison_keys = (*pairing_keys, "observation_mode", "degrade_both", "sensor_seed", "conditions")
     for name, (config, _) in loaded.items():
@@ -1140,13 +1379,23 @@ def plot_saved_model_rewards(
         if mismatches:
             raise ValueError(f"干净 A 基线的评估配置与被测模型不同：{', '.join(mismatches)}")
     return plot_model_reward_comparison(
-        {name: rows for name, (_, rows) in loaded.items()}, baseline_rows, output_dir,
+        {name: rows for name, (_, rows) in loaded.items()},
+        baseline_rows,
+        output_dir,
+        smooth_method=smooth_method,
+        reward_window=reward_window,
+        reward_sigma=reward_sigma,
+        filename=filename,
     )
 
 
 def config_snapshot(
     actor_a_path: Path, actor_b_path: Path, conditions: Sequence[ExperimentCondition]
 ) -> Dict[str, object]:
+    effective_sigma = (
+        resolve_gaussian_sigma(REWARD_MOVING_AVERAGE_WINDOW, REWARD_GAUSSIAN_SIGMA)
+        if REWARD_SMOOTH_METHOD == "gaussian" else None
+    )
     return {
         "actor_a_path": str(actor_a_path),
         "actor_b_path": str(actor_b_path),
@@ -1160,7 +1409,10 @@ def config_snapshot(
         "deterministic": DETERMINISTIC,
         "swap_actor_order": SWAP_ACTOR_ORDER,
         "strict_winner": STRICT_WINNER,
+        "use_artillery": bool(USE_ARTILLERY) if USE_ARTILLERY is not None else False,
+        "reward_smooth_method": REWARD_SMOOTH_METHOD,
         "reward_moving_average_window": REWARD_MOVING_AVERAGE_WINDOW,
+        "reward_gaussian_sigma": effective_sigma,
         "initial_state_mode": INITIAL_STATE_MODE,
         "random_initial_state_config": RANDOM_INITIAL_STATE_CONFIG,
         "advantage_window": {
@@ -1201,6 +1453,18 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="仅运行 E0 与 E2 两档快验（适用于 ownship / radar / joint 模式）")
     parser.add_argument("--degrade-both", action="store_true",
                         help="红蓝双方同时施加同档观测退化，用于公平的跨实验 1v1 对抗评估")
+    parser.add_argument("--reward-smooth", choices=REWARD_SMOOTH_METHODS, default=None,
+                        help="单局奖励曲线平滑方式（默认沿用顶部配置 moving_average）")
+    parser.add_argument("--reward-window", type=int, default=None,
+                        help="单局奖励平滑窗口局数；高斯平滑未传 --reward-sigma 时按 window / 3 联动")
+    parser.add_argument("--reward-sigma", type=float, default=None,
+                        help="高斯平滑标准差 sigma（可选，传入时覆盖 window / 3）")
+    artillery = parser.add_mutually_exclusive_group()
+    artillery.add_argument("--use-artillery", dest="use_artillery", type=str_to_bool,
+                           nargs="?", const=True, default=None,
+                           help="是否开启评估环境火炮（支持裸传开启，或传 true/false）；不传时沿用场景 YAML")
+    artillery.add_argument("--no-use-artillery", dest="use_artillery", action="store_false",
+                           help="强制关闭评估环境火炮")
     args = parser.parse_args(argv)
     if args.model and args.baseline_actor_path is None:
         parser.error("--model 需要搭配 --baseline-actor-path")
@@ -1208,6 +1472,10 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--baseline-actor-path 需要搭配 --model")
     if args.baseline_result is not None and not args.compare_result:
         parser.error("--baseline-result 需要搭配 --compare-result")
+    if args.reward_window is not None and args.reward_window < 1:
+        parser.error("--reward-window 必须是正整数")
+    if args.reward_sigma is not None and (not np.isfinite(args.reward_sigma) or args.reward_sigma <= 0):
+        parser.error("--reward-sigma 必须是正数")
     named_inputs = args.model or args.compare_result or []
     labels = [label for label, _ in named_inputs]
     if len(set(labels)) != len(labels) or any(not label.strip() for label in labels):
@@ -1217,12 +1485,19 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     cli = parse_cli_args(argv)
+    reward_smooth = cli.reward_smooth or REWARD_SMOOTH_METHOD
+    reward_window = cli.reward_window if cli.reward_window is not None else REWARD_MOVING_AVERAGE_WINDOW
+    reward_sigma = cli.reward_sigma if cli.reward_sigma is not None else REWARD_GAUSSIAN_SIGMA
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = (cli.output_dir.resolve() if cli.output_dir is not None else OUTPUT_ROOT / f"run_{timestamp}")
     if cli.compare_result:
         plot_path = plot_saved_model_rewards(
             {label: Path(directory) for label, directory in cli.compare_result},
-            cli.baseline_result, output_dir,
+            cli.baseline_result,
+            output_dir,
+            smooth_method=reward_smooth,
+            reward_window=reward_window,
+            reward_sigma=reward_sigma,
         )
         if plot_path is not None:
             print(f"奖励对比图: {plot_path}")
@@ -1233,15 +1508,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     actor_b_scenario = cli.actor_b_scenario or ACTOR_B_SCENARIO_NAME
     eval_scenario = cli.eval_scenario or EVAL_SCENARIO_NAME
     device_name = cli.device or DEVICE
+    artillery_override = cli.use_artillery if cli.use_artillery is not None else USE_ARTILLERY
 
     if num_episodes <= 0:
         raise ValueError("NUM_EPISODES_PER_CONDITION 必须为正整数。")
-    if REWARD_MOVING_AVERAGE_WINDOW <= 0:
-        raise ValueError("奖励曲线滑动平均窗口必须为正整数。")
+    if reward_window <= 0:
+        raise ValueError("奖励曲线平滑窗口必须为正整数。")
+    effective_sigma = (
+        resolve_gaussian_sigma(reward_window, reward_sigma)
+        if reward_smooth == "gaussian" else None
+    )
 
     validate_scenario_configs(
         (actor_a_scenario, actor_b_scenario, eval_scenario)
     )
+    effective_use_artillery = resolve_use_artillery(eval_scenario, artillery_override)
     if cli.model:
         candidate_paths = [(label, resolve_actor_path(path)) for label, path in cli.model]
         baseline_path = resolve_actor_path(cli.baseline_actor_path)
@@ -1269,7 +1550,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raise ValueError(f"{selected_mode} 退化评估的双方模型和评估环境都须使用普通无武器 Selfplay")
         from envs.JSBSim.utils.utils import parse_config
 
-        validate_unarmed_selfplay(parse_config(SELFPLAY_SCENARIO))
+        eval_config = parse_config(SELFPLAY_SCENARIO)
+        if artillery_override is None:
+            validate_unarmed_selfplay(eval_config)
+        else:
+            checked_config = copy.copy(eval_config)
+            checked_config.use_artillery = False
+            validate_unarmed_selfplay(checked_config)
         conditions = (
             ownship_conditions(quick=quick_mode)
             if selected_mode == "ownship"
@@ -1319,18 +1606,38 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "device": str(device),
             "observation_mode": observation_mode,
             "degrade_both": bool(cli.degrade_both),
+            "use_artillery": effective_use_artillery,
+            "reward_smooth_method": reward_smooth,
+            "reward_moving_average_window": reward_window,
+            "reward_gaussian_sigma": effective_sigma,
         })
         if cli.model:
             snapshot["model_label"] = label or "干净 A 基线（E0）"
             print(f"\n===== {snapshot['model_label']} =====")
-        rows = evaluate_pair(base, actor_a, actor_b, run_conditions, run_dir, snapshot, quick_mode=quick_mode)
+        rows = evaluate_pair(
+            base,
+            actor_a,
+            actor_b,
+            run_conditions,
+            run_dir,
+            snapshot,
+            quick_mode=quick_mode,
+            artillery_override=artillery_override,
+        )
         if label is None:
             baseline_rows = rows
         else:
             rows_by_model[label] = rows
 
     if cli.model:
-        plot_path = plot_model_reward_comparison(rows_by_model, baseline_rows, output_dir)
+        plot_path = plot_model_reward_comparison(
+            rows_by_model,
+            baseline_rows,
+            output_dir,
+            smooth_method=reward_smooth,
+            reward_window=reward_window,
+            reward_sigma=reward_sigma,
+        )
         if plot_path is not None:
             print(f"奖励对比图: {plot_path}")
 
@@ -1344,15 +1651,22 @@ def evaluate_pair(
     snapshot: Dict[str, Any],
     *,
     quick_mode: bool,
+    artillery_override: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """评估一组 A/B，按原有目录结构保存逐局结果和汇总。"""
     save_json(snapshot, output_dir / "config.json")
     num_episodes = snapshot["num_episodes_per_condition"]
+    effective_artillery = snapshot.get("use_artillery")
+    override_to_apply = artillery_override if artillery_override is not None else effective_artillery
 
     print(f"输出目录: {output_dir}")
     print(f"设备: {snapshot['device']}")
     print(f"每组回合数: {num_episodes}")
-    print(f"退化口径: {snapshot['observation_mode']} | 双方同退化: {snapshot['degrade_both']}")
+    print(
+        f"退化口径: {snapshot['observation_mode']} | "
+        f"双方同退化: {snapshot['degrade_both']} | "
+        f"开启火炮: {bool(effective_artillery)}"
+    )
 
     all_rows: List[Dict[str, object]] = []
     summaries: List[Dict[str, object]] = []
@@ -1361,6 +1675,7 @@ def evaluate_pair(
         condition_dir = output_dir / condition.condition_id
         condition_dir.mkdir(parents=True, exist_ok=True)
         env = base.SingleCombatEnv(snapshot["eval_scenario_name"])
+        apply_artillery_setting(env, override_to_apply)
         env.seed(ENV_SEED)
         try:
             base.validate_setup(env, [actor_a, actor_b])
@@ -1418,7 +1733,15 @@ def evaluate_pair(
     plot_paths = []
     if not quick_mode:
         plot_paths = plot_summaries(summaries, output_dir)
-        plot_paths.extend(plot_episode_reward_curves(all_rows, output_dir))
+        plot_paths.extend(
+            plot_episode_reward_curves(
+                all_rows,
+                output_dir,
+                smooth_method=str(snapshot.get("reward_smooth_method", REWARD_SMOOTH_METHOD)),
+                reward_window=int(snapshot.get("reward_moving_average_window", REWARD_MOVING_AVERAGE_WINDOW)),
+                reward_sigma=snapshot.get("reward_gaussian_sigma", REWARD_GAUSSIAN_SIGMA),
+            )
+        )
     combined_summary = {
         "output_dir": str(output_dir),
         "conditions": summaries,

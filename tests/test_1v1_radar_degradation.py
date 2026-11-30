@@ -177,3 +177,101 @@ def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
     assert restored["conditions"][3]["radar_seed"] == 91
     assert restored["conditions"][3]["seed"] == 17
     assert restored["conditions"][3]["radar_degradation"] is True
+
+
+def test_independent_igru_and_gru_lowlevel_policies_and_radar_summary_plots(
+    evaluation, monkeypatch, tmp_path
+):
+    """验证 A/B 可分别加载 IGRU 与默认 GRU 低层控制器，且可生成跨 E0–E6 汇总图。"""
+    import torch
+    from gymnasium import spaces
+    from algorithms.ppo.ppo_policy import PPOPolicy
+
+    obs_space = spaces.Box(low=-10, high=10.0, shape=(12,))
+    act_space = spaces.MultiDiscrete([41, 41, 41, 30])
+
+    # 1. 构造一个 IGRU 低层权重 + model_config.json
+    igru_dir = tmp_path / "lowlevel_igru"
+    igru_dir.mkdir()
+    igru_args = SimpleNamespace(
+        lr=3e-4,
+        gain=0.01,
+        hidden_size="32 32",
+        act_hidden_size="32",
+        activation_id=1,
+        use_feature_normalization=False,
+        use_recurrent_policy=True,
+        memory_encoder="igru",
+        recurrent_hidden_size=32,
+        recurrent_hidden_layers=1,
+        use_prior=False,
+        algorithm_name="ppo",
+    )
+    igru_policy = PPOPolicy(igru_args, obs_space, act_space, device=torch.device("cpu"))
+    igru_path = igru_dir / "actor_latest.pt"
+    torch.save(igru_policy.actor.state_dict(), igru_path)
+    igru_policy.save_model_config(igru_dir)
+
+    loaded_igru = evaluation.load_lowlevel_policy(torch.device("cpu"), actor_path=igru_path)
+    assert loaded_igru.memory_encoder == "igru"
+    assert loaded_igru.state_shape == (1, 32 + 12 + 1)
+
+    # 2. 构造一个默认 GRU 低层权重（无 model_config.json）
+    gru_path = tmp_path / "actor_heading_gru.pt"
+    gru_actor = evaluation.PPOActor(
+        evaluation.make_actor_args(use_prior=False), obs_space, act_space, device=torch.device("cpu")
+    )
+    torch.save(gru_actor.state_dict(), gru_path)
+    loaded_gru = evaluation.load_lowlevel_policy(torch.device("cpu"), actor_path=gru_path)
+    assert loaded_gru.memory_encoder == "gru"
+    assert loaded_gru.state_shape == (1, 128)
+
+    # 3. 验证 CLI 解析独立低层路径与回退行为
+    args = evaluation.build_arg_parser().parse_args(
+        [
+            "--lowlevel-actor-path",
+            str(gru_path),
+            "--actor-a-lowlevel-actor-path",
+            str(igru_path),
+        ]
+    )
+    evaluation.apply_cli_args(args)
+    assert evaluation.resolve_actor_lowlevel_path(evaluation.ACTOR_A_LOWLEVEL_ACTOR_PATH) == igru_path.resolve()
+    assert evaluation.resolve_actor_lowlevel_path(evaluation.ACTOR_B_LOWLEVEL_ACTOR_PATH) == gru_path.resolve()
+
+    # 4. 验证跨 E0–E6 汇总对比图生成
+    monkeypatch.setattr(evaluation, "SAVE_PLOTS", True)
+    fake_summaries = [
+        {
+            "condition_id": f"E{i}",
+            "actor_a_win_rate": 0.4 + 0.05 * i,
+            "actor_b_win_rate": 0.4 - 0.03 * i,
+            "tie_rate": 0.2 - 0.02 * i,
+            "actor_a_avg_reward": 1200.0 - 40.0 * i,
+            "actor_b_avg_reward": 1150.0 - 90.0 * i,
+            "avg_reward_margin": 50.0 + 50.0 * i,
+            "actor_a_episode_mean_ao_avg_deg": 45.0 + i,
+            "actor_b_episode_mean_ao_avg_deg": 50.0 + 2 * i,
+            "actor_a_episode_mean_ta_avg_deg": 95.0 - i,
+            "actor_b_episode_mean_ta_avg_deg": 88.0 - 2 * i,
+            "actor_a_crash_rate": 0.01 * i,
+            "actor_b_crash_rate": 0.02 * i,
+            "actor_a_radar_dropout_rate": 0.07 * i,
+        }
+        for i in range(7)
+    ]
+    plot_paths = evaluation.plot_radar_summary(fake_summaries, tmp_path / "radar_plots")
+    assert len(plot_paths) == 2
+    assert all(path.is_file() for path in plot_paths)
+    assert (tmp_path / "radar_plots" / "plots" / "plot_index.json").is_file()
+
+    # 5. 验证 radar_levels 筛选和子进程 worker 命令构造
+    assert evaluation.parse_radar_levels("0,2,6") == [0, 2, 6]
+    evaluation.RADAR_LEVELS = [0, 3]
+    assert [item.condition_id for item in evaluation.select_radar_conditions()] == ["E0", "E3"]
+    cmd = evaluation.build_radar_worker_command(3, tmp_path / "out_parallel")
+    assert "--radar-levels" in cmd and cmd[cmd.index("--radar-levels") + 1] == "3"
+    assert "--workers" in cmd and cmd[cmd.index("--workers") + 1] == "1"
+    assert "--radar-worker-child" in cmd
+    assert "--actor-a-lowlevel-actor-path" in cmd
+    assert "--actor-b-lowlevel-actor-path" in cmd

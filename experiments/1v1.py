@@ -5,8 +5,10 @@ import argparse
 import csv
 import io
 import json
+import subprocess
 import sys
 import contextlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -88,8 +90,10 @@ ACTOR_A_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 ACTOR_B_PATH = None
 ACTOR_B_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 
-# 分层 actor 的低层控制器。
+# 分层 actor 的低层控制器；若 A/B 需要各自独立低层，可分别覆盖。
 LOWLEVEL_ACTOR_PATH = REPO_ROOT / "envs/JSBSim/model/actor_heading.pt"
+ACTOR_A_LOWLEVEL_ACTOR_PATH = None
+ACTOR_B_LOWLEVEL_ACTOR_PATH = None
 
 NUM_EPISODES = 100
 SEED = 1
@@ -100,6 +104,8 @@ WIN_REWARD_MARGIN = 100.0
 # 开启后逐档运行参考评估脚本的 radar E0–E6，NUM_EPISODES 为每档局数。
 RADAR_DEGRADATION = False
 RADAR_SENSOR_SEED = 31001
+RADAR_LEVELS: Optional[List[int]] = None
+WORKERS = 1
 
 # 是否交替 actor A/B 控制 A0100 与 B0100，减少固定阵营偏差。
 SWAP_ACTOR_ORDER = True
@@ -120,16 +126,26 @@ CUSTOM_INITIAL_STATES = None
 INITIAL_STATE_MODE = "random"  # fixed / random
 
 # 随机初始态范围。单位保持 JSBSim 初始条件习惯：高度 ft、速度 ft/s、角度 deg、距离 m。
+# 不同任务族默认水平距离不同：NoWeapon / DodgeMissile 训练基准约 5576 m；ShootMissile 训练基准约 22300 m。
+DEFAULT_DISTANCE_BY_FAMILY: Dict[str, List[float]] = {
+    "NoWeapon": [4576.0, 6576.0],
+    "DodgeMissile": [4576.0, 6576.0],
+    "ShootMissile": [18000.0, 22000.0],
+}
+_DEFAULT_RANDOM_DISTANCE_M: List[float] = list(DEFAULT_DISTANCE_BY_FAMILY["NoWeapon"])
+
 RANDOM_INITIAL_STATE_CONFIG = {
-    "distance_m": [18000.0, 22000.0], # 初始距离
-    "center_north_m": [-1500.0, 1500.0], # 两机连线中心点相对战场中心的北向偏移
-    "center_east_m": [-1500.0, 1500.0], # 两机连线中心点相对战场中心的东向偏移
-    "altitude_ft": [16000.0, 26000.0], # 两机平均初始高度
-    "altitude_difference_ft": [-3000.0, 3000.0], # 两机高度差
-    "speed_fps": [650.0, 950.0], # 双方初始速度范围
-    # mixed 会在迎头、同向追逐、交叉、随机航向中随机选一种。
-    "heading_mode": "head_on",  # mixed / head_on / tail_chase / crossing / random
-    "heading_noise_deg": 20.0, # 航向扰动角度
+    # 默认对齐无武器 Selfplay 训练基准距离（约 5576 m）上下各 1000 m；
+    # 运行 ShootMissile 场景且未显式覆盖 distance_m 时会自动切换为 [18000.0, 22000.0]。
+    "distance_m": list(_DEFAULT_RANDOM_DISTANCE_M),  # 初始水平距离
+    "center_north_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的北向偏移
+    "center_east_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的东向偏移
+    "altitude_ft": [18000.0, 26000.0],  # 两机平均初始高度（留出低空机动裕度）
+    "altitude_difference_ft": [-2000.0, 2000.0],  # 两机高度差
+    "speed_fps": [650.0, 950.0],  # 双方初始速度范围
+    # 与 partial_observability_gru_eval.py 一致：mixed 按迎头(40%)、交叉(40%)、随机航向(20%)抽样。
+    "heading_mode": "mixed",  # mixed / head_on / tail_chase / crossing / random
+    "heading_noise_deg": 20.0,  # 航向扰动角度
 }
 
 SAVE_ACMI = True
@@ -190,39 +206,88 @@ def parse_acmi_episodes(value: str | Iterable[int]) -> set[int]:
     return {int(item) for item in value}
 
 
-def parse_custom_initial_states(value: str | None):
-    """支持从 JSON 字符串或 JSON 文件读取初始状态覆盖。"""
-    if value is None or not str(value).strip():
+def parse_radar_levels(value: str | Iterable[int] | None) -> Optional[List[int]]:
+    """解析 0,1,2 形式的雷达退化档位列表；为空时表示运行全部档位。"""
+    if value is None:
         return None
-    candidate = cli_path(value)
-    if candidate is not None and candidate.exists():
-        return json.loads(candidate.read_text(encoding="utf-8"))
-    return json.loads(str(value))
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in {"all", "none"}:
+            return None
+        levels = [int(part.strip()) for part in stripped.split(",") if part.strip()]
+    else:
+        levels = [int(item) for item in value]
+    return levels or None
 
 
-def parse_random_initial_state_config(value: str | None) -> Dict[str, object]:
+def _load_json_or_file(value: str):
+    """优先把存在的文件路径当作 JSON 文件读取，否则按 JSON 字符串解析。"""
+    text = str(value).strip()
+    if not text.startswith("{"):
+        candidate = cli_path(text)
+        if candidate is not None:
+            try:
+                if candidate.is_file():
+                    return json.loads(candidate.read_text(encoding="utf-8"))
+            except OSError:
+                pass
+    return json.loads(text)
+
+
+def parse_custom_initial_states(value: str | Dict[str, object] | None):
+    """支持直接传入字典，或从 JSON 字符串 / JSON 文件读取初始状态覆盖。"""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {agent_id: dict(state) for agent_id, state in value.items()}
+    if not str(value).strip():
+        return None
+    return _load_json_or_file(str(value))
+
+
+def parse_random_initial_state_override(value: str | Dict[str, object] | None) -> Dict[str, object]:
+    """解析随机初始态覆盖项，返回覆盖字典（未提供时返回空字典）。"""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return dict(value)
+    if not str(value).strip():
+        return {}
+    override = _load_json_or_file(str(value))
+    if not isinstance(override, dict):
+        raise ValueError("随机初始态覆盖配置必须是 JSON 对象。")
+    return override
+
+
+def parse_random_initial_state_config(value: str | Dict[str, object] | None) -> Dict[str, object]:
     """读取随机初始态配置，允许用 JSON 字符串或 JSON 文件覆盖默认范围。"""
     config = dict(RANDOM_INITIAL_STATE_CONFIG)
-    if value is None or not str(value).strip():
-        return config
-    candidate = cli_path(value)
-    if candidate is not None and candidate.exists():
-        override = json.loads(candidate.read_text(encoding="utf-8"))
-    else:
-        override = json.loads(str(value))
-    config.update(override)
+    config.update(parse_random_initial_state_override(value))
     return config
+
+
+_RANDOM_DISTANCE_EXPLICITLY_SET = False
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="1v1 actor 对战评估脚本。")
     parser.add_argument("--experiment-name", default=EXPERIMENT_NAME)
     parser.add_argument("--eval-scenario-name", default=EVAL_SCENARIO_NAME)
-    parser.add_argument("--actor-a-path", help="Actor A 的权重文件路径")
+    parser.add_argument("--actor-a-path", default=ACTOR_A_PATH, help="Actor A 的权重文件路径")
     parser.add_argument("--actor-a-scenario-name", default=ACTOR_A_SCENARIO_NAME)
-    parser.add_argument("--actor-b-path", help="Actor B 的权重文件路径")
+    parser.add_argument("--actor-b-path", default=ACTOR_B_PATH, help="Actor B 的权重文件路径")
     parser.add_argument("--actor-b-scenario-name", default=ACTOR_B_SCENARIO_NAME)
     parser.add_argument("--lowlevel-actor-path", default=str(LOWLEVEL_ACTOR_PATH))
+    parser.add_argument(
+        "--actor-a-lowlevel-actor-path",
+        default=ACTOR_A_LOWLEVEL_ACTOR_PATH,
+        help="可选：Actor A 专用低层控制器路径；未指定时沿用 --lowlevel-actor-path",
+    )
+    parser.add_argument(
+        "--actor-b-lowlevel-actor-path",
+        default=ACTOR_B_LOWLEVEL_ACTOR_PATH,
+        help="可选：Actor B 专用低层控制器路径；未指定时沿用 --lowlevel-actor-path",
+    )
     parser.add_argument("--num-episodes", type=int, default=NUM_EPISODES,
                         help="对战局数；启用 radar 退化时为每档局数")
     parser.add_argument("--seed", type=int, default=SEED)
@@ -233,16 +298,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="开启双方 radar 噪声、丢帧和时延，逐档运行 E0–E6；默认关闭")
     parser.add_argument("--radar-seed", type=int, default=RADAR_SENSOR_SEED,
                         help="独立的雷达传感器随机种子，默认 31001")
+    parser.add_argument("--radar-levels", default=None,
+                        help="可选：仅运行指定雷达退化档位，如 0,2,4；默认全部 E0–E6")
+    parser.add_argument("--workers", type=int, default=WORKERS,
+                        help="雷达退化多档评估的并行进程数，默认 1（串行）")
+    parser.add_argument("--radar-worker-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--win-reward-margin", type=float, default=WIN_REWARD_MARGIN)
     parser.add_argument("--swap-actor-order", type=str_to_bool, default=SWAP_ACTOR_ORDER)
     parser.add_argument("--random-side-swap", type=str_to_bool, default=RANDOM_SIDE_SWAP)
-    parser.add_argument("--custom-initial-states-json", default=None)
+    parser.add_argument("--custom-initial-states-json", default=CUSTOM_INITIAL_STATES)
     parser.add_argument("--initial-state-mode", choices=["fixed", "random"], default=INITIAL_STATE_MODE)
     parser.add_argument("--random-initial-state-config-json", default=None)
     parser.add_argument("--save-acmi", type=str_to_bool, default=SAVE_ACMI)
     parser.add_argument("--acmi-episodes", default=",".join(str(item) for item in sorted(ACMI_EPISODES)))
     parser.add_argument("--output-root", default=str(OUTPUT_ROOT))
-    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--output-dir", default=OUTPUT_DIR)
     parser.add_argument("--save-plots", type=str_to_bool, default=SAVE_PLOTS)
     parser.add_argument("--plot-dpi", type=int, default=PLOT_DPI)
     parser.add_argument("--moving-average-window", type=int, default=MOVING_AVERAGE_WINDOW)
@@ -255,10 +325,11 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     """把 CLI 参数写回旧脚本使用的全局配置，尽量不扰动原有评估逻辑。"""
     global EXPERIMENT_NAME, EVAL_SCENARIO_NAME
     global ACTOR_A_PATH, ACTOR_A_SCENARIO_NAME, ACTOR_B_PATH, ACTOR_B_SCENARIO_NAME
-    global LOWLEVEL_ACTOR_PATH, NUM_EPISODES, SEED, DEVICE, DETERMINISTIC
+    global LOWLEVEL_ACTOR_PATH, ACTOR_A_LOWLEVEL_ACTOR_PATH, ACTOR_B_LOWLEVEL_ACTOR_PATH
+    global NUM_EPISODES, SEED, DEVICE, DETERMINISTIC
     global WIN_REWARD_MARGIN, SWAP_ACTOR_ORDER, RANDOM_SIDE_SWAP, CUSTOM_INITIAL_STATES
-    global RADAR_DEGRADATION, RADAR_SENSOR_SEED
-    global INITIAL_STATE_MODE, RANDOM_INITIAL_STATE_CONFIG
+    global RADAR_DEGRADATION, RADAR_SENSOR_SEED, RADAR_LEVELS, WORKERS
+    global INITIAL_STATE_MODE, RANDOM_INITIAL_STATE_CONFIG, _RANDOM_DISTANCE_EXPLICITLY_SET
     global SAVE_ACMI, ACMI_EPISODES, OUTPUT_ROOT, OUTPUT_DIR, SAVE_PLOTS
     global PLOT_DPI, MOVING_AVERAGE_WINDOW, PLOT_ONLY_RESULT_DIR, SUPPRESS_POLICY_DEBUG_PRINT
 
@@ -269,18 +340,26 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     ACTOR_B_PATH = cli_path(args.actor_b_path)
     ACTOR_B_SCENARIO_NAME = args.actor_b_scenario_name
     LOWLEVEL_ACTOR_PATH = cli_path(args.lowlevel_actor_path)
+    ACTOR_A_LOWLEVEL_ACTOR_PATH = cli_path(args.actor_a_lowlevel_actor_path)
+    ACTOR_B_LOWLEVEL_ACTOR_PATH = cli_path(args.actor_b_lowlevel_actor_path)
     NUM_EPISODES = int(args.num_episodes)
     SEED = int(args.seed)
     DEVICE = args.device
     DETERMINISTIC = bool(args.deterministic)
     RADAR_DEGRADATION = bool(args.radar_degradation)
     RADAR_SENSOR_SEED = int(args.radar_seed)
+    RADAR_LEVELS = parse_radar_levels(args.radar_levels)
+    WORKERS = int(args.workers)
     WIN_REWARD_MARGIN = float(args.win_reward_margin)
     SWAP_ACTOR_ORDER = bool(args.swap_actor_order)
     RANDOM_SIDE_SWAP = bool(args.random_side_swap)
     CUSTOM_INITIAL_STATES = parse_custom_initial_states(args.custom_initial_states_json)
     INITIAL_STATE_MODE = args.initial_state_mode
-    RANDOM_INITIAL_STATE_CONFIG = parse_random_initial_state_config(args.random_initial_state_config_json)
+    random_override = parse_random_initial_state_override(args.random_initial_state_config_json)
+    _RANDOM_DISTANCE_EXPLICITLY_SET = (
+        "distance_m" in random_override and random_override["distance_m"] is not None
+    )
+    RANDOM_INITIAL_STATE_CONFIG = {**RANDOM_INITIAL_STATE_CONFIG, **random_override}
     SAVE_ACMI = bool(args.save_acmi)
     ACMI_EPISODES = parse_acmi_episodes(args.acmi_episodes)
     OUTPUT_ROOT = cli_path(args.output_root)
@@ -812,14 +891,23 @@ class ActorController:
         return self._delta_control_to_lowlevel(obs, delta_control)
 
 
-def load_lowlevel_policy(device: torch.device) -> PPOActor:
-    if not LOWLEVEL_ACTOR_PATH.exists():
-        raise FileNotFoundError(f"找不到低层控制器: {LOWLEVEL_ACTOR_PATH}")
+def resolve_actor_lowlevel_path(actor_override: Optional[Path]) -> Path:
+    """返回指定 actor 实际使用的低层控制器路径；未单独覆写时沿用全局低层路径。"""
+    return Path(actor_override) if actor_override is not None else Path(LOWLEVEL_ACTOR_PATH)
+
+
+def load_lowlevel_policy(device: torch.device, actor_path: Optional[Path] = None) -> PPOActor:
+    resolved_path = Path(LOWLEVEL_ACTOR_PATH) if actor_path is None else Path(actor_path)
+    if not resolved_path.exists():
+        raise FileNotFoundError(f"找不到低层控制器: {resolved_path}")
 
     obs_space = spaces.Box(low=-10, high=10.0, shape=(12,))
     act_space = spaces.MultiDiscrete([41, 41, 41, 30])
-    policy = PPOActor(make_actor_args(use_prior=False), obs_space, act_space, device=device)
-    policy.load_state_dict(torch.load(str(LOWLEVEL_ACTOR_PATH), map_location=device))
+    lowlevel_args = build_actor_args_from_checkpoint(
+        resolved_path, obs_space, act_space, default_use_prior=False
+    )
+    policy = PPOActor(lowlevel_args, obs_space, act_space, device=device)
+    policy.load_state_dict(torch.load(str(resolved_path), map_location=device))
     policy.eval()
     return policy
 
@@ -916,9 +1004,38 @@ def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController])
             )
 
 
+def default_distance_for_task(task_name: str) -> Tuple[float, float]:
+    """按 SingleCombat 任务族返回默认随机初始水平距离范围（单位：m）。"""
+    if task_name in TASK_FAMILY:
+        low, high = DEFAULT_DISTANCE_BY_FAMILY[TASK_FAMILY[task_name]]
+        return float(low), float(high)
+    return float(_DEFAULT_RANDOM_DISTANCE_M[0]), float(_DEFAULT_RANDOM_DISTANCE_M[1])
+
+
+def resolve_random_initial_state_config(
+    eval_task: str,
+    config: Optional[Dict[str, object]] = None,
+    *,
+    explicit_distance: bool = False,
+) -> Dict[str, object]:
+    """按评估场景任务族适配默认初始水平距离；若用户显式指定或手动改过距离则保留用户设置。"""
+    resolved = dict(RANDOM_INITIAL_STATE_CONFIG if config is None else config)
+    current_distance = resolved.get("distance_m")
+    is_default_distance = current_distance is None or (
+        isinstance(current_distance, (list, tuple))
+        and len(current_distance) == 2
+        and [float(current_distance[0]), float(current_distance[1])] == _DEFAULT_RANDOM_DISTANCE_M
+    )
+    if not explicit_distance and is_default_distance:
+        resolved["distance_m"] = list(default_distance_for_task(eval_task))
+    return resolved
+
+
 def config_range(config: Dict[str, object], key: str, default: Tuple[float, float]) -> Tuple[float, float]:
     """从配置中读取 [min, max] 范围；单个数值会被视为固定值。"""
-    value = config.get(key, default)
+    value = config.get(key)
+    if value is None:
+        value = default
     if isinstance(value, (int, float)):
         return float(value), float(value)
     if isinstance(value, (list, tuple)) and len(value) == 2:
@@ -942,11 +1059,15 @@ def noisy_heading_deg(rng, base_heading_deg: float, noise_deg: float) -> float:
     return wrap_heading_deg(base_heading_deg + float(rng.uniform(-noise_deg, noise_deg)))
 
 
+MIXED_HEADING_MODES: Tuple[str, ...] = ("head_on", "crossing", "random")
+MIXED_HEADING_WEIGHTS: Tuple[float, ...] = (0.4, 0.4, 0.2)
+
+
 def sample_heading_pair(rng, bearing_deg: float, config: Dict[str, object]) -> Tuple[float, float, str]:
     """根据交战几何采样双方初始航向。"""
     mode = str(config.get("heading_mode", "mixed")).lower()
     if mode == "mixed":
-        mode = str(rng.choice(["head_on", "tail_chase", "crossing", "random"]))
+        mode = str(rng.choice(MIXED_HEADING_MODES, p=MIXED_HEADING_WEIGHTS))
 
     noise_deg = float(config.get("heading_noise_deg", 20.0))
     if mode == "head_on":
@@ -979,12 +1100,15 @@ def sample_random_initial_states(
 
     rng = env.np_random
     config = RANDOM_INITIAL_STATE_CONFIG
-    horizontal_distance_m = sample_uniform(rng, config, "distance_m", (800.0, 6000.0))
+    eval_task = getattr(getattr(env, "config", None), "task", "")
+    horizontal_distance_m = sample_uniform(
+        rng, config, "distance_m", default_distance_for_task(eval_task)
+    )
     center_north_m = sample_uniform(rng, config, "center_north_m", (-1500.0, 1500.0))
     center_east_m = sample_uniform(rng, config, "center_east_m", (-1500.0, 1500.0))
-    altitude_ft = sample_uniform(rng, config, "altitude_ft", (16000.0, 26000.0))
+    altitude_ft = sample_uniform(rng, config, "altitude_ft", (18000.0, 26000.0))
     altitude_difference_ft = sample_uniform(
-        rng, config, "altitude_difference_ft", (-3000.0, 3000.0)
+        rng, config, "altitude_difference_ft", (-2000.0, 2000.0)
     )
     a_speed_fps = sample_uniform(rng, config, "speed_fps", (650.0, 950.0))
     b_speed_fps = sample_uniform(rng, config, "speed_fps", (650.0, 950.0))
@@ -1245,8 +1369,10 @@ def build_summary(
         "eval_scenario_name": EVAL_SCENARIO_NAME,
         "actor_a_path": str(ACTOR_A_PATH),
         "actor_a_scenario_name": ACTOR_A_SCENARIO_NAME,
+        "actor_a_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)),
         "actor_b_path": str(ACTOR_B_PATH),
         "actor_b_scenario_name": ACTOR_B_SCENARIO_NAME,
+        "actor_b_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)),
         "num_episodes": total,
         "radar_degradation": radar_condition is not None,
         "initial_state_mode": INITIAL_STATE_MODE,
@@ -1735,6 +1861,112 @@ def plot_results(rows: List[Dict[str, object]], output_dir: Path) -> List[Path]:
     return plot_paths
 
 
+def plot_radar_summary(
+    summaries: List[Dict[str, object]],
+    output_dir: Path,
+) -> List[Path]:
+    """在雷达退化评估根目录生成跨 E0–E6 档位的汇总对比图表。"""
+    if not SAVE_PLOTS:
+        return []
+    if plt is None:
+        print("未安装 matplotlib，跳过雷达汇总图表绘制。")
+        return []
+    if not summaries:
+        return []
+
+    configure_plot_style()
+    plot_dir = output_dir / "plots"
+    plot_dir.mkdir(parents=True, exist_ok=True)
+
+    condition_ids = [str(item.get("condition_id", f"E{idx}")) for idx, item in enumerate(summaries)]
+    x = np.arange(len(condition_ids), dtype=np.float64)
+
+    a_win = np.asarray([float(item.get("actor_a_win_rate", 0.0)) * 100.0 for item in summaries])
+    b_win = np.asarray([float(item.get("actor_b_win_rate", 0.0)) * 100.0 for item in summaries])
+    tie_rate = np.asarray([float(item.get("tie_rate", 0.0)) * 100.0 for item in summaries])
+    a_reward = np.asarray([float(item.get("actor_a_avg_reward", 0.0)) for item in summaries])
+    b_reward = np.asarray([float(item.get("actor_b_avg_reward", 0.0)) for item in summaries])
+    reward_margin = np.asarray([float(item.get("avg_reward_margin", 0.0)) for item in summaries])
+
+    fig1, axes1 = plt.subplots(1, 2, figsize=(13.5, 5.2))
+    axes1[0].plot(x, a_win, marker="o", linewidth=2.0, label="Actor A 胜率", color=ACTOR_A_COLOR)
+    axes1[0].plot(x, b_win, marker="s", linewidth=2.0, label="Actor B 胜率", color=ACTOR_B_COLOR)
+    axes1[0].plot(x, tie_rate, marker="^", linewidth=1.8, linestyle="--", label="平局率", color=TIE_COLOR)
+    for idx in range(len(condition_ids)):
+        axes1[0].annotate(f"{a_win[idx]:.0f}%", (x[idx], a_win[idx]), textcoords="offset points", xytext=(0, 6), ha="center", fontsize=8, color=ACTOR_A_COLOR)
+        axes1[0].annotate(f"{b_win[idx]:.0f}%", (x[idx], b_win[idx]), textcoords="offset points", xytext=(0, -12), ha="center", fontsize=8, color=ACTOR_B_COLOR)
+    axes1[0].set_title("各雷达退化档位胜率与平局率")
+    axes1[0].set_xticks(x)
+    axes1[0].set_xticklabels(condition_ids)
+    axes1[0].set_xlabel("雷达退化档位")
+    axes1[0].set_ylabel("比例 (%)")
+    axes1[0].set_ylim(-5.0, 108.0)
+    axes1[0].grid(True, alpha=0.3)
+    axes1[0].legend()
+
+    axes1[1].plot(x, a_reward, marker="o", linewidth=2.0, label="Actor A 平均奖励", color=ACTOR_A_COLOR)
+    axes1[1].plot(x, b_reward, marker="s", linewidth=2.0, label="Actor B 平均奖励", color=ACTOR_B_COLOR)
+    axes1[1].plot(x, reward_margin, marker="D", linewidth=1.8, linestyle="--", label="平均奖励差 (A-B)", color="#2ca02c")
+    axes1[1].axhline(0.0, color="#333333", linewidth=0.9, alpha=0.6)
+    axes1[1].set_title("各雷达退化档位平均累计奖励与奖励差")
+    axes1[1].set_xticks(x)
+    axes1[1].set_xticklabels(condition_ids)
+    axes1[1].set_xlabel("雷达退化档位")
+    axes1[1].set_ylabel("累计奖励")
+    axes1[1].grid(True, alpha=0.3)
+    axes1[1].legend()
+    winrate_reward_path = save_plot(fig1, plot_dir, "radar_winrate_and_reward.png")
+
+    a_ao = np.asarray([float(item.get("actor_a_episode_mean_ao_avg_deg", 0.0)) for item in summaries])
+    b_ao = np.asarray([float(item.get("actor_b_episode_mean_ao_avg_deg", 0.0)) for item in summaries])
+    a_ta = np.asarray([float(item.get("actor_a_episode_mean_ta_avg_deg", 0.0)) for item in summaries])
+    b_ta = np.asarray([float(item.get("actor_b_episode_mean_ta_avg_deg", 0.0)) for item in summaries])
+    a_crash = np.asarray([float(item.get("actor_a_crash_rate", 0.0)) * 100.0 for item in summaries])
+    b_crash = np.asarray([float(item.get("actor_b_crash_rate", 0.0)) * 100.0 for item in summaries])
+    a_dropout = np.asarray([float(item.get("actor_a_radar_dropout_rate", 0.0)) * 100.0 for item in summaries])
+
+    fig2, axes2 = plt.subplots(1, 2, figsize=(13.5, 5.2))
+    axes2[0].plot(x, a_ao, marker="o", linewidth=2.0, label="Actor A 平均 AO", color=ACTOR_A_COLOR)
+    axes2[0].plot(x, b_ao, marker="s", linewidth=2.0, label="Actor B 平均 AO", color=ACTOR_B_COLOR)
+    axes2[0].plot(x, a_ta, marker="o", linewidth=1.6, linestyle="--", alpha=0.8, label="Actor A 平均 TA", color=ACTOR_A_COLOR)
+    axes2[0].plot(x, b_ta, marker="s", linewidth=1.6, linestyle="--", alpha=0.8, label="Actor B 平均 TA", color=ACTOR_B_COLOR)
+    axes2[0].set_title("各雷达退化档位整局平均 AO / TA")
+    axes2[0].set_xticks(x)
+    axes2[0].set_xticklabels(condition_ids)
+    axes2[0].set_xlabel("雷达退化档位")
+    axes2[0].set_ylabel("角度 (deg)")
+    axes2[0].grid(True, alpha=0.3)
+    axes2[0].legend()
+
+    axes2[1].plot(x, a_crash, marker="o", linewidth=2.0, label="Actor A 坠毁率", color=ACTOR_A_COLOR)
+    axes2[1].plot(x, b_crash, marker="s", linewidth=2.0, label="Actor B 坠毁率", color=ACTOR_B_COLOR)
+    axes2[1].plot(x, a_dropout, marker="^", linewidth=1.6, linestyle=":", label="实测雷达丢帧率", color=TIE_COLOR)
+    axes2[1].set_title("各雷达退化档位坠毁率与实测丢帧率")
+    axes2[1].set_xticks(x)
+    axes2[1].set_xticklabels(condition_ids)
+    axes2[1].set_xlabel("雷达退化档位")
+    axes2[1].set_ylabel("比例 (%)")
+    axes2[1].set_ylim(-2.0, max(60.0, float(np.max([a_crash.max(), b_crash.max(), a_dropout.max()])) + 8.0))
+    axes2[1].grid(True, alpha=0.3)
+    axes2[1].legend()
+    tactical_safety_path = save_plot(fig2, plot_dir, "radar_tactical_and_safety.png")
+
+    plot_paths = [winrate_reward_path, tactical_safety_path]
+    with (plot_dir / "plot_index.json").open("w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "plot_files": [str(path) for path in plot_paths],
+                "conditions": condition_ids,
+                "note": "跨雷达退化档位 E0–E6 对比汇总图。",
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+    print(f"雷达退化汇总图表目录: {plot_dir}")
+    return plot_paths
+
+
 def controller_action(
     controller: ActorController,
     obs: np.ndarray,
@@ -1906,18 +2138,65 @@ def save_results(
     return summary
 
 
+def select_radar_conditions() -> List[ExperimentCondition]:
+    """返回本次要运行的雷达退化档位列表；未筛选时返回完整 E0–E6。"""
+    from experiments.partial_observability_gru_eval import radar_conditions
+
+    all_conditions = list(radar_conditions(quick=False))
+    if not RADAR_LEVELS:
+        return all_conditions
+    by_level = {int(item.radar_level): item for item in all_conditions}
+    selected = []
+    for level in RADAR_LEVELS:
+        if level not in by_level:
+            raise ValueError(f"不支持的雷达退化档位: {level}，可选范围: {sorted(by_level)}")
+        selected.append(by_level[level])
+    return selected
+
+
+def build_radar_summary(
+    summaries: List[Dict[str, object]],
+    all_rows: List[Dict[str, object]],
+    output_dir: Path,
+) -> Dict[str, object]:
+    """汇总雷达多档评估结果、跨档位图表并写盘。"""
+    radar_summary_plots = [str(path) for path in plot_radar_summary(summaries, output_dir)]
+    summary = {
+        "experiment_name": EXPERIMENT_NAME,
+        "output_dir": str(output_dir),
+        "eval_scenario_name": EVAL_SCENARIO_NAME,
+        "actor_a_path": str(ACTOR_A_PATH),
+        "actor_a_scenario_name": ACTOR_A_SCENARIO_NAME,
+        "actor_a_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)),
+        "actor_b_path": str(ACTOR_B_PATH),
+        "actor_b_scenario_name": ACTOR_B_SCENARIO_NAME,
+        "actor_b_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)),
+        "radar_degradation": True,
+        "radar_seed": RADAR_SENSOR_SEED,
+        "seed": SEED,
+        "num_episodes_per_condition": NUM_EPISODES,
+        "num_episodes": len(all_rows),
+        "conditions": summaries,
+        "radar_summary_plot_files": radar_summary_plots,
+        "plot_files": radar_summary_plots + [path for item in summaries for path in item["plot_files"]],
+    }
+    save_csv(all_rows, output_dir / "all_episodes.csv")
+    save_summary(summary, output_dir / "summary.json")
+    return summary
+
+
 def run_radar_evaluation(
     env: SingleCombatEnv,
     actor_a: ActorController,
     actor_b: ActorController,
     output_dir: Path,
+    *,
+    worker_child: bool = False,
 ) -> Dict[str, object]:
     """双方同档退化，按参考脚本的 E0–E6 逐档评估并保存。"""
-    from experiments.partial_observability_gru_eval import radar_conditions
-
     all_rows = []
     summaries = []
-    for condition in radar_conditions(quick=False):
+    for condition in select_radar_conditions():
         print(f"\n{condition.condition_id} {condition.label}，双方同档，每档 {NUM_EPISODES} 局")
         # 初态与动作采样使用相同种子，传感器另用独立随机流。
         env.seed(SEED)
@@ -1931,20 +2210,132 @@ def run_radar_evaluation(
         summaries.append(save_results(rows, condition_dir, condition))
         all_rows.extend(rows)
 
-    summary = {
-        "experiment_name": EXPERIMENT_NAME,
-        "output_dir": str(output_dir),
-        "radar_degradation": True,
-        "radar_seed": RADAR_SENSOR_SEED,
-        "seed": SEED,
-        "num_episodes_per_condition": NUM_EPISODES,
-        "num_episodes": len(all_rows),
-        "conditions": summaries,
-        "plot_files": [path for item in summaries for path in item["plot_files"]],
-    }
-    save_csv(all_rows, output_dir / "all_episodes.csv")
-    save_summary(summary, output_dir / "summary.json")
-    return summary
+    if worker_child:
+        return summaries[0] if len(summaries) == 1 else {"conditions": summaries}
+    return build_radar_summary(summaries, all_rows, output_dir)
+
+
+def build_radar_worker_command(level: int, output_dir: Path) -> List[str]:
+    """构造单档雷达退化子进程命令，确保每个档位物理进程隔离且种子与串行严格一致。"""
+    command = [
+        sys.executable,
+        "-u",
+        str(Path(__file__).resolve()),
+        "--experiment-name",
+        str(EXPERIMENT_NAME),
+        "--eval-scenario-name",
+        str(EVAL_SCENARIO_NAME),
+        "--actor-a-path",
+        str(ACTOR_A_PATH),
+        "--actor-a-scenario-name",
+        str(ACTOR_A_SCENARIO_NAME),
+        "--actor-b-path",
+        str(ACTOR_B_PATH),
+        "--actor-b-scenario-name",
+        str(ACTOR_B_SCENARIO_NAME),
+        "--lowlevel-actor-path",
+        str(LOWLEVEL_ACTOR_PATH),
+        "--actor-a-lowlevel-actor-path",
+        str(resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)),
+        "--actor-b-lowlevel-actor-path",
+        str(resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)),
+        "--num-episodes",
+        str(NUM_EPISODES),
+        "--seed",
+        str(SEED),
+        "--device",
+        str(DEVICE),
+        "--deterministic",
+        "true" if DETERMINISTIC else "false",
+        "--radar-degradation",
+        "true",
+        "--radar-seed",
+        str(RADAR_SENSOR_SEED),
+        "--radar-levels",
+        str(level),
+        "--workers",
+        "1",
+        "--radar-worker-child",
+        "--win-reward-margin",
+        str(WIN_REWARD_MARGIN),
+        "--swap-actor-order",
+        "true" if SWAP_ACTOR_ORDER else "false",
+        "--random-side-swap",
+        "true" if RANDOM_SIDE_SWAP else "false",
+        "--initial-state-mode",
+        str(INITIAL_STATE_MODE),
+        "--random-initial-state-config-json",
+        json.dumps(RANDOM_INITIAL_STATE_CONFIG, ensure_ascii=False),
+        "--save-acmi",
+        "true" if SAVE_ACMI else "false",
+        "--acmi-episodes",
+        ",".join(str(item) for item in sorted(ACMI_EPISODES)) if ACMI_EPISODES else "none",
+        "--output-dir",
+        str(output_dir),
+        "--save-plots",
+        "true" if SAVE_PLOTS else "false",
+        "--plot-dpi",
+        str(PLOT_DPI),
+        "--moving-average-window",
+        str(MOVING_AVERAGE_WINDOW),
+        "--suppress-policy-debug-print",
+        "true" if SUPPRESS_POLICY_DEBUG_PRINT else "false",
+    ]
+    if CUSTOM_INITIAL_STATES is not None:
+        command.extend(
+            ["--custom-initial-states-json", json.dumps(CUSTOM_INITIAL_STATES, ensure_ascii=False)]
+        )
+    return command
+
+
+def run_radar_evaluation_parallel(output_dir: Path) -> Dict[str, object]:
+    """使用多个独立子进程按雷达退化档位并行运行，完成后按档位顺序汇总结果。"""
+    conditions = select_radar_conditions()
+    max_workers = min(int(WORKERS), len(conditions))
+    print(
+        f"启用多进程按雷达档位并行评估：共 {len(conditions)} 档，并行数 {max_workers}，每档 {NUM_EPISODES} 局",
+        flush=True,
+    )
+
+    def _run_one(condition: ExperimentCondition) -> Tuple[int, str]:
+        cmd = build_radar_worker_command(int(condition.radar_level), output_dir)
+        completed = subprocess.run(
+            cmd,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"雷达档位 {condition.condition_id} 子进程失败 (exit={completed.returncode}):\n"
+                f"STDOUT:\n{completed.stdout[-2000:]}\nSTDERR:\n{completed.stderr[-2000:]}"
+            )
+        return int(condition.radar_level), condition.condition_id
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_run_one, condition): condition for condition in conditions}
+        for future in as_completed(futures):
+            level, cid = future.result()
+            cond_summary = load_summary(output_dir / cid / "summary.json")
+            print(
+                f"[完成 {cid}] A胜率={float(cond_summary.get('actor_a_win_rate', 0.0)) * 100:.1f}% "
+                f"B胜率={float(cond_summary.get('actor_b_win_rate', 0.0)) * 100:.1f}% "
+                f"平局={float(cond_summary.get('tie_rate', 0.0)) * 100:.1f}% "
+                f"A均奖={float(cond_summary.get('actor_a_avg_reward', 0.0)):.2f} "
+                f"B均奖={float(cond_summary.get('actor_b_avg_reward', 0.0)):.2f}",
+                flush=True,
+            )
+
+    summaries: List[Dict[str, object]] = []
+    all_rows: List[Dict[str, object]] = []
+    for condition in conditions:
+        condition_dir = output_dir / condition.condition_id
+        summaries.append(load_summary(condition_dir / "summary.json"))
+        all_rows.extend(load_csv(condition_dir / "episodes.csv"))
+    return build_radar_summary(summaries, all_rows, output_dir)
 
 
 def plot_existing_results(result_dir: Path) -> Dict[str, object]:
@@ -1957,7 +2348,11 @@ def plot_existing_results(result_dir: Path) -> Dict[str, object]:
             plot_existing_results(result_dir / item["condition_id"])
             for item in summary["conditions"]
         ]
-        summary["plot_files"] = [
+        radar_summary_plots = [
+            str(path) for path in plot_radar_summary(summary["conditions"], result_dir)
+        ]
+        summary["radar_summary_plot_files"] = radar_summary_plots
+        summary["plot_files"] = radar_summary_plots + [
             path for item in summary["conditions"] for path in item["plot_files"]
         ]
         save_summary(summary, summary_path)
@@ -1982,12 +2377,15 @@ def plot_existing_results(result_dir: Path) -> Dict[str, object]:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
+    global RANDOM_INITIAL_STATE_CONFIG
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if not args.plot_only_result_dir and not (args.actor_a_path and args.actor_b_path):
         parser.error("对战评估需要指定 --actor-a-path 和 --actor-b-path。")
     if args.radar_seed < 0:
         parser.error("--radar-seed 不能为负数。")
+    if args.workers < 1:
+        parser.error("--workers 必须为正整数。")
     apply_cli_args(args)
 
     if PLOT_ONLY_RESULT_DIR is not None:
@@ -1998,32 +2396,62 @@ def main(argv: Optional[List[str]] = None) -> None:
     torch.manual_seed(SEED)
 
     device = resolve_device(DEVICE)
+    if device.type == "cpu":
+        # batch=1 小网络推理在多核 CPU 上默认 OpenMP 多线程反而显著变慢，固定为单线程。
+        torch.set_num_threads(1)
     output_dir = make_output_dir()
     print(f"输出目录: {output_dir}")
     print(f"使用设备: {device}")
 
     env = SingleCombatEnv(EVAL_SCENARIO_NAME)
     env.seed(SEED)
+    run_parallel_radar = False
 
     try:
-        lowlevel_policy = load_lowlevel_policy(device)
+        actor_a_lowlevel_path = resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)
+        actor_b_lowlevel_path = resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)
+        lowlevel_cache: Dict[Path, PPOActor] = {}
+
+        def get_lowlevel_policy(path: Path) -> PPOActor:
+            if path not in lowlevel_cache:
+                if path == Path(LOWLEVEL_ACTOR_PATH):
+                    lowlevel_cache[path] = load_lowlevel_policy(device)
+                else:
+                    lowlevel_cache[path] = load_lowlevel_policy(device, actor_path=path)
+            return lowlevel_cache[path]
+
+        actor_a_lowlevel_policy = get_lowlevel_policy(actor_a_lowlevel_path)
+        actor_b_lowlevel_policy = get_lowlevel_policy(actor_b_lowlevel_path)
         actor_a = load_controller(
             "actor_a",
             Path(ACTOR_A_PATH),
             ACTOR_A_SCENARIO_NAME,
-            lowlevel_policy,
+            actor_a_lowlevel_policy,
             device,
         )
         actor_b = load_controller(
             "actor_b",
             Path(ACTOR_B_PATH),
             ACTOR_B_SCENARIO_NAME,
-            lowlevel_policy,
+            actor_b_lowlevel_policy,
             device,
         )
         validate_setup(env, [actor_a, actor_b])
-        if RADAR_DEGRADATION:
-            summary = run_radar_evaluation(env, actor_a, actor_b, output_dir)
+        RANDOM_INITIAL_STATE_CONFIG = resolve_random_initial_state_config(
+            getattr(env.config, "task", ""),
+            RANDOM_INITIAL_STATE_CONFIG,
+            explicit_distance=_RANDOM_DISTANCE_EXPLICITLY_SET,
+        )
+        if RADAR_DEGRADATION and WORKERS > 1 and not args.radar_worker_child and len(select_radar_conditions()) > 1:
+            run_parallel_radar = True
+        elif RADAR_DEGRADATION:
+            summary = run_radar_evaluation(
+                env,
+                actor_a,
+                actor_b,
+                output_dir,
+                worker_child=bool(args.radar_worker_child),
+            )
         else:
             rows = [
                 run_episode(episode, env, actor_a, actor_b, output_dir)
@@ -2032,7 +2460,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     finally:
         env.close()
 
-    if not RADAR_DEGRADATION:
+    if run_parallel_radar:
+        summary = run_radar_evaluation_parallel(output_dir)
+    elif not RADAR_DEGRADATION:
         summary = save_results(rows, output_dir)
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))

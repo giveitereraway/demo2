@@ -130,9 +130,10 @@ exp="${EXP_NAME:-1v1_tactical_${variant}_${obs_tag}_${num_env_steps}}"
 
 echo "env=${env}, scenario=${scenario}, algo=${algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, exp=${exp}, seed=${seed}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, eval=${n_eval_rollout_threads}x${eval_episodes}"
 
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" python train/train_jsbsim.py \
+. ./train/device.sh || exit 1
+run_jsbsim_training \
     --env-name "$env" --algorithm-name "$algo" --scenario-name "$scenario" --experiment-name "$exp" \
-    --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 --cuda \
+    --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 \
     --log-interval 1 --save-interval 10 \
     --use-selfplay --selfplay-algorithm "$selfplay_algo" --n-choose-opponents "$n_choose_opponents" \
     --use-eval --n-eval-rollout-threads "$n_eval_rollout_threads" --eval-interval 10 --eval-episodes "$eval_episodes" \

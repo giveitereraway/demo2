@@ -61,11 +61,12 @@ case "$observation" in
         ;;
 esac
 
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" python train/train_jsbsim.py \
+. ./train/device.sh || exit 1
+run_jsbsim_training \
     --env-name SingleControl --scenario-name 1/heading \
     --algorithm-name ppo --experiment-name "$exp" \
     --policy-loss "$loss" --memory-encoder "$encoder" "$@" \
-    --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 --cuda \
+    --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 \
     --log-interval 1 --save-interval 1 \
     --num-mini-batch "$num_mini_batch" --buffer-size 3000 --num-env-steps "$num_env_steps" \
     --lr 3e-4 --gamma 0.99 --ppo-epoch "$ppo_epoch" --clip-param 0.2 \

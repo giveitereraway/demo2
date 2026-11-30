@@ -89,9 +89,10 @@ exp="${EXP_NAME:-$exp}"
 
 echo "env=${env}, scenario=${scenario}, algo=${algo}, policy_loss=${policy_loss}, exp=${exp}, seed=${seed}, obs=${observation}, opponents=${n_choose_opponents}"
 
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" python train/train_jsbsim.py \
+. ./train/device.sh || exit 1
+run_jsbsim_training \
     --env-name "$env" --algorithm-name "$algo" --scenario-name "$scenario" --experiment-name "$exp" \
-    --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 --cuda \
+    --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 \
     --log-interval 1 --save-interval 10 \
     --use-selfplay --selfplay-algorithm fsp --n-choose-opponents "$n_choose_opponents" \
     --use-eval --n-eval-rollout-threads 8 --eval-interval 10 --eval-episodes 32 \

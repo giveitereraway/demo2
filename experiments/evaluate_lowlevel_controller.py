@@ -11,7 +11,7 @@
 3、20✖45=900个 episode, 每个episode最多跑30秒, 如果 episode 内无物理越界且末端误差满足阈值，则认为成功。
 
 使用 --fixed-sequence 时，每个种子飞行一次，连续执行 4 段各 30 秒的指令。
-使用 --observation-degradation 时，每个 E0–E6 档位复用同一批单指令试验。
+使用 --observation-degradation 时，每个 E0–E5 档位复用同一批单指令试验。
 可同时传入 --ppo-gru、--ppo-igru 等权重参数，在一张图上对比各模型。
 """
 
@@ -139,7 +139,7 @@ class EvaluationJob:
     model_name: str | None = None
 
 
-# E0 为干净观测，E1–E3 沿用训练档位，E4–E6 评估更强的退化。
+# E0 为干净观测，E1–E3 沿用训练档位，E4–E5 评估更强的退化。
 OBSERVATION_DEGRADATION_CONDITIONS = tuple(
     ObservationCondition(f"E{level}", spec)
     for level, spec in enumerate((
@@ -147,7 +147,6 @@ OBSERVATION_DEGRADATION_CONDITIONS = tuple(
         *HEADING_MIXED_DEGRADATION_SPECS[1:],
         HeadingDegradationSpec(0.40, 4, 75.0, 7.0, 7.0),
         HeadingDegradationSpec(0.50, 5, 100.0, 9.0, 9.0),
-        HeadingDegradationSpec(0.60, 6, 125.0, 11.0, 11.0),
     ))
 )
 
@@ -197,7 +196,7 @@ def parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group()
     add_fixed_sequence_argument(mode)
     mode.add_argument("--observation-degradation", action="store_true",
-                      help="对单指令试验逐档评估 E0–E6 观测退化。")
+                      help="对单指令试验逐档评估 E0–E5 观测退化。")
     parser.add_argument("--device", default=DEVICE, help="推理设备，例如 cpu 或 cuda:0。")
     parser.add_argument("--workers", type=int, default=1, help="并行评估的进程数，仅支持 CPU。")
     parser.add_argument("--no-timeseries", action="store_true")

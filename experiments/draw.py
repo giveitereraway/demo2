@@ -31,6 +31,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RESULT_ROOT = REPO_ROOT / "experiments" / "outputs"
 # N局滑动平均的默认窗口；手动改这里即可改变不传 --window 时的曲线平滑程度。
 DEFAULT_MOVING_AVERAGE_WINDOW = 20
+DEFAULT_ACTOR_A_LABEL = "Actor A"
+DEFAULT_ACTOR_B_LABEL = "Actor B"
 
 ACTOR_A_COLOR = "#C44E52"
 ACTOR_B_COLOR = "#4C72B0"
@@ -91,8 +93,15 @@ def load_result(result_dir: Path) -> Dict[str, Any]:
 
     rows = load_csv(result_dir / "episodes.csv")
     summary = load_json(result_dir / "summary.json")
+    condition_id = str(summary.get("condition_id") or "").strip()
     name = str(summary.get("experiment_name") or result_dir.name)
-    return {"result_dir": result_dir, "rows": rows, "summary": summary, "name": name}
+    return {
+        "result_dir": result_dir,
+        "rows": rows,
+        "summary": summary,
+        "name": name,
+        "condition_id": condition_id,
+    }
 
 
 def has_columns(rows: Sequence[Dict[str, str]], columns: Sequence[str]) -> bool:
@@ -301,7 +310,15 @@ def annotate_bars(ax, bars, fmt: str = "{:.2f}", dy: float = 3.0) -> None:
         )
 
 
-def plot_reward_curve(result: Dict[str, Any], output_dir: Path, formats: Sequence[str], dpi: int, window: int) -> Optional[List[Path]]:
+def plot_reward_curve(
+    result: Dict[str, Any],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    window: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     rows = result["rows"]
     if not has_columns(rows, ["actor_a_reward", "actor_b_reward"]):
         print(f"跳过奖励曲线，缺少 actor_a_reward 或 actor_b_reward: {result['result_dir']}")
@@ -312,14 +329,22 @@ def plot_reward_curve(result: Dict[str, Any], output_dir: Path, formats: Sequenc
     actor_b = numeric_series(rows, "actor_b_reward")
 
     fig, ax = plt.subplots(figsize=(8.2, 4.8))
-    plot_with_average(ax, x, actor_a, "Actor A", ACTOR_A_COLOR, window)
-    plot_with_average(ax, x, actor_b, "Actor B", ACTOR_B_COLOR, window)
+    plot_with_average(ax, x, actor_a, actor_a_label, ACTOR_A_COLOR, window)
+    plot_with_average(ax, x, actor_b, actor_b_label, ACTOR_B_COLOR, window)
     setup_axis(ax, "Episode", "累计奖励", "每回合累计奖励变化")
     ax.legend(frameon=False, ncol=2)
     return save_figure(fig, output_dir, "reward_curve", formats, dpi)
 
 
-def plot_reward_margin_curve(result: Dict[str, Any], output_dir: Path, formats: Sequence[str], dpi: int, window: int) -> Optional[List[Path]]:
+def plot_reward_margin_curve(
+    result: Dict[str, Any],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    window: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     rows = result["rows"]
     if not has_columns(rows, ["actor_a_reward", "actor_b_reward"]):
         print(f"跳过奖励差曲线，缺少奖励字段: {result['result_dir']}")
@@ -332,13 +357,20 @@ def plot_reward_margin_curve(result: Dict[str, Any], output_dir: Path, formats: 
     ax.axhline(0.0, color="#333333", linewidth=1.0)
     ax.fill_between(x, margin, 0, where=margin >= 0, color=ACTOR_A_COLOR, alpha=0.14, interpolate=True)
     ax.fill_between(x, margin, 0, where=margin < 0, color=ACTOR_B_COLOR, alpha=0.14, interpolate=True)
-    plot_with_average(ax, x, margin, "A-B 奖励差", MARGIN_COLOR, window)
-    setup_axis(ax, "Episode", "Actor A 奖励 - Actor B 奖励", "奖励差变化")
+    plot_with_average(ax, x, margin, f"{actor_a_label} - {actor_b_label} 奖励差", MARGIN_COLOR, window)
+    setup_axis(ax, "Episode", f"{actor_a_label} 奖励 - {actor_b_label} 奖励", "奖励差变化")
     ax.legend(frameon=False)
     return save_figure(fig, output_dir, "reward_margin_curve", formats, dpi)
 
 
-def plot_win_rate_curve(result: Dict[str, Any], output_dir: Path, formats: Sequence[str], dpi: int) -> Optional[List[Path]]:
+def plot_win_rate_curve(
+    result: Dict[str, Any],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     rows = result["rows"]
     if not has_columns(rows, ["winner"]):
         print(f"跳过累计胜率曲线，缺少 winner 字段: {result['result_dir']}")
@@ -352,8 +384,8 @@ def plot_win_rate_curve(result: Dict[str, Any], output_dir: Path, formats: Seque
     tie_rate = np.cumsum([winner == "tie" for winner in winners]) / denominator
 
     fig, ax = plt.subplots(figsize=(8.2, 4.8))
-    ax.plot(x, actor_a_rate, color=ACTOR_A_COLOR, linewidth=2.0, label="Actor A 累计胜率")
-    ax.plot(x, actor_b_rate, color=ACTOR_B_COLOR, linewidth=2.0, label="Actor B 累计胜率")
+    ax.plot(x, actor_a_rate, color=ACTOR_A_COLOR, linewidth=2.0, label=f"{actor_a_label} 累计胜率")
+    ax.plot(x, actor_b_rate, color=ACTOR_B_COLOR, linewidth=2.0, label=f"{actor_b_label} 累计胜率")
     ax.plot(x, tie_rate, color=TIE_COLOR, linewidth=2.0, label="累计平局率")
     setup_axis(ax, "Episode", "比例", "累计胜率和平局率")
     ax.set_ylim(-0.02, 1.02)
@@ -362,14 +394,21 @@ def plot_win_rate_curve(result: Dict[str, Any], output_dir: Path, formats: Seque
     return save_figure(fig, output_dir, "win_rate_curve", formats, dpi)
 
 
-def plot_outcome_bar(result: Dict[str, Any], output_dir: Path, formats: Sequence[str], dpi: int) -> Optional[List[Path]]:
+def plot_outcome_bar(
+    result: Dict[str, Any],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     rows = result["rows"]
     if not rows:
         print(f"跳过胜负平柱状图，episodes.csv 为空: {result['result_dir']}")
         return None
 
     rates = outcome_rates(result["summary"], rows)
-    labels = ["Actor A 胜", "Actor B 胜", "平局"]
+    labels = [f"{actor_a_label} 胜", f"{actor_b_label} 胜", "平局"]
     values = [rates["actor_a"], rates["actor_b"], rates["tie"]]
     colors = [ACTOR_A_COLOR, ACTOR_B_COLOR, TIE_COLOR]
 
@@ -394,7 +433,15 @@ def has_aota_columns(rows: Sequence[Dict[str, str]]) -> bool:
     )
 
 
-def plot_aota_curve(result: Dict[str, Any], output_dir: Path, formats: Sequence[str], dpi: int, window: int) -> Optional[List[Path]]:
+def plot_aota_curve(
+    result: Dict[str, Any],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    window: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     rows = result["rows"]
     if not has_aota_columns(rows):
         print(f"跳过 AO/TA 曲线，缺少 episode mean AO/TA 字段: {result['result_dir']}")
@@ -403,15 +450,15 @@ def plot_aota_curve(result: Dict[str, Any], output_dir: Path, formats: Sequence[
     x = episode_axis(rows)
     fig, axes = plt.subplots(2, 1, figsize=(8.2, 7.2), sharex=True)
 
-    plot_with_average(axes[0], x, numeric_series(rows, "actor_a_episode_mean_ao_deg"), "Actor A AO", ACTOR_A_COLOR, window)
-    plot_with_average(axes[0], x, numeric_series(rows, "actor_b_episode_mean_ao_deg"), "Actor B AO", ACTOR_B_COLOR, window)
+    plot_with_average(axes[0], x, numeric_series(rows, "actor_a_episode_mean_ao_deg"), f"{actor_a_label} AO", ACTOR_A_COLOR, window)
+    plot_with_average(axes[0], x, numeric_series(rows, "actor_b_episode_mean_ao_deg"), f"{actor_b_label} AO", ACTOR_B_COLOR, window)
     setup_axis(axes[0], "", "AO (deg)", "平均方位进入角 AO")
     axes[0].set_ylim(0, 180)
     axes[0].axhline(90, color="#666666", linestyle=":", linewidth=1.0, alpha=0.8)
     axes[0].legend(frameon=False, ncol=2)
 
-    plot_with_average(axes[1], x, numeric_series(rows, "actor_a_episode_mean_ta_deg"), "Actor A TA", ACTOR_A_COLOR, window)
-    plot_with_average(axes[1], x, numeric_series(rows, "actor_b_episode_mean_ta_deg"), "Actor B TA", ACTOR_B_COLOR, window)
+    plot_with_average(axes[1], x, numeric_series(rows, "actor_a_episode_mean_ta_deg"), f"{actor_a_label} TA", ACTOR_A_COLOR, window)
+    plot_with_average(axes[1], x, numeric_series(rows, "actor_b_episode_mean_ta_deg"), f"{actor_b_label} TA", ACTOR_B_COLOR, window)
     setup_axis(axes[1], "Episode", "TA (deg)", "平均目标方位角 TA")
     axes[1].set_ylim(0, 180)
     axes[1].axhline(90, color="#666666", linestyle=":", linewidth=1.0, alpha=0.8)
@@ -420,7 +467,14 @@ def plot_aota_curve(result: Dict[str, Any], output_dir: Path, formats: Sequence[
     return save_figure(fig, output_dir, "aota_curve", formats, dpi)
 
 
-def plot_aota_summary_bar(result: Dict[str, Any], output_dir: Path, formats: Sequence[str], dpi: int) -> Optional[List[Path]]:
+def plot_aota_summary_bar(
+    result: Dict[str, Any],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     rows = result["rows"]
     if not has_aota_columns(rows):
         print(f"跳过 AO/TA 统计柱状图，缺少 episode mean AO/TA 字段: {result['result_dir']}")
@@ -454,7 +508,7 @@ def plot_aota_summary_bar(result: Dict[str, Any], output_dir: Path, formats: Seq
         yerr=actor_a_stds,
         capsize=4,
         color=ACTOR_A_COLOR,
-        label="Actor A",
+        label=actor_a_label,
         edgecolor="#333333",
         linewidth=0.6,
     )
@@ -465,7 +519,7 @@ def plot_aota_summary_bar(result: Dict[str, Any], output_dir: Path, formats: Seq
         yerr=actor_b_stds,
         capsize=4,
         color=ACTOR_B_COLOR,
-        label="Actor B",
+        label=actor_b_label,
         edgecolor="#333333",
         linewidth=0.6,
     )
@@ -516,19 +570,51 @@ def write_figure_index(output_dir: Path, payload: Dict[str, Any]) -> Path:
     return path
 
 
-def draw_single_result(result_dir: Path, output_dir: Path, formats: Sequence[str], dpi: int, window: int) -> Dict[str, Any]:
+def draw_single_result(
+    result_dir: Path,
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    window: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Dict[str, Any]:
     """为单个实验目录绘制论文插图。"""
     result = load_result(result_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     figure_records: List[Dict[str, Any]] = []
     plotters = [
-        ("reward_curve", "每回合 Actor A/B 累计奖励曲线", lambda: plot_reward_curve(result, output_dir, formats, dpi, window)),
-        ("reward_margin_curve", "每回合 Actor A-B 奖励差曲线", lambda: plot_reward_margin_curve(result, output_dir, formats, dpi, window)),
-        ("win_rate_curve", "累计胜率和平局率曲线", lambda: plot_win_rate_curve(result, output_dir, formats, dpi)),
-        ("outcome_bar", "最终胜负平比例柱状图", lambda: plot_outcome_bar(result, output_dir, formats, dpi)),
-        ("aota_curve", "双方 episode mean AO/TA 曲线", lambda: plot_aota_curve(result, output_dir, formats, dpi, window)),
-        ("aota_summary_bar", "双方 episode mean AO/TA 均值与标准差柱状图", lambda: plot_aota_summary_bar(result, output_dir, formats, dpi)),
+        (
+            "reward_curve",
+            f"每回合 {actor_a_label}/{actor_b_label} 累计奖励曲线",
+            lambda: plot_reward_curve(result, output_dir, formats, dpi, window, actor_a_label, actor_b_label),
+        ),
+        (
+            "reward_margin_curve",
+            f"每回合 {actor_a_label}-{actor_b_label} 奖励差曲线",
+            lambda: plot_reward_margin_curve(result, output_dir, formats, dpi, window, actor_a_label, actor_b_label),
+        ),
+        (
+            "win_rate_curve",
+            "累计胜率和平局率曲线",
+            lambda: plot_win_rate_curve(result, output_dir, formats, dpi, actor_a_label, actor_b_label),
+        ),
+        (
+            "outcome_bar",
+            "最终胜负平比例柱状图",
+            lambda: plot_outcome_bar(result, output_dir, formats, dpi, actor_a_label, actor_b_label),
+        ),
+        (
+            "aota_curve",
+            "双方 episode mean AO/TA 曲线",
+            lambda: plot_aota_curve(result, output_dir, formats, dpi, window, actor_a_label, actor_b_label),
+        ),
+        (
+            "aota_summary_bar",
+            "双方 episode mean AO/TA 均值与标准差柱状图",
+            lambda: plot_aota_summary_bar(result, output_dir, formats, dpi, actor_a_label, actor_b_label),
+        ),
     ]
 
     for name, description, plotter in plotters:
@@ -543,6 +629,8 @@ def draw_single_result(result_dir: Path, output_dir: Path, formats: Sequence[str
         "moving_average_window": window,
         "dpi": dpi,
         "formats": list(formats),
+        "actor_a_label": actor_a_label,
+        "actor_b_label": actor_b_label,
         "key_metrics": collect_key_metrics(result),
         "figures": figure_records,
     }
@@ -550,6 +638,14 @@ def draw_single_result(result_dir: Path, output_dir: Path, formats: Sequence[str
     print(f"已生成单实验论文插图: {output_dir}")
     print(f"索引文件: {index_path}")
     return payload
+
+
+def _result_dir_sort_key(path: Path) -> Tuple[int, int, str]:
+    """对 E0/E1/.../E10 形式档位目录按数字自然排序，其余目录按名称排序。"""
+    name = path.name
+    if len(name) >= 2 and name[0] in {"E", "e"} and name[1:].isdigit():
+        return (0, int(name[1:]), name)
+    return (1, 0, name)
 
 
 def scan_result_dirs(result_root: Path) -> List[Path]:
@@ -564,12 +660,15 @@ def scan_result_dirs(result_root: Path) -> List[Path]:
             for child in result_root.iterdir()
             if child.is_dir() and all((child / name).exists() for name in REQUIRED_RESULT_FILES)
         ],
-        key=lambda path: path.name,
+        key=_result_dir_sort_key,
     )
 
 
 def compact_label(result: Dict[str, Any]) -> str:
-    """生成适合横轴显示的实验名。"""
+    """生成适合横轴显示的实验名；多档雷达退化子目录优先使用 condition_id（如 E0–E6）。"""
+    condition_id = str(result.get("condition_id") or "").strip()
+    if condition_id:
+        return condition_id
     name = str(result["name"])
     if "_vs_" in name:
         task, pair = name.split("_", 1)
@@ -586,7 +685,21 @@ def compact_label(result: Dict[str, Any]) -> str:
     return name
 
 
-def comparison_win_rate_bar(results: Sequence[Dict[str, Any]], output_dir: Path, formats: Sequence[str], dpi: int) -> List[Path]:
+def comparison_xlabel(results: Sequence[Dict[str, Any]]) -> str:
+    """若全部为带 condition_id 的雷达退化档位，标注横轴为雷达退化档位。"""
+    if results and all(str(item.get("condition_id") or "").strip() for item in results):
+        return "雷达退化档位"
+    return ""
+
+
+def comparison_win_rate_bar(
+    results: Sequence[Dict[str, Any]],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> List[Path]:
     labels = [compact_label(result) for result in results]
     rates = [outcome_rates(result["summary"], result["rows"]) for result in results]
     actor_a = [item["actor_a"] for item in rates]
@@ -597,10 +710,10 @@ def comparison_win_rate_bar(results: Sequence[Dict[str, Any]], output_dir: Path,
     width = 0.25
     fig_width = max(9.0, len(results) * 1.45)
     fig, ax = plt.subplots(figsize=(fig_width, 5.0))
-    ax.bar(x - width, actor_a, width, color=ACTOR_A_COLOR, label="Actor A 胜率", edgecolor="#333333", linewidth=0.5)
-    ax.bar(x, actor_b, width, color=ACTOR_B_COLOR, label="Actor B 胜率", edgecolor="#333333", linewidth=0.5)
+    ax.bar(x - width, actor_a, width, color=ACTOR_A_COLOR, label=f"{actor_a_label} 胜率", edgecolor="#333333", linewidth=0.5)
+    ax.bar(x, actor_b, width, color=ACTOR_B_COLOR, label=f"{actor_b_label} 胜率", edgecolor="#333333", linewidth=0.5)
     ax.bar(x + width, ties, width, color=TIE_COLOR, label="平局率", edgecolor="#333333", linewidth=0.5)
-    setup_axis(ax, "", "比例", "多组实验胜负平对比")
+    setup_axis(ax, comparison_xlabel(results), "比例", "多组实验胜负平对比")
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylim(0, 1.05)
@@ -609,7 +722,14 @@ def comparison_win_rate_bar(results: Sequence[Dict[str, Any]], output_dir: Path,
     return save_figure(fig, output_dir, "comparison_win_rate_bar", formats, dpi)
 
 
-def comparison_reward_bar(results: Sequence[Dict[str, Any]], output_dir: Path, formats: Sequence[str], dpi: int) -> List[Path]:
+def comparison_reward_bar(
+    results: Sequence[Dict[str, Any]],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> List[Path]:
     labels = [compact_label(result) for result in results]
     actor_a_mean = [summary_or_mean(result["summary"], result["rows"], "actor_a_avg_reward", "actor_a_reward") or 0.0 for result in results]
     actor_b_mean = [summary_or_mean(result["summary"], result["rows"], "actor_b_avg_reward", "actor_b_reward") or 0.0 for result in results]
@@ -628,7 +748,7 @@ def comparison_reward_bar(results: Sequence[Dict[str, Any]], output_dir: Path, f
         yerr=actor_a_std,
         capsize=3,
         color=ACTOR_A_COLOR,
-        label="Actor A 平均奖励",
+        label=f"{actor_a_label} 平均奖励",
         edgecolor="#333333",
         linewidth=0.5,
     )
@@ -639,18 +759,25 @@ def comparison_reward_bar(results: Sequence[Dict[str, Any]], output_dir: Path, f
         yerr=actor_b_std,
         capsize=3,
         color=ACTOR_B_COLOR,
-        label="Actor B 平均奖励",
+        label=f"{actor_b_label} 平均奖励",
         edgecolor="#333333",
         linewidth=0.5,
     )
-    setup_axis(ax, "", "平均累计奖励", "多组实验平均奖励对比")
+    setup_axis(ax, comparison_xlabel(results), "平均累计奖励", "多组实验平均奖励对比")
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.legend(frameon=False, ncol=2)
     return save_figure(fig, output_dir, "comparison_reward_bar", formats, dpi)
 
 
-def comparison_aota_bar(results: Sequence[Dict[str, Any]], output_dir: Path, formats: Sequence[str], dpi: int) -> Optional[List[Path]]:
+def comparison_aota_bar(
+    results: Sequence[Dict[str, Any]],
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+) -> Optional[List[Path]]:
     aota_results = [result for result in results if has_aota_columns(result["rows"])]
     if not aota_results:
         print("跳过多实验 AO/TA 对比图，未发现包含 AO/TA 字段的实验。")
@@ -699,7 +826,7 @@ def comparison_aota_bar(results: Sequence[Dict[str, Any]], output_dir: Path, for
             yerr=actor_a_std,
             capsize=3,
             color=ACTOR_A_COLOR,
-            label="Actor A",
+            label=actor_a_label,
             edgecolor="#333333",
             linewidth=0.5,
         )
@@ -710,7 +837,7 @@ def comparison_aota_bar(results: Sequence[Dict[str, Any]], output_dir: Path, for
             yerr=actor_b_std,
             capsize=3,
             color=ACTOR_B_COLOR,
-            label="Actor B",
+            label=actor_b_label,
             edgecolor="#333333",
             linewidth=0.5,
         )
@@ -719,13 +846,23 @@ def comparison_aota_bar(results: Sequence[Dict[str, Any]], output_dir: Path, for
         ax.axhline(90, color="#666666", linestyle=":", linewidth=1.0, alpha=0.8)
         ax.legend(frameon=False, ncol=2)
 
+    axes[1].set_xlabel(comparison_xlabel(aota_results))
     axes[1].set_xticks(x)
     axes[1].set_xticklabels(labels)
     return save_figure(fig, output_dir, "comparison_aota_bar", formats, dpi)
 
 
-def draw_all_results(result_root: Path, output_dir: Path, formats: Sequence[str], dpi: int, window: int) -> Dict[str, Any]:
-    """扫描结果根目录并生成跨实验对比图。"""
+def draw_all_results(
+    result_root: Path,
+    output_dir: Path,
+    formats: Sequence[str],
+    dpi: int,
+    window: int,
+    actor_a_label: str = DEFAULT_ACTOR_A_LABEL,
+    actor_b_label: str = DEFAULT_ACTOR_B_LABEL,
+    include_subruns: bool = False,
+) -> Dict[str, Any]:
+    """扫描结果根目录并生成跨实验对比图；开启 include_subruns 时同时为各子目录生成单实验插图。"""
     result_dirs = scan_result_dirs(result_root)
     if not result_dirs:
         raise FileNotFoundError(f"未在 {result_root} 下找到包含 episodes.csv 和 summary.json 的实验目录")
@@ -734,15 +871,22 @@ def draw_all_results(result_root: Path, output_dir: Path, formats: Sequence[str]
     output_dir.mkdir(parents=True, exist_ok=True)
     figure_records: List[Dict[str, Any]] = []
 
-    paths = comparison_win_rate_bar(results, output_dir, formats, dpi)
-    append_figure(figure_records, "comparison_win_rate_bar", "多实验 A/B/Tie 比例分组柱状图", paths)
+    paths = comparison_win_rate_bar(results, output_dir, formats, dpi, actor_a_label, actor_b_label)
+    append_figure(figure_records, "comparison_win_rate_bar", f"多实验 {actor_a_label}/{actor_b_label}/Tie 比例分组柱状图", paths)
 
-    paths = comparison_reward_bar(results, output_dir, formats, dpi)
-    append_figure(figure_records, "comparison_reward_bar", "多实验 A/B 平均奖励分组柱状图", paths)
+    paths = comparison_reward_bar(results, output_dir, formats, dpi, actor_a_label, actor_b_label)
+    append_figure(figure_records, "comparison_reward_bar", f"多实验 {actor_a_label}/{actor_b_label} 平均奖励分组柱状图", paths)
 
-    paths = comparison_aota_bar(results, output_dir, formats, dpi)
+    paths = comparison_aota_bar(results, output_dir, formats, dpi, actor_a_label, actor_b_label)
     if paths:
         append_figure(figure_records, "comparison_aota_bar", "多实验双方 episode mean AO/TA 对比图", paths)
+
+    subrun_outputs: List[str] = []
+    if include_subruns:
+        for sub_dir in result_dirs:
+            sub_out = sub_dir / "paper_figures"
+            draw_single_result(sub_dir, sub_out, formats, dpi, window, actor_a_label, actor_b_label)
+            subrun_outputs.append(str(sub_out))
 
     payload = {
         "mode": "all",
@@ -752,8 +896,11 @@ def draw_all_results(result_root: Path, output_dir: Path, formats: Sequence[str]
         "moving_average_window": window,
         "dpi": dpi,
         "formats": list(formats),
+        "actor_a_label": actor_a_label,
+        "actor_b_label": actor_b_label,
         "experiments": [collect_key_metrics(result) for result in results],
         "figures": figure_records,
+        "subrun_output_dirs": subrun_outputs,
     }
     index_path = write_figure_index(output_dir, payload)
     print(f"已生成多实验论文插图: {output_dir}")
@@ -766,10 +913,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--result-dir", default=None, help="单个实验结果目录，需包含 episodes.csv 和 summary.json。")
     parser.add_argument("--result-root", default=str(DEFAULT_RESULT_ROOT), help="批量扫描的实验输出根目录。")
     parser.add_argument("--all", action="store_true", help="扫描 result-root 下所有实验目录并生成跨实验对比图。")
+    parser.add_argument("--include-subruns", action="store_true", help="配合 --all 使用：同时为扫描到的每个子目录生成各自 paper_figures/ 单实验插图。")
     parser.add_argument("--output-dir", default=None, help="图片输出目录；默认写入 paper_figures/。")
     parser.add_argument("--window", type=int, default=DEFAULT_MOVING_AVERAGE_WINDOW, help="滑动平均窗口大小。")
     parser.add_argument("--dpi", type=int, default=300, help="图片导出 DPI。")
     parser.add_argument("--formats", type=parse_formats, default=parse_formats("png,pdf"), help="导出格式，逗号分隔，例如 png,pdf。")
+    parser.add_argument("--actor-a-label", default=DEFAULT_ACTOR_A_LABEL, help="图例中 Actor A 的显示名称。")
+    parser.add_argument("--actor-b-label", default=DEFAULT_ACTOR_B_LABEL, help="图例中 Actor B 的显示名称。")
     return parser
 
 
@@ -781,13 +931,24 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     window = max(1, int(args.window))
     dpi = max(72, int(args.dpi))
     formats = args.formats
+    actor_a_label = str(args.actor_a_label)
+    actor_b_label = str(args.actor_b_label)
 
     if args.all:
         result_root = resolve_path(args.result_root)
         assert result_root is not None
         output_dir = resolve_path(args.output_dir, result_root / "paper_figures")
         assert output_dir is not None
-        draw_all_results(result_root, output_dir, formats, dpi, window)
+        draw_all_results(
+            result_root,
+            output_dir,
+            formats,
+            dpi,
+            window,
+            actor_a_label=actor_a_label,
+            actor_b_label=actor_b_label,
+            include_subruns=bool(args.include_subruns),
+        )
         return
 
     if not args.result_dir:
@@ -797,7 +958,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     assert result_dir is not None
     output_dir = resolve_path(args.output_dir, result_dir / "paper_figures")
     assert output_dir is not None
-    draw_single_result(result_dir, output_dir, formats, dpi, window)
+    draw_single_result(
+        result_dir,
+        output_dir,
+        formats,
+        dpi,
+        window,
+        actor_a_label=actor_a_label,
+        actor_b_label=actor_b_label,
+    )
 
 
 if __name__ == "__main__":
