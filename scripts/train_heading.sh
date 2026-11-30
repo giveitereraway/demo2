@@ -2,18 +2,21 @@
 # 约 2e7 环境步快速检测试验：
 #   NUM_ENV_STEPS=2e7 sh scripts/train_heading.sh clip gru mixed
 #   NUM_ENV_STEPS=2e7 sh scripts/train_heading.sh spo gru_attention mixed
-# 正式多随机种子实验（默认 99,936,000 环境步，SEED=1,2,3）：
+# 正式多随机种子实验（默认 99,936,000 环境步，SEED=1,2,3；默认 CPU，USE_CUDA=1 启用 GPU）：
 #   SEED=1 sh scripts/train_heading.sh clip mlp mixed
 #   SEED=1 sh scripts/train_heading.sh clip gru mixed
 #   SEED=1 sh scripts/train_heading.sh clip lstm mixed
 #   SEED=1 sh scripts/train_heading.sh clip igru mixed
+#   SEED=1 sh scripts/train_heading.sh clip temporal_attention mixed
+#   SEED=1 sh scripts/train_heading.sh clip gru_attention mixed
 #   SEED=1 sh scripts/train_heading.sh spo mlp mixed
+#   SEED=1 sh scripts/train_heading.sh spo gru mixed
+#   SEED=1 sh scripts/train_heading.sh spo lstm mixed
+#   SEED=1 sh scripts/train_heading.sh spo igru mixed
+#   SEED=1 sh scripts/train_heading.sh spo temporal_attention mixed
+#   SEED=1 sh scripts/train_heading.sh spo gru_attention mixed
 #   SEED=1 sh scripts/train_heading.sh sac mlp mixed
 #   SEED=1 sh scripts/train_heading.sh bdq mlp mixed
-#   SEED=1 sh scripts/train_heading.sh clip gru_attention mixed
-#   SEED=1 sh scripts/train_heading.sh spo gru mixed
-#   SEED=1 sh scripts/train_heading.sh spo igru mixed
-#   SEED=1 sh scripts/train_heading.sh spo gru_attention mixed
 
 cd "$(dirname "$0")" || exit 1
 
@@ -89,10 +92,11 @@ case "$observation" in
         ;;
 esac
 
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" "${PYTHON:-python}" train/train_jsbsim.py \
+. ./train/device.sh || exit 1
+run_jsbsim_training \
     --env-name SingleControl --scenario-name 1/heading \
     --algorithm-name "$algorithm" --experiment-name "$exp" --memory-encoder "$encoder" "$@" \
-    --seed "$seed" --n-training-threads 1 --n-rollout-threads "${N_ROLLOUT_THREADS:-32}" --cuda \
+    --seed "$seed" --n-training-threads 1 --n-rollout-threads "${N_ROLLOUT_THREADS:-32}" \
     --log-interval 1 --save-interval 1 \
     --buffer-size "${BUFFER_SIZE:-3000}" --num-env-steps "$num_env_steps" \
     --lr "${LR:-3e-4}" --gamma 0.99 --max-grad-norm 2 \

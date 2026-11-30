@@ -70,6 +70,8 @@ def test_build_train_command_uses_argument_list() -> None:
     assert spec.command[spec.command.index("--swanlab-mode") + 1] == "disabled"
     default_command = build_train_command(TrainConfig()).command
     assert default_command[default_command.index("--swanlab-mode") + 1] == "offline"
+    assert "--cuda" not in default_command
+    assert "--cuda" in build_train_command(TrainConfig(cuda=True)).command
 
 
 def test_build_eval_command_exposes_cli_contract() -> None:

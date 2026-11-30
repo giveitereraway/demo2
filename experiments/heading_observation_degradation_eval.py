@@ -1,23 +1,25 @@
 #!/usr/bin/env python
 """用训练式随机指令序列或固定指令序列评估 heading 策略的观测退化鲁棒性。
 
-默认每个模型和档位使用 100 个种子，每个种子评估一局。
+默认每个模型和档位使用 500 个种子，每个种子评估一局。
 随机序列每 30 秒换一次目标，最多飞行 6 段共 180 秒。
 使用 --fixed-sequence-suite 时，每个种子在四条固定轨迹上各评估一局。
-每条固定轨迹飞行 4 段，每段 30 秒。每种序列都输出按退化档位分面的逐局奖励图。
+每条固定轨迹飞行 4 段，每段 30 秒。每种序列都输出按退化档位分面的逐局奖励对比图（含原始细线+滑动平均粗线，以及各档位独立适配纵轴的单独平滑对比图）。
 
 传入一个或多个 actor 权重文件，也可传入包含 actor_latest.pt 的单次训练目录。
-MLP 和注意力权重需要同目录的 model_config.json。PPO/SPO 标签由模型参数指定，
-两者推理都使用 PPOActor。
+MLP、LSTM、注意力和离策略模型权重需要同目录的 model_config.json。
+PPO/SPO 图例由参数名指定；SAC 与 BDQ 从配置加载对应网络。
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import json
 import math
 import sys
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -33,7 +35,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from experiments import evaluate_lowlevel_controller as heading
-from experiments.partial_observability_gru_eval import save_csv, save_json
+from experiments.partial_observability_gru_eval import (
+    REWARD_GAUSSIAN_SIGMA,
+    REWARD_MOVING_AVERAGE_WINDOW,
+    REWARD_SMOOTH_METHOD,
+    REWARD_SMOOTH_METHODS,
+    fit_axis_to_series,
+    resolve_gaussian_sigma,
+    save_csv,
+    save_json,
+    smooth_reward_series,
+    smoothed_figure_filename,
+)
 from envs.JSBSim.core.catalog import Catalog as c
 from envs.JSBSim.envs.singlecontrol_env import (
     HEADING_MEASUREMENT_NOISE_STD,
@@ -47,7 +60,7 @@ MODEL_ENCODERS = heading.MODEL_ENCODERS
 load_actor = heading.load_named_actor
 OUTPUT_ROOT = REPO_ROOT / "experiments" / "results" / "chapter_3" /"observation_degradation" / "heading_observation_degradation"
 SENSOR_SEED = heading.SENSOR_SEED
-DEFAULT_NUM_SEEDS = 100
+DEFAULT_NUM_SEEDS = 500
 TRAINING_STAGE_SEC = 30.0
 TRAINING_STAGE_COUNT = 6
 CONDITIONS = tuple(condition for condition in heading.OBSERVATION_DEGRADATION_CONDITIONS if condition.name != "E6")
@@ -81,7 +94,7 @@ FIXED_SEQUENCE_SUITE: dict[str, heading.FixedSequence] = {
 }
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in MODEL_ENCODERS:
         parser.add_argument(f"--{name}", type=Path, help="权重文件或单次训练目录")
@@ -89,6 +102,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--num-seeds", type=int, default=DEFAULT_NUM_SEEDS,
         help="每个模型、档位和序列的评估局数（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "--reward-smooth", choices=REWARD_SMOOTH_METHODS, default=REWARD_SMOOTH_METHOD,
+        help="逐局奖励曲线平滑方式（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "--reward-window", type=int, default=REWARD_MOVING_AVERAGE_WINDOW,
+        help="逐局奖励平滑窗口局数；高斯平滑未传 --reward-sigma 时按 window / 3 联动（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "--reward-sigma", type=float, default=REWARD_GAUSSIAN_SIGMA,
+        help="高斯平滑标准差 sigma（可选，传入时覆盖 window / 3）",
     )
     parser.add_argument("--device", default="auto", help="auto、cpu 或 cuda:0 等")
     parser.add_argument("--workers", type=int, default=1, help="并行评估进程数（仅支持 --device cpu）")
@@ -104,19 +129,27 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--measurement-noise", action="store_true",
                         help="改为评估干净观测和三个测量噪声档位，默认评估 E0–E5 误差通道退化")
+    parser.add_argument("--replot-dir", type=Path, default=None,
+                        help="读取已有评估结果目录直接重绘逐局奖励对比图（不启动仿真）")
     parser.add_argument("--prefer-best", action="store_true",
                         help="当传入训练目录且存在 actor_best.pt 时优先加载 actor_best.pt")
     parser.add_argument("--quick", action="store_true", help="每个模型和退化档位只用 1 个种子评估")
     parser.add_argument("--no-plots", action="store_true", help="仅输出表格和配置")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     args.models = {
         name: path for name in MODEL_ENCODERS
         if (path := getattr(args, name.replace("-", "_"))) is not None
     }
-    if not args.models:
-        parser.error("至少传入一种模型，如 --ppo-gru ACTOR_PATH")
+    if args.replot_dir is not None and args.models:
+        parser.error("--replot-dir 不能与 --ppo-gru 等模型评估参数同时使用")
+    if args.replot_dir is None and not args.models:
+        parser.error("至少传入一种模型，如 --ppo-gru ACTOR_PATH，或使用 --replot-dir")
     if args.num_seeds < 1:
         parser.error("--num-seeds 必须是正整数")
+    if args.reward_window < 1:
+        parser.error("--reward-window 必须是正整数")
+    if args.reward_sigma is not None and (not np.isfinite(args.reward_sigma) or args.reward_sigma <= 0):
+        parser.error("--reward-sigma 必须是正数")
     if args.workers < 1:
         parser.error("--workers 必须大于等于 1")
     if args.workers > 1 and args.device != "cpu":
@@ -314,11 +347,64 @@ def plot_summaries(
         plot_mean_rewards(conditions, rows_by_model, output_dir)
 
 
+def _load_episodes_from_dir(
+    sequence_dir: Path,
+    models: tuple[str, ...],
+    conditions: tuple[heading.ObservationCondition, ...],
+) -> dict[tuple[str, str], list[dict]]:
+    episodes: dict[tuple[str, str], list[dict]] = {}
+    for model in models:
+        for condition in conditions:
+            csv_path = sequence_dir / model / condition.name / "episodes.csv"
+            with csv_path.open(encoding="utf-8-sig", newline="") as f:
+                rows = sorted(
+                    (
+                        {
+                            "trial_id": int(row["trial_id"]),
+                            "episode_reward": float(row["episode_reward"]),
+                        }
+                        for row in csv.DictReader(f)
+                    ),
+                    key=lambda item: item["trial_id"],
+                )
+            episodes[model, condition.name] = rows
+    return episodes
+
+
+def load_saved_episodes(
+    result_dir: Path,
+) -> tuple[dict[tuple[str, str], list[dict]], tuple[heading.ObservationCondition, ...]]:
+    """从已有单序列评估目录读取各模型各档位的逐局奖励记录。"""
+    config_path = result_dir / "config.json"
+    if not config_path.is_file() and result_dir.parent.name == "sequences":
+        config_path = result_dir.parents[1] / "config.json"
+    with config_path.open(encoding="utf-8-sig") as f:
+        saved_config = json.load(f)
+    models = tuple(saved_config["models"].keys())
+    conditions = tuple(
+        heading.ObservationCondition(item["name"]) for item in saved_config["conditions"]
+    )
+    return _load_episodes_from_dir(result_dir, models, conditions), conditions
+
+
 def plot_episode_rewards(
     episodes: dict[tuple[str, str], list[dict]],
     conditions: tuple[heading.ObservationCondition, ...],
     output_dir: Path,
-) -> None:
+    *,
+    smooth_method: str | None = None,
+    reward_window: int | None = None,
+    reward_sigma: float | None = None,
+    filename: str = "episode_rewards_by_condition.png",
+) -> Path:
+    active_method = REWARD_SMOOTH_METHOD if smooth_method is None else smooth_method
+    active_window = REWARD_MOVING_AVERAGE_WINDOW if reward_window is None else reward_window
+    active_sigma = REWARD_GAUSSIAN_SIGMA if reward_sigma is None else reward_sigma
+    if active_window < 1:
+        raise ValueError("平滑窗口必须为正整数。")
+    import matplotlib
+
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MaxNLocator
 
@@ -326,34 +412,83 @@ def plot_episode_rewards(
     trial_count = len(next(iter(episodes.values())))
     ncols = 3 if len(conditions) >= 6 else min(2, len(conditions))
     nrows = math.ceil(len(conditions) / ncols)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    smooth_desc: str | None = None
     with plt.rc_context():
         heading.configure_matplotlib_chinese_font()
-        fig, axes = plt.subplots(
-            nrows, ncols, figsize=(4.3 * ncols, 2.9 * nrows),
-            sharex=True, sharey=True, squeeze=False, layout="constrained",
-        )
-        for ax, condition in zip(axes.flat, conditions):
-            for model in models:
+        colors = plt.get_cmap("tab20" if len(models) > 10 else "tab10").colors
+        panels: list[tuple[str, list[tuple[str, np.ndarray, np.ndarray, np.ndarray, object]]]] = []
+        for condition in conditions:
+            panel_lines = []
+            for index, model in enumerate(models):
                 rows = episodes[model, condition.name]
-                ax.plot(
-                    [row["trial_id"] for row in rows], [row["episode_reward"] for row in rows],
-                    label=reward_plot_label(model), marker=".", markersize=3, linewidth=1,
+                trials = np.asarray([row["trial_id"] for row in rows], dtype=np.int64)
+                rewards = np.asarray([row["episode_reward"] for row in rows], dtype=np.float64)
+                smoothed, smooth_desc = smooth_reward_series(
+                    rewards, method=active_method, window=active_window, sigma=active_sigma,
                 )
-            ax.set_title(condition.name)
-            ax.grid(alpha=0.25)
-        for ax in axes.flat[len(conditions):]:
-            ax.set_visible(False)
-        axes[0, 0].set_xlim(0.5, trial_count + 0.5)
-        if trial_count == 1:
-            axes[0, 0].set_xticks([1])
-        else:
-            axes[0, 0].xaxis.set_major_locator(MaxNLocator(integer=True))
-        fig.supxlabel("评估局号")
-        fig.supylabel("单局累计奖励")
-        handles, labels = axes[0, 0].get_legend_handles_labels()
-        fig.legend(handles, labels, loc="outside upper center", ncols=min(4, len(models)), frameon=False)
-        fig.savefig(output_dir / "episode_rewards_by_condition.png", dpi=180)
-        plt.close(fig)
+                panel_lines.append((model, trials, rewards, smoothed, colors[index % len(colors)]))
+            panels.append((condition.name, panel_lines))
+
+        def render_figure(*, smoothed_only: bool, target_name: str) -> Path:
+            fig, axes = plt.subplots(
+                nrows,
+                ncols,
+                figsize=(4.3 * ncols, 2.9 * nrows),
+                sharex=True,
+                sharey=not smoothed_only,
+                squeeze=False,
+                layout="constrained",
+            )
+            for ax, (condition_name, panel_lines) in zip(axes.flat, panels):
+                for model, trials, rewards, smoothed, color in panel_lines:
+                    if not smoothed_only and smooth_desc is not None:
+                        ax.plot(trials, rewards, color=color, alpha=0.22, linewidth=0.8)
+                    ax.plot(
+                        trials,
+                        smoothed,
+                        color=color,
+                        linewidth=1.8,
+                        marker="o" if trials.size == 1 else None,
+                        label=reward_plot_label(model),
+                    )
+                if smoothed_only:
+                    fit_axis_to_series(ax, [item[3] for item in panel_lines])
+                    ax.tick_params(labelleft=True)
+                ax.set_title(condition_name)
+                ax.grid(alpha=0.25)
+            for ax in axes.flat[len(panels):]:
+                ax.set_visible(False)
+            axes[0, 0].set_xlim(0.5, trial_count + 0.5)
+            if trial_count == 1:
+                axes[0, 0].set_xticks([1])
+            else:
+                axes[0, 0].xaxis.set_major_locator(MaxNLocator(integer=True))
+            if smoothed_only:
+                xlabel = f"评估局号（{smooth_desc}，各档位独立适配纵轴）"
+                ylabel = "平滑累计奖励"
+            else:
+                xlabel = (
+                    f"评估局号（细线为每局奖励，粗线为 {smooth_desc}）"
+                    if smooth_desc is not None else "评估局号"
+                )
+                ylabel = "单局累计奖励"
+            fig.supxlabel(xlabel)
+            fig.supylabel(ylabel)
+            handles, labels = axes[0, 0].get_legend_handles_labels()
+            fig.legend(handles, labels, loc="outside upper center", ncols=min(4, len(models)), frameon=False)
+            out_path = output_dir / target_name
+            fig.savefig(out_path, dpi=180)
+            plt.close(fig)
+            return out_path
+
+        main_path = render_figure(smoothed_only=False, target_name=filename)
+        if smooth_desc is not None:
+            render_figure(
+                smoothed_only=True,
+                target_name=smoothed_figure_filename(filename),
+            )
+        return main_path
 
 
 def summarize_condition(rows: list[dict], baseline: dict | None) -> dict:
@@ -474,8 +609,49 @@ def _expected_algorithm(model_name: str) -> str:
     return prefix if prefix in heading.HEADING_BASELINES else "ppo"
 
 
+def replot_saved_results(args: argparse.Namespace) -> None:
+    source_dir = args.replot_dir.resolve()
+    target_dir = source_dir if args.output_dir == OUTPUT_ROOT else args.output_dir.resolve()
+    config_path = source_dir / "config.json"
+    if config_path.is_file():
+        with config_path.open(encoding="utf-8-sig") as f:
+            saved_config = json.load(f)
+        if "fixed_sequence_suite" in saved_config and (source_dir / "sequences").is_dir():
+            models = tuple(saved_config["models"].keys())
+            saved_conditions = tuple(
+                heading.ObservationCondition(item["name"]) for item in saved_config["conditions"]
+            )
+            for seq_name in saved_config["fixed_sequence_suite"]["sequences"]:
+                seq_src = source_dir / "sequences" / seq_name
+                seq_dst = target_dir / "sequences" / seq_name
+                episodes = _load_episodes_from_dir(seq_src, models, saved_conditions)
+                plot_path = plot_episode_rewards(
+                    episodes,
+                    saved_conditions,
+                    seq_dst,
+                    smooth_method=args.reward_smooth,
+                    reward_window=args.reward_window,
+                    reward_sigma=args.reward_sigma,
+                )
+                print(f"重绘完成：{plot_path}")
+            return
+    episodes, saved_conditions = load_saved_episodes(source_dir)
+    plot_path = plot_episode_rewards(
+        episodes,
+        saved_conditions,
+        target_dir,
+        smooth_method=args.reward_smooth,
+        reward_window=args.reward_window,
+        reward_sigma=args.reward_sigma,
+    )
+    print(f"重绘完成：{plot_path}")
+
+
 def main() -> None:
     args = parse_args()
+    if args.replot_dir is not None:
+        replot_saved_results(args)
+        return
     device = torch.device(
         ("cuda:0" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     )
@@ -518,6 +694,10 @@ def main() -> None:
         horizon_steps = max(horizons.values())
         if horizon_steps > env.config.max_steps:
             raise ValueError(f"场景最多允许 {env.config.max_steps} 步，训练式序列需要 {horizon_steps} 步")
+        effective_sigma = (
+            resolve_gaussian_sigma(args.reward_window, args.reward_sigma)
+            if args.reward_smooth == "gaussian" else None
+        )
         config = {
             "scenario": heading.SCENARIO_NAME,
             "device": str(device),
@@ -532,6 +712,9 @@ def main() -> None:
             },
             "seeds": seeds,
             "sensor_seed": SENSOR_SEED,
+            "reward_smooth_method": args.reward_smooth,
+            "reward_moving_average_window": args.reward_window,
+            "reward_gaussian_sigma": effective_sigma,
             "conditions": [asdict(condition) for condition in conditions],
             "horizon_sec": horizon_steps * env.time_interval,
             "step_sec": env.time_interval,
@@ -578,7 +761,14 @@ def main() -> None:
                 )
                 if not args.no_plots:
                     plot_summaries(summaries, sequence_dir, measurement_noise=args.measurement_noise)
-                    plot_episode_rewards(episodes, conditions, sequence_dir)
+                    plot_episode_rewards(
+                        episodes,
+                        conditions,
+                        sequence_dir,
+                        smooth_method=args.reward_smooth,
+                        reward_window=args.reward_window,
+                        reward_sigma=args.reward_sigma,
+                    )
                 if args.fixed_sequence_suite:
                     for key, rows in episodes.items():
                         pooled_episodes[key].extend(rows)
@@ -628,7 +818,14 @@ def main() -> None:
                 save_csv(summaries, sequence_dir / "summary.csv")
                 if not args.no_plots:
                     plot_summaries(summaries, sequence_dir, measurement_noise=args.measurement_noise)
-                    plot_episode_rewards(episodes, conditions, sequence_dir)
+                    plot_episode_rewards(
+                        episodes,
+                        conditions,
+                        sequence_dir,
+                        smooth_method=args.reward_smooth,
+                        reward_window=args.reward_window,
+                        reward_sigma=args.reward_sigma,
+                    )
                 if args.fixed_sequence_suite:
                     for key, rows in episodes.items():
                         pooled_episodes[key].extend(rows)

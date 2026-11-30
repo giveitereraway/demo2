@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""部分可观测鲁棒性与 GRU 历史信息有效性快速评估。
+"""使用冻结策略评估 1v1 观测退化下的鲁棒性。
 
 本脚本只加载已有 actor，不执行训练。Actor A 和 Actor B 可分别加载手动指定的模型：
-Actor A 是被测策略：E1-E3 注入由低到高的混合观测退化，
-E4-E6 在 E0 完整观测基础上按由大到小的周期清零 GRU 隐状态；
-Actor B 始终接收干净观测并正常保持 GRU 隐状态。
+普通无武器 Selfplay 默认以 E0 完整观测为基线，E1–E6 逐档增加 Actor A 本机状态的噪声、丢帧和时延。
+Actor B 始终接收完整观测，双方每回合按各自的编码器正常维护时序状态。
+使用 --ownship-degradation 可只评估 E0 和 E2。
 
 运行方式：
     python experiments/partial_observability_gru_eval.py
@@ -15,17 +15,23 @@ Actor B 始终接收干净观测并正常保持 GRU 隐状态。
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import importlib.util
 import json
+import math
 import sys
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from envs.JSBSim.envs.selfplay_observation import OwnshipDegradationSpec
+    from envs.JSBSim.envs.singlecombat_env import RadarDegradationSpec
 
 
 # =============================================================================
@@ -51,7 +57,7 @@ ACTOR_B_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 EVAL_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 
 # 基本评估参数。
-NUM_EPISODES_PER_CONDITION = 50
+NUM_EPISODES_PER_CONDITION = 500
 ENV_SEED = 20260716
 SENSOR_SEED = 31001
 BOOTSTRAP_SEED = 41001
@@ -59,12 +65,14 @@ DEVICE = "auto"                                  # auto / cpu / cuda:0
 DETERMINISTIC = True
 SWAP_ACTOR_ORDER = True                          # 奇偶回合交换双方物理阵营
 STRICT_WINNER = True                             # 超时双方存活时记为平局，不用训练奖励判胜
+USE_ARTILLERY: Optional[bool] = None             # None 沿用场景 YAML；True/False 强制开/关火炮
 
 # 随机初始态。fixed 使用 YAML 初始态；random 每局重新采样。
 INITIAL_STATE_MODE = "random"                    # fixed / random
 RANDOM_SIDE_SWAP = True                          # fixed 模式下随机交换初始阵位
 RANDOM_INITIAL_STATE_CONFIG = {
-    "distance_m": [18000.0, 22000.0],
+    # 默认无武器 Selfplay 训练的初始水平距离约为 5576 m，评估在其上下各 1000 m 均匀采样。
+    "distance_m": [4576.0, 6576.0],
     "center_north_m": [-1500.0, 1500.0],
     "center_east_m": [-1500.0, 1500.0],
     "altitude_ft": [16000.0, 26000.0],
@@ -104,14 +112,6 @@ MIXED_DEGRADATION_PARAMETERS = {
     },
 }
 
-# E4-E6：均使用 E0 完整观测，只改变 GRU 隐状态清零间隔。
-# 清零间隔由大到小；1 表示每个决策步都清零，基本无法利用历史观测。
-GRU_RESET_INTERVALS = {
-    "E4": 20,                                   # 约每 4 秒清零
-    "E5": 5,                                    # 约每 1 秒清零
-    "E6": 1,                                    # 每步清零
-}
-
 # 优势窗口和动作连续性判据。
 ADVANTAGE_AO_MAX_DEG = 30.0
 ADVANTAGE_TA_MAX_DEG = 30.0
@@ -124,7 +124,10 @@ SAVE_ACMI = True
 ACMI_EPISODES = {0}                              # 每个实验组保存哪些回合的轨迹
 SAVE_PLOTS = True
 PLOT_DPI = 180
-REWARD_MOVING_AVERAGE_WINDOW = 10                # 单局奖励曲线的滑动平均窗口
+REWARD_SMOOTH_METHODS = ("moving_average", "gaussian", "none")
+REWARD_SMOOTH_METHOD = "moving_average"          # 单局奖励曲线平滑方式：moving_average / gaussian / none
+REWARD_MOVING_AVERAGE_WINDOW = 20                # 平滑窗口局数；高斯未显式指定 sigma 时按 window / 3 联动
+REWARD_GAUSSIAN_SIGMA: Optional[float] = None    # 可选覆盖高斯平滑标准差；None 时按 window / 3 自动推导
 BOOTSTRAP_SAMPLES = 2000
 SUPPRESS_POLICY_DEBUG_PRINT = True
 
@@ -154,14 +157,23 @@ class DegradationConfig:
 
 
 @dataclass(frozen=True)
+class JointDegradationSpec:
+    """联合观测退化参数：同时记录本机状态退化与火控雷达航迹退化。"""
+
+    ownship: "OwnshipDegradationSpec"
+    radar: "RadarDegradationSpec"
+
+
+@dataclass(frozen=True)
 class ExperimentCondition:
     """一个可独立运行的实验组。"""
 
     condition_id: str
     label: str
-    degradation: DegradationConfig
-    gru_reset_interval: Optional[int] = None
+    degradation: DegradationConfig | "OwnshipDegradationSpec" | "RadarDegradationSpec" | JointDegradationSpec
     sensor_seed_group: int = 0
+    ownship_level: Optional[int] = None
+    radar_level: Optional[int] = None
 
 
 MIXED_DEGRADATION_CONFIGS = {
@@ -169,10 +181,7 @@ MIXED_DEGRADATION_CONFIGS = {
     for condition_id, parameters in MIXED_DEGRADATION_PARAMETERS.items()
 }
 
-ROBUSTNESS_CONDITION_IDS = ("E0", "E1", "E2", "E3")
-GRU_HISTORY_CONDITION_IDS = ("E0", "E4", "E5", "E6")
-
-EXPERIMENT_CONDITIONS: Tuple[ExperimentCondition, ...] = (
+RELATIVE_CONDITIONS: Tuple[ExperimentCondition, ...] = (
     ExperimentCondition(
         "E0",
         "完整观测",
@@ -197,32 +206,82 @@ EXPERIMENT_CONDITIONS: Tuple[ExperimentCondition, ...] = (
         MIXED_DEGRADATION_CONFIGS["E3"],
         sensor_seed_group=1,
     ),
-    ExperimentCondition(
-        "E4",
-        f"完整观测，每 {GRU_RESET_INTERVALS['E4']} 步清零 GRU",
-        DegradationConfig(),
-        gru_reset_interval=GRU_RESET_INTERVALS["E4"],
-        sensor_seed_group=0,
-    ),
-    ExperimentCondition(
-        "E5",
-        f"完整观测，每 {GRU_RESET_INTERVALS['E5']} 步清零 GRU",
-        DegradationConfig(),
-        gru_reset_interval=GRU_RESET_INTERVALS["E5"],
-        sensor_seed_group=0,
-    ),
-    ExperimentCondition(
-        "E6",
-        f"完整观测，每 {GRU_RESET_INTERVALS['E6']} 步清零 GRU",
-        DegradationConfig(),
-        gru_reset_interval=GRU_RESET_INTERVALS["E6"],
-        sensor_seed_group=0,
-    ),
 )
 
 
+def ownship_conditions(*, quick: bool) -> Tuple[ExperimentCondition, ...]:
+    from envs.JSBSim.envs.selfplay_observation import (
+        OWN_SHIP_DEGRADATION_SPECS,
+        OWN_SHIP_EVAL_LEVEL,
+    )
+
+    levels = (0, OWN_SHIP_EVAL_LEVEL) if quick else range(len(OWN_SHIP_DEGRADATION_SPECS))
+    return tuple(
+        ExperimentCondition(
+            f"E{level}",
+            "完整观测" if level == 0 else f"本机状态混合退化 E{level}",
+            OWN_SHIP_DEGRADATION_SPECS[level],
+            sensor_seed_group=int(level > 0),
+            ownship_level=level,
+        )
+        for level in levels
+    )
+
+
+def radar_conditions(*, quick: bool) -> Tuple[ExperimentCondition, ...]:
+    from envs.JSBSim.envs.selfplay_observation import JOINT_EVAL_LEVEL
+    from envs.JSBSim.envs.singlecombat_env import RADAR_DEGRADATION_SPECS, RadarDegradationSpec
+
+    # 丢帧率以整数百分比设档，噪声标准差按各自物理单位取整数。原 E4 作为评估的 E6。
+    eval_specs = (
+        RADAR_DEGRADATION_SPECS[0],
+        replace(RADAR_DEGRADATION_SPECS[1], azimuth_noise_std_deg=2),
+        RADAR_DEGRADATION_SPECS[2],
+        RadarDegradationSpec(0.30, 3, 300, 4, 80, 8),
+        RadarDegradationSpec(0.35, 4, 350, 5, 100, 10),
+        RadarDegradationSpec(0.45, 4, 450, 7, 130, 13),
+        RADAR_DEGRADATION_SPECS[4],
+    )
+    levels = (0, JOINT_EVAL_LEVEL) if quick else range(len(eval_specs))
+    return tuple(
+        ExperimentCondition(
+            f"E{level}",
+            "完整观测" if level == 0 else f"火控雷达航迹退化 E{level}",
+            eval_specs[level],
+            sensor_seed_group=int(level > 0),
+            radar_level=level,
+        )
+        for level in levels
+    )
+
+
+def joint_conditions(*, quick: bool) -> Tuple[ExperimentCondition, ...]:
+    from envs.JSBSim.envs.selfplay_observation import (
+        JOINT_DEGRADATION_MAX_LEVEL,
+        JOINT_EVAL_LEVEL,
+        OWN_SHIP_DEGRADATION_SPECS,
+    )
+    from envs.JSBSim.envs.singlecombat_env import RADAR_DEGRADATION_SPECS
+
+    levels = (0, JOINT_EVAL_LEVEL) if quick else range(JOINT_DEGRADATION_MAX_LEVEL + 1)
+    return tuple(
+        ExperimentCondition(
+            f"E{level}",
+            "完整观测" if level == 0 else f"联合观测退化（本机+雷达） E{level}",
+            JointDegradationSpec(
+                ownship=OWN_SHIP_DEGRADATION_SPECS[level],
+                radar=RADAR_DEGRADATION_SPECS[level],
+            ),
+            sensor_seed_group=int(level > 0),
+            ownship_level=level,
+            radar_level=level,
+        )
+        for level in levels
+    )
+
+
 def validate_experiment_design() -> None:
-    """检查可调参数仍满足两组实验的单变量与强度顺序要求。"""
+    """检查兼容模式的相对观测退化强度。"""
     degradation_fields = (
         "dropout_probability",
         "delay_steps",
@@ -260,17 +319,8 @@ def validate_experiment_design() -> None:
         ):
             raise ValueError("E1、E2、E3 的退化程度必须逐级增强。")
 
-    reset_intervals = [GRU_RESET_INTERVALS[item_id] for item_id in ("E4", "E5", "E6")]
-    if any(not isinstance(interval, int) or interval <= 0 for interval in reset_intervals):
-        raise ValueError("E4-E6 的 GRU 清零间隔必须为正整数。")
-    if not reset_intervals[0] > reset_intervals[1] > reset_intervals[2]:
-        raise ValueError("E4、E5、E6 的 GRU 清零间隔必须由大到小。")
-    if REWARD_MOVING_AVERAGE_WINDOW <= 0:
-        raise ValueError("奖励曲线滑动平均窗口必须为正整数。")
-
-
 # =============================================================================
-# 观测退化与 GRU 状态控制
+# 相对观测退化
 # =============================================================================
 
 
@@ -364,18 +414,6 @@ class ObservationDegrader:
                 f"观测必须是一维且至少包含 {RELATIVE_FEATURE_SLICE.stop} 个元素，当前形状={obs.shape}"
             )
         return obs
-
-
-def maybe_reset_actor_hidden(controller: Any, step: int, interval: Optional[int]) -> bool:
-    """按指定周期清零被测 actor 的主 GRU 隐状态。"""
-    if interval is None:
-        return False
-    if interval <= 0:
-        raise ValueError("GRU 清零间隔必须为正整数或 None。")
-    should_reset = interval == 1 or (step > 0 and step % interval == 0)
-    if should_reset:
-        controller.rnn_states = np.zeros_like(controller.rnn_states, dtype=np.float32)
-    return should_reset
 
 
 # =============================================================================
@@ -534,6 +572,9 @@ def run_episode(
     actor_a: Any,
     actor_b: Any,
     condition_dir: Path,
+    *,
+    save_acmi: bool = True,
+    degrade_both: bool = False,
 ) -> Dict[str, object]:
     actor_a.reset()
     actor_b.reset()
@@ -553,75 +594,107 @@ def run_episode(
     actor_a_agent_id = actor_to_agent_id["actor_a"]
     actor_b_agent_id = actor_to_agent_id["actor_b"]
 
-    sensor_rng = np.random.default_rng(
-        SENSOR_SEED + condition.sensor_seed_group * 100000 + episode
-    )
-    use_radar_track_degrader = bool(getattr(actor_a, "is_tactical", False))
-    radar_degrader = None
-    if use_radar_track_degrader:
-        from envs.JSBSim.envs.singlecombat_env import (
-            RadarDegradationSpec,
-            RadarTrackDegrader,
-            extract_true_enemy_track,
-        )
+    degraded_actors = ("actor_a", "actor_b") if degrade_both else ("actor_a",)
+    base_seed = SENSOR_SEED + condition.sensor_seed_group * 100000 + episode
+    ownship_degraders: Dict[str, Any] = {}
+    radar_degraders: Dict[str, Any] = {}
+    relative_degraders: Dict[str, ObservationDegrader] = {}
 
-        deg = condition.degradation
-        radar_spec = RadarDegradationSpec(
-            dropout_probability=deg.dropout_probability,
-            delay_steps=deg.delay_steps,
-            range_noise_std_m=deg.range_noise_std_m,
-            azimuth_noise_std_deg=deg.angle_noise_std_deg,
-            altitude_noise_std_m=deg.relative_altitude_noise_std_m,
-            velocity_noise_std_mps=deg.relative_speed_noise_std_mps,
+    for actor_index, actor_name in enumerate(degraded_actors):
+        slot = actor_to_slot[actor_name]
+        agent_id = actor_to_agent_id[actor_name]
+        controller = slot_controllers[slot]
+        # Actor A 保持原随机种子不变，保证既有单方退化评估结果完全可复现；Actor B 使用独立偏移种子。
+        ownship_rng = np.random.default_rng(base_seed + actor_index * 1000003)
+        radar_rng = np.random.default_rng(
+            base_seed + (500009 if condition.ownship_level is not None else 0) + actor_index * 1000003
         )
-        radar_degrader = RadarTrackDegrader(radar_spec, sensor_rng)
-        radar_degrader.reset(extract_true_enemy_track(env, actor_a_agent_id))
-        degrader = None
-    else:
-        degrader = ObservationDegrader(condition.degradation, sensor_rng)
-        degrader.reset(obs[actor_a_slot])
+        if condition.ownship_level is not None:
+            from envs.JSBSim.envs.selfplay_observation import OwnshipObservationDegrader
+
+            ownship_degraders[actor_name] = OwnshipObservationDegrader(
+                condition.ownship_level, obs[slot], ownship_rng
+            )
+        if condition.radar_level is not None:
+            from envs.JSBSim.envs.singlecombat_env import (
+                RadarTrackDegrader,
+                extract_true_enemy_track,
+            )
+
+            spec = condition.degradation
+            radar_spec = spec.radar if isinstance(spec, JointDegradationSpec) else spec
+            radar_degrader = RadarTrackDegrader(radar_spec, radar_rng)
+            radar_degrader.reset(extract_true_enemy_track(env, agent_id))
+            radar_degraders[actor_name] = radar_degrader
+        elif condition.ownship_level is None and bool(getattr(controller, "is_tactical", False)):
+            from envs.JSBSim.envs.singlecombat_env import (
+                RadarDegradationSpec,
+                RadarTrackDegrader,
+                extract_true_enemy_track,
+            )
+
+            deg = condition.degradation
+            radar_spec = RadarDegradationSpec(
+                dropout_probability=deg.dropout_probability,
+                delay_steps=deg.delay_steps,
+                range_noise_std_m=deg.range_noise_std_m,
+                azimuth_noise_std_deg=deg.angle_noise_std_deg,
+                altitude_noise_std_m=deg.relative_altitude_noise_std_m,
+                velocity_noise_std_mps=deg.relative_speed_noise_std_mps,
+            )
+            radar_degrader = RadarTrackDegrader(radar_spec, radar_rng)
+            radar_degrader.reset(extract_true_enemy_track(env, agent_id))
+            radar_degraders[actor_name] = radar_degrader
+        elif condition.ownship_level is None:
+            degrader = ObservationDegrader(condition.degradation, ownship_rng)
+            degrader.reset(obs[slot])
+            relative_degraders[actor_name] = degrader
 
     actor_rewards = {"actor_a": 0.0, "actor_b": 0.0}
     relative_history: Dict[str, List[float]] = {}
     normalized_actor_a_actions: List[np.ndarray] = []
     advantage_steps = 0
-    gru_reset_count = 0
 
     acmi_path: Optional[Path] = None
-    if SAVE_ACMI and episode in ACMI_EPISODES:
+    if save_acmi and SAVE_ACMI and episode in ACMI_EPISODES:
         acmi_dir = condition_dir / "acmi"
         acmi_dir.mkdir(parents=True, exist_ok=True)
         acmi_path = acmi_dir / f"episode_{episode:04d}.txt.acmi"
         env._create_records = False
         env.render(mode="txt", filepath=str(acmi_path))
 
-    step_index = 0
     while True:
         actions = []
         for slot, controller in enumerate(slot_controllers):
             controller_obs = obs[slot]
             agent_id = actor_to_agent_id[controller.name]
-            if controller.name == "actor_a":
-                if maybe_reset_actor_hidden(
-                    controller, step_index, condition.gru_reset_interval
-                ):
-                    gru_reset_count += 1
-                if radar_degrader is not None:
-                    from envs.JSBSim.envs.singlecombat_env import extract_true_enemy_track
+            actor_name = controller.name
+            radar_degrader = radar_degraders.get(actor_name)
+            ownship_degrader = ownship_degraders.get(actor_name)
+            relative_degrader = relative_degraders.get(actor_name)
 
-                    degraded_track = radar_degrader.transform(
-                        env.agents[agent_id].get_position(),
-                        extract_true_enemy_track(env, agent_id),
-                    )
-                    env._radar_track_overrides = {agent_id: degraded_track}
-                    try:
-                        controller_obs = env.task.get_obs(env, agent_id).astype(np.float32)
-                        action_out = controller.act(controller_obs, env=env, agent_id=agent_id)
-                    finally:
-                        env._radar_track_overrides = None
-                    actions.append(action_out)
-                    continue
-                controller_obs = degrader.transform(controller_obs)
+            if radar_degrader is not None:
+                from envs.JSBSim.envs.singlecombat_env import extract_true_enemy_track
+
+                degraded_track = radar_degrader.transform(
+                    env.agents[agent_id].get_position(),
+                    extract_true_enemy_track(env, agent_id),
+                )
+                env._radar_track_overrides = {agent_id: degraded_track}
+                try:
+                    controller_obs = env.task.get_obs(env, agent_id).astype(np.float32)
+                    if ownship_degrader is not None:
+                        controller_obs = ownship_degrader.transform(controller_obs)
+                    action_out = controller.act(controller_obs, env=env, agent_id=agent_id)
+                finally:
+                    env._radar_track_overrides = None
+                actions.append(action_out)
+                continue
+
+            if ownship_degrader is not None:
+                controller_obs = ownship_degrader.transform(controller_obs)
+            elif relative_degrader is not None:
+                controller_obs = relative_degrader.transform(controller_obs)
             actions.append(
                 controller.act(
                     controller_obs,
@@ -656,7 +729,6 @@ def run_episode(
         if acmi_path is not None:
             env.render(mode="txt", filepath=str(acmi_path))
 
-        step_index += 1
         if bool(np.asarray(dones).all()):
             break
 
@@ -679,6 +751,16 @@ def run_episode(
     continuity_summary = action_continuity_metrics(normalized_actor_a_actions)
     total_metric_steps = max(len(relative_history.get("distance_m", [])), 1)
 
+    actor_a_ownship_degrader = ownship_degraders.get("actor_a")
+    actor_a_radar_degrader = radar_degraders.get("actor_a")
+    actor_a_relative_degrader = relative_degraders.get("actor_a")
+    dropout_rates = [
+        item.actual_dropout_rate
+        for item in (actor_a_ownship_degrader, actor_a_radar_degrader, actor_a_relative_degrader)
+        if item is not None
+    ]
+    actual_dropout_rate = float(np.mean(dropout_rates)) if dropout_rates else 0.0
+
     row: Dict[str, object] = {
         "condition_id": condition.condition_id,
         "condition_label": condition.label,
@@ -700,10 +782,13 @@ def run_episode(
         "actor_a_mean_ao_deg": metric_mean(relative_history, "actor_a_ao_deg"),
         "actor_a_mean_ta_deg": metric_mean(relative_history, "actor_a_ta_deg"),
         "mean_distance_m": metric_mean(relative_history, "distance_m"),
-        "actual_dropout_rate": (
-            radar_degrader.actual_dropout_rate if radar_degrader is not None else degrader.actual_dropout_rate
+        "actual_dropout_rate": actual_dropout_rate,
+        "ownship_dropout_rate": (
+            actor_a_ownship_degrader.actual_dropout_rate if actor_a_ownship_degrader is not None else 0.0
         ),
-        "gru_reset_count": gru_reset_count,
+        "radar_dropout_rate": (
+            actor_a_radar_degrader.actual_dropout_rate if actor_a_radar_degrader is not None else 0.0
+        ),
         "acmi_path": str(acmi_path) if acmi_path is not None else "",
         **initial_summary,
         **terminal_summary,
@@ -760,7 +845,14 @@ def summarize_condition(
         "actor_a_crash_rate": float(
             np.mean([row["actor_a_status"] == "crash" for row in rows])
         ),
+        "actor_a_shotdown_rate": float(
+            np.mean([row["actor_a_status"] == "shotdown" for row in rows])
+        ),
+        "actor_b_shotdown_rate": float(
+            np.mean([row["actor_b_status"] == "shotdown" for row in rows])
+        ),
         "actor_a_avg_reward": float(np.mean(values("actor_a_reward"))),
+        "mean_reward_margin": float(np.mean(values("reward_margin"))),
         "advantage_window_occupancy": adv_mean,
         "advantage_window_occupancy_ci_low": adv_low,
         "advantage_window_occupancy_ci_high": adv_high,
@@ -777,7 +869,6 @@ def summarize_condition(
             np.mean(values("actor_a_large_action_jump_rate"))
         ),
         "actual_dropout_rate": float(np.mean(values("actual_dropout_rate"))),
-        "avg_gru_reset_count": float(np.mean(values("gru_reset_count"))),
     }
 
 
@@ -833,10 +924,6 @@ def plot_summaries(summaries: List[Dict[str, object]], output_dir: Path) -> List
     plot_dir.mkdir(parents=True, exist_ok=True)
     paths: List[Path] = []
 
-    def subset(ids: Sequence[str]) -> List[Dict[str, object]]:
-        mapping = {str(item["condition_id"]): item for item in summaries}
-        return [mapping[item_id] for item_id in ids]
-
     def error(summary: Dict[str, object], key: str) -> Tuple[float, float]:
         value = float(summary[key])
         return (
@@ -844,70 +931,42 @@ def plot_summaries(summaries: List[Dict[str, object]], output_dir: Path) -> List
             float(summary[f"{key}_ci_high"]) - value,
         )
 
-    robustness = subset(ROBUSTNESS_CONDITION_IDS)
     figure, axes = plt.subplots(2, 2, figsize=(11, 8))
-    ids = [str(item["condition_id"]) for item in robustness]
-    win_errors = np.asarray([error(item, "win_score") for item in robustness]).T
+    ids = [str(item["condition_id"]) for item in summaries]
+    win_errors = np.asarray([error(item, "win_score") for item in summaries]).T
     adv_errors = np.asarray(
-        [error(item, "advantage_window_occupancy") for item in robustness]
+        [error(item, "advantage_window_occupancy") for item in summaries]
     ).T
-    axes[0, 0].bar(ids, [item["win_score"] for item in robustness], yerr=win_errors, capsize=4)
+    axes[0, 0].bar(ids, [item["win_score"] for item in summaries], yerr=win_errors, capsize=4)
     axes[0, 0].set_title("部分可观测条件下的胜负得分")
     axes[0, 0].set_ylim(0.0, 1.0)
     axes[0, 0].set_ylabel("胜=1，平=0.5，负=0")
     axes[0, 1].bar(
         ids,
-        [item["advantage_window_occupancy"] for item in robustness],
+        [item["advantage_window_occupancy"] for item in summaries],
         yerr=adv_errors,
         capsize=4,
         color="#2ca02c",
     )
     axes[0, 1].set_title("优势窗口占用率")
     axes[0, 1].set_ylim(0.0, 1.0)
-    axes[1, 0].bar(ids, [item["actor_a_mean_ao_deg"] for item in robustness], color="#ff7f0e")
+    axes[1, 0].bar(ids, [item["actor_a_mean_ao_deg"] for item in summaries], color="#ff7f0e")
     axes[1, 0].set_title("平均 AO")
     axes[1, 0].set_ylabel("deg")
     axes[1, 1].bar(
         ids,
-        [float(item["mean_distance_m"]) / 1000.0 for item in robustness],
+        [float(item["mean_distance_m"]) / 1000.0 for item in summaries],
         color="#9467bd",
     )
     axes[1, 1].set_title("平均相对距离")
     axes[1, 1].set_ylabel("km")
-    figure.suptitle("实验一：部分可观测鲁棒性")
+    figure.suptitle("混合观测退化下的鲁棒性")
     figure.tight_layout()
     path = plot_dir / "experiment_1_partial_observability.png"
     figure.savefig(path, dpi=PLOT_DPI, bbox_inches="tight")
     plt.close(figure)
     paths.append(path)
 
-    memory = subset(GRU_HISTORY_CONDITION_IDS)
-    figure, axes = plt.subplots(2, 2, figsize=(11, 8))
-    ids = [str(item["condition_id"]) for item in memory]
-    axes[0, 0].bar(ids, [item["actor_a_win_rate"] for item in memory], color="#1f77b4")
-    axes[0, 0].set_title("Actor A 胜率")
-    axes[0, 0].set_ylim(0.0, 1.0)
-    axes[0, 1].bar(ids, [item["actor_a_avg_reward"] for item in memory], color="#ff7f0e")
-    axes[0, 1].set_title("Actor A 平均回报")
-    axes[1, 0].bar(
-        ids,
-        [item["advantage_window_occupancy"] for item in memory],
-        color="#2ca02c",
-    )
-    axes[1, 0].set_title("优势窗口占用率")
-    axes[1, 0].set_ylim(0.0, 1.0)
-    axes[1, 1].bar(
-        ids,
-        [item["actor_a_action_total_variation"] for item in memory],
-        color="#d62728",
-    )
-    axes[1, 1].set_title("平均动作总变差")
-    figure.suptitle("实验二：完整观测下的 GRU 历史信息有效性")
-    figure.tight_layout()
-    path = plot_dir / "experiment_2_gru_history.png"
-    figure.savefig(path, dpi=PLOT_DPI, bbox_inches="tight")
-    plt.close(figure)
-    paths.append(path)
     return paths
 
 
@@ -932,81 +991,411 @@ def trailing_moving_average(values: Sequence[float], window: int) -> np.ndarray:
     return result
 
 
+def resolve_gaussian_sigma(window: int, sigma: Optional[float] = None) -> float:
+    """确定高斯平滑实际生效的标准差；未显式指定时按 window / 3 联动。"""
+    if sigma is not None:
+        value = float(sigma)
+        if not np.isfinite(value) or value <= 0.0:
+            raise ValueError("高斯平滑标准差 sigma 必须为正数。")
+        return value
+    if window <= 0:
+        raise ValueError("平滑窗口必须为正整数。")
+    if window == 1:
+        return 0.0
+    return window / 3.0
+
+
+def gaussian_smooth_1d(values: Sequence[float], sigma: float) -> np.ndarray:
+    """双侧中心对称一维高斯平滑，首尾采用有效核权重重归一化以避免边界塌陷。"""
+    if not np.isfinite(sigma) or sigma < 0.0:
+        raise ValueError("高斯平滑标准差不能为负数且必须有限。")
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 1:
+        raise ValueError("高斯平滑输入必须是一维序列。")
+    if array.size <= 1 or sigma == 0.0:
+        return array.copy()
+
+    radius = min(array.size - 1, max(1, int(math.ceil(3.0 * sigma))))
+    offsets = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (offsets / sigma) ** 2)
+    n = array.size
+    numerator = np.convolve(array, kernel, mode="full")[radius : radius + n]
+    denominator = np.convolve(np.ones_like(array), kernel, mode="full")[radius : radius + n]
+    return numerator / denominator
+
+
+def format_sigma_label(sigma: float) -> str:
+    """格式化图注中的高斯标准差数值。"""
+    return f"{sigma:.2f}".rstrip("0").rstrip(".")
+
+
+def smooth_reward_series(
+    values: Sequence[float],
+    *,
+    method: str = REWARD_SMOOTH_METHOD,
+    window: int = REWARD_MOVING_AVERAGE_WINDOW,
+    sigma: Optional[float] = REWARD_GAUSSIAN_SIGMA,
+) -> Tuple[np.ndarray, Optional[str]]:
+    """按指定方式平滑奖励序列，返回 (曲线数组, 平滑说明；未平滑时说明为 None)。"""
+    if method not in REWARD_SMOOTH_METHODS:
+        raise ValueError(f"不支持的平滑方式: {method}，可选 {', '.join(REWARD_SMOOTH_METHODS)}")
+    if window <= 0:
+        raise ValueError("平滑窗口必须为正整数。")
+    if sigma is not None and (not np.isfinite(sigma) or sigma <= 0.0):
+        raise ValueError("高斯平滑标准差 sigma 必须为正数。")
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 1:
+        raise ValueError("平滑输入必须是一维序列。")
+
+    if method == "none":
+        return array.copy(), None
+    if method == "moving_average":
+        if window == 1:
+            return array.copy(), None
+        return trailing_moving_average(array, window), f"{window} 局滑动平均"
+
+    effective_sigma = resolve_gaussian_sigma(window, sigma)
+    if effective_sigma == 0.0:
+        return array.copy(), None
+    return (
+        gaussian_smooth_1d(array, effective_sigma),
+        f"高斯平滑 σ={format_sigma_label(effective_sigma)}",
+    )
+
+
+def smoothed_figure_filename(filename: str) -> str:
+    """根据原图文件名生成单独平滑奖励图的文件名（追加 _smoothed 后缀）。"""
+    target = Path(filename)
+    suffix = target.suffix or ".png"
+    return str(target.with_name(f"{target.stem}_smoothed{suffix}"))
+
+
+def fit_axis_to_series(axis: Any, series_list: Sequence[np.ndarray], margin: float = 0.08) -> None:
+    """按当前子图内所有平滑曲线的上下界独立适配纵轴，放大算法间差异。"""
+    valid = [arr[np.isfinite(arr)] for arr in series_list if arr.size > 0]
+    valid = [arr for arr in valid if arr.size > 0]
+    if not valid:
+        return
+    y_min = float(min(np.min(arr) for arr in valid))
+    y_max = float(max(np.max(arr) for arr in valid))
+    span = y_max - y_min
+    pad = span * margin if span > 0.0 else max(1.0, abs(y_max) * 0.05)
+    axis.set_ylim(y_min - pad, y_max + pad)
+
+
 def plot_episode_reward_curves(
-    rows: List[Dict[str, object]], output_dir: Path
+    rows: List[Dict[str, object]],
+    output_dir: Path,
+    *,
+    smooth_method: Optional[str] = None,
+    reward_window: Optional[int] = None,
+    reward_sigma: Optional[float] = None,
 ) -> List[Path]:
-    """绘制两组 Actor A 单局奖励及其滑动平均曲线。"""
+    """绘制各退化档位的 Actor A 单局奖励原图（原始+平滑）及单独纵轴适配的平滑图。"""
     plt = load_pyplot()
     if plt is None:
         return []
 
+    active_method = REWARD_SMOOTH_METHOD if smooth_method is None else smooth_method
+    active_window = REWARD_MOVING_AVERAGE_WINDOW if reward_window is None else reward_window
+    active_sigma = REWARD_GAUSSIAN_SIGMA if reward_sigma is None else reward_sigma
     plot_dir = output_dir / "plots"
     plot_dir.mkdir(parents=True, exist_ok=True)
-    figure, axes = plt.subplots(1, 2, figsize=(15, 5), sharex=True)
-    groups = (
-        ("实验一：混合观测退化", ROBUSTNESS_CONDITION_IDS),
-        ("实验二：完整观测下的 GRU 历史消融", GRU_HISTORY_CONDITION_IDS),
-    )
+    condition_ids = dict.fromkeys(str(row["condition_id"]) for row in rows)
     colors = plt.get_cmap("tab10").colors
+    smooth_desc: Optional[str] = None
+    prepared: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray, Any]] = []
 
-    for axis, (title, condition_ids) in zip(axes, groups):
-        for color_index, condition_id in enumerate(condition_ids):
-            condition_rows = sorted(
-                (
-                    row
-                    for row in rows
-                    if str(row["condition_id"]) == condition_id
-                ),
-                key=lambda row: int(row["episode"]),
-            )
-            if not condition_rows:
-                raise ValueError(f"缺少 {condition_id} 的单局奖励数据，无法绘图。")
+    for color_index, condition_id in enumerate(condition_ids):
+        condition_rows = sorted(
+            (row for row in rows if str(row["condition_id"]) == condition_id),
+            key=lambda row: int(row["episode"]),
+        )
+        episodes = np.asarray([int(row["episode"]) + 1 for row in condition_rows], dtype=np.int64)
+        rewards = np.asarray([float(row["actor_a_reward"]) for row in condition_rows], dtype=np.float64)
+        smoothed, smooth_desc = smooth_reward_series(
+            rewards, method=active_method, window=active_window, sigma=active_sigma,
+        )
+        prepared.append((condition_id, episodes, rewards, smoothed, colors[color_index % len(colors)]))
 
-            episodes = np.asarray(
-                [int(row["episode"]) + 1 for row in condition_rows],
-                dtype=np.int64,
-            )
-            rewards = np.asarray(
-                [float(row["actor_a_reward"]) for row in condition_rows],
-                dtype=np.float64,
-            )
-            smoothed = trailing_moving_average(
-                rewards, REWARD_MOVING_AVERAGE_WINDOW
-            )
-            color = colors[color_index % len(colors)]
-            axis.plot(
-                episodes,
-                rewards,
-                color=color,
-                alpha=0.22,
-                linewidth=0.9,
-            )
-            axis.plot(
-                episodes,
-                smoothed,
-                color=color,
-                linewidth=2.0,
-                label=f"{condition_id} 滑动平均",
-            )
-
-        axis.set_title(title)
-        axis.set_xlabel("测试局数")
-        axis.set_ylabel("Actor A 单局累计奖励")
-        axis.grid(alpha=0.25)
-        axis.legend()
-
-    figure.suptitle(
-        "Actor A 单局奖励曲线"
-        f"（细线=单局奖励，粗线={REWARD_MOVING_AVERAGE_WINDOW}局滑动平均）"
-    )
+    figure, axis = plt.subplots(figsize=(12, 5))
+    for condition_id, episodes, rewards, smoothed, color in prepared:
+        if smooth_desc is not None:
+            axis.plot(episodes, rewards, color=color, alpha=0.22, linewidth=0.9)
+        axis.plot(
+            episodes, smoothed, color=color, linewidth=2.0,
+            marker="o" if episodes.size == 1 else None, label=condition_id,
+        )
+    axis.set_xlabel("测试局数")
+    axis.set_ylabel("Actor A 单局累计奖励")
+    axis.grid(alpha=0.25)
+    axis.legend()
+    title = "Actor A 单局奖励曲线"
+    if smooth_desc is not None:
+        title += f"（细线=单局奖励，粗线={smooth_desc}）"
+    figure.suptitle(title)
     figure.tight_layout()
     path = plot_dir / "episode_reward_curves.png"
     figure.savefig(path, dpi=PLOT_DPI, bbox_inches="tight")
     plt.close(figure)
-    return [path]
+    saved_paths = [path]
+
+    if smooth_desc is not None and prepared:
+        s_fig, s_axis = plt.subplots(figsize=(12, 5))
+        for condition_id, episodes, _, smoothed, color in prepared:
+            s_axis.plot(
+                episodes, smoothed, color=color, linewidth=2.0,
+                marker="o" if episodes.size == 1 else None, label=condition_id,
+            )
+        fit_axis_to_series(s_axis, [item[3] for item in prepared])
+        s_axis.set_xlabel(f"测试局数（{smooth_desc}，纵轴自适应）")
+        s_axis.set_ylabel("Actor A 平滑累计奖励")
+        s_axis.grid(alpha=0.25)
+        s_axis.legend()
+        s_fig.suptitle(f"Actor A 单局平滑奖励曲线（{smooth_desc}）")
+        s_fig.tight_layout()
+        s_path = plot_dir / smoothed_figure_filename("episode_reward_curves.png")
+        s_fig.savefig(s_path, dpi=PLOT_DPI, bbox_inches="tight")
+        plt.close(s_fig)
+        saved_paths.append(s_path)
+
+    return saved_paths
 
 
-def config_snapshot(actor_a_path: Path, actor_b_path: Path) -> Dict[str, object]:
+def episode_reward_series(rows: Sequence[Dict[str, Any]]) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """按档位和实际局号整理奖励，接受运行中的记录和回读的 CSV 记录。"""
+    grouped: Dict[str, Dict[int, float]] = {}
+    for row in rows:
+        condition_id = str(row["condition_id"])
+        episode = int(row["episode"]) + 1
+        reward = float(row["actor_a_reward"])
+        condition = grouped.setdefault(condition_id, {})
+        if episode < 1 or episode in condition or not np.isfinite(reward):
+            raise ValueError(f"{condition_id} 第 {episode} 局的局号或奖励无效")
+        condition[episode] = reward
+    series = {}
+    for condition_id, condition in grouped.items():
+        episodes, rewards = zip(*sorted(condition.items()))
+        series[condition_id] = (np.asarray(episodes), np.asarray(rewards))
+    return series
+
+
+def plot_model_reward_comparison(
+    rows_by_model: Dict[str, List[Dict[str, Any]]],
+    baseline_rows: List[Dict[str, Any]] | None,
+    output_dir: Path,
+    *,
+    smooth_method: Optional[str] = None,
+    reward_window: Optional[int] = None,
+    reward_sigma: Optional[float] = None,
+    filename: str = "model_reward_curves_by_condition.png",
+) -> Path | None:
+    """每个档位一张子图，所有子图共用干净 A 的 E0 奖励作为基线。"""
+    active_method = REWARD_SMOOTH_METHOD if smooth_method is None else smooth_method
+    active_window = REWARD_MOVING_AVERAGE_WINDOW if reward_window is None else reward_window
+    active_sigma = REWARD_GAUSSIAN_SIGMA if reward_sigma is None else reward_sigma
+    series_by_model = {name: episode_reward_series(rows) for name, rows in rows_by_model.items()}
+    reference = next(iter(series_by_model.values()), {})
+    if not reference:
+        raise ValueError("被测模型没有可绘制的单局奖励")
+    baseline = None if baseline_rows is None else episode_reward_series(baseline_rows).get("E0")
+    if baseline_rows is not None and baseline is None:
+        raise ValueError("干净 A 的结果缺少 E0 奖励")
+    for name, series in series_by_model.items():
+        if series.keys() != reference.keys():
+            raise ValueError(f"{name} 的观测退化档位与其他模型不一致")
+        for condition_id, (episodes, _) in series.items():
+            if not np.array_equal(episodes, reference[condition_id][0]):
+                raise ValueError(f"{name} 的 {condition_id} 局号与其他模型不一致")
+            if baseline is not None and not np.array_equal(episodes, baseline[0]):
+                raise ValueError(f"干净 A 的 E0 局号与 {condition_id} 不一致")
+
+    plt = load_pyplot()
+    if plt is None:
+        return None
+    ncols = min(len(reference), 3)
+    nrows = (len(reference) + ncols - 1) // ncols
+    colors = plt.get_cmap("tab10").colors
+    smooth_desc: Optional[str] = None
+    panels: List[Tuple[str, List[Tuple[str, np.ndarray, np.ndarray, np.ndarray, Any, str]]]] = []
+    for condition_id in reference:
+        raw_lines = []
+        if baseline is not None:
+            raw_lines.append(("干净 A 基线（E0）", baseline, "#454545", "--"))
+        for index, (name, series) in enumerate(series_by_model.items()):
+            raw_lines.append((name, series[condition_id], colors[index % len(colors)], "-"))
+        panel_lines = []
+        for name, (episodes, rewards), color, linestyle in raw_lines:
+            smoothed, smooth_desc = smooth_reward_series(
+                rewards, method=active_method, window=active_window, sigma=active_sigma,
+            )
+            panel_lines.append((name, episodes, rewards, smoothed, color, linestyle))
+        panels.append((condition_id, panel_lines))
+
+    min_episode = min(episodes[0] for episodes, _ in reference.values())
+    max_episode = max(episodes[-1] for episodes, _ in reference.values())
+    plot_dir = output_dir / "plots"
+    plot_dir.mkdir(parents=True, exist_ok=True)
+
+    def render_comparison_figure(*, smoothed_only: bool, target_name: str) -> Path:
+        fig, axes = plt.subplots(
+            nrows,
+            ncols,
+            figsize=(4.8 * ncols, 2.9 * nrows + 1.2),
+            sharex=True,
+            sharey=not smoothed_only,
+            squeeze=False,
+        )
+        for axis, (condition_id, panel_lines) in zip(axes.flat, panels):
+            for name, episodes, rewards, smoothed, color, linestyle in panel_lines:
+                if not smoothed_only and smooth_desc is not None:
+                    axis.plot(episodes, rewards, color=color, alpha=0.22, linewidth=0.8)
+                axis.plot(
+                    episodes,
+                    smoothed,
+                    color=color,
+                    linestyle=linestyle,
+                    linewidth=1.8,
+                    marker="o" if episodes.size == 1 else None,
+                    label=name,
+                )
+            if smoothed_only:
+                fit_axis_to_series(axis, [item[3] for item in panel_lines])
+                axis.tick_params(labelleft=True)
+            axis.set_title(condition_id)
+            axis.grid(alpha=0.22)
+            axis.tick_params(labelbottom=True)
+        for axis in list(axes.flat)[len(panels):]:
+            axis.set_visible(False)
+
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        if min_episode == max_episode:
+            axes[0, 0].set_xticks([min_episode])
+        else:
+            axes[0, 0].set_xlim(min_episode, max_episode)
+        title = "各观测退化档位的 Actor A 平滑奖励对比" if smoothed_only else "各观测退化档位的 Actor A 奖励对比"
+        fig.suptitle(title, y=0.98)
+        fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.925), ncol=min(len(labels), 5))
+        if smoothed_only:
+            xlabel = f"测试局数（{smooth_desc}，各档位独立适配纵轴）"
+            ylabel = "平滑累计奖励"
+        else:
+            xlabel = (
+                f"测试局数（细线为每局奖励，粗线为 {smooth_desc}）"
+                if smooth_desc is not None else "测试局数"
+            )
+            ylabel = "单局累计奖励"
+        fig.supxlabel(xlabel)
+        fig.supylabel(ylabel)
+        fig.tight_layout(rect=(0.025, 0.035, 1.0, 0.87))
+        out_path = plot_dir / target_name
+        fig.savefig(out_path, dpi=PLOT_DPI, bbox_inches="tight")
+        plt.close(fig)
+        return out_path
+
+    main_path = render_comparison_figure(smoothed_only=False, target_name=filename)
+    if smooth_desc is not None:
+        render_comparison_figure(
+            smoothed_only=True,
+            target_name=smoothed_figure_filename(filename),
+        )
+    return main_path
+
+
+def str_to_bool(value: Any) -> bool:
+    """把命令行中的布尔字符串解析为 bool。"""
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(f"无法解析布尔值: {value}")
+
+
+def resolve_use_artillery(eval_scenario: str, override: Optional[bool]) -> bool:
+    """确定评估环境最终生效的火炮开关；未指定覆盖时读取场景 YAML 默认值。"""
+    if override is not None:
+        return bool(override)
+    from envs.JSBSim.utils.utils import parse_config
+
+    return bool(getattr(parse_config(eval_scenario), "use_artillery", False))
+
+
+def apply_artillery_setting(env: Any, use_artillery: Optional[bool]) -> bool:
+    """按需覆盖评估环境的火炮开关，并返回当前生效状态。"""
+    if use_artillery is not None:
+        flag = bool(use_artillery)
+        env.config.use_artillery = flag
+        env.task.use_artillery = flag
+    return bool(getattr(env.task, "use_artillery", getattr(env.config, "use_artillery", False)))
+
+
+def load_reward_result(directory: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    with (directory / "config.json").open(encoding="utf-8-sig") as file:
+        config = json.load(file)
+    # 归档结果可能从另一台机器复制，仓库内的权重用相对位置比较。
+    checkpoint = str(config["actor_b_path"]).replace("\\", "/")
+    _, separator, relative = checkpoint.partition("/scripts/results/")
+    config["actor_b_path"] = f"scripts/results/{relative}" if separator else checkpoint
+    if "use_artillery" not in config:
+        eval_scenario = str(config.get("eval_scenario_name", EVAL_SCENARIO_NAME))
+        try:
+            config["use_artillery"] = resolve_use_artillery(eval_scenario, None)
+        except Exception:
+            config["use_artillery"] = False
+    with (directory / "all_episodes.csv").open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file))
+    return config, rows
+
+
+def plot_saved_model_rewards(
+    results: Dict[str, Path],
+    baseline_result: Path | None,
+    output_dir: Path,
+    *,
+    smooth_method: str = REWARD_SMOOTH_METHOD,
+    reward_window: int = REWARD_MOVING_AVERAGE_WINDOW,
+    reward_sigma: Optional[float] = REWARD_GAUSSIAN_SIGMA,
+    filename: str = "model_reward_curves_by_condition.png",
+) -> Path | None:
+    loaded = {name: load_reward_result(path) for name, path in results.items()}
+    reference = next(iter(loaded.values()))[0]
+    pairing_keys = (
+        "actor_b_path", "actor_b_scenario_name", "eval_scenario_name", "env_seed",
+        "deterministic", "swap_actor_order", "initial_state_mode", "random_initial_state_config",
+        "use_artillery",
+    )
+    comparison_keys = (*pairing_keys, "observation_mode", "degrade_both", "sensor_seed", "conditions")
+    for name, (config, _) in loaded.items():
+        mismatches = [key for key in comparison_keys if config[key] != reference[key]]
+        if mismatches:
+            raise ValueError(f"{name} 的评估配置与其他模型不同：{', '.join(mismatches)}")
+    baseline_rows = None
+    if baseline_result is not None:
+        baseline_config, baseline_rows = load_reward_result(baseline_result)
+        mismatches = [key for key in pairing_keys if baseline_config[key] != reference[key]]
+        if mismatches:
+            raise ValueError(f"干净 A 基线的评估配置与被测模型不同：{', '.join(mismatches)}")
+    return plot_model_reward_comparison(
+        {name: rows for name, (_, rows) in loaded.items()},
+        baseline_rows,
+        output_dir,
+        smooth_method=smooth_method,
+        reward_window=reward_window,
+        reward_sigma=reward_sigma,
+        filename=filename,
+    )
+
+
+def config_snapshot(
+    actor_a_path: Path, actor_b_path: Path, conditions: Sequence[ExperimentCondition]
+) -> Dict[str, object]:
+    effective_sigma = (
+        resolve_gaussian_sigma(REWARD_MOVING_AVERAGE_WINDOW, REWARD_GAUSSIAN_SIGMA)
+        if REWARD_SMOOTH_METHOD == "gaussian" else None
+    )
     return {
         "actor_a_path": str(actor_a_path),
         "actor_b_path": str(actor_b_path),
@@ -1020,7 +1409,10 @@ def config_snapshot(actor_a_path: Path, actor_b_path: Path) -> Dict[str, object]
         "deterministic": DETERMINISTIC,
         "swap_actor_order": SWAP_ACTOR_ORDER,
         "strict_winner": STRICT_WINNER,
+        "use_artillery": bool(USE_ARTILLERY) if USE_ARTILLERY is not None else False,
+        "reward_smooth_method": REWARD_SMOOTH_METHOD,
         "reward_moving_average_window": REWARD_MOVING_AVERAGE_WINDOW,
+        "reward_gaussian_sigma": effective_sigma,
         "initial_state_mode": INITIAL_STATE_MODE,
         "random_initial_state_config": RANDOM_INITIAL_STATE_CONFIG,
         "advantage_window": {
@@ -1028,20 +1420,24 @@ def config_snapshot(actor_a_path: Path, actor_b_path: Path) -> Dict[str, object]
             "ta_max_deg": ADVANTAGE_TA_MAX_DEG,
             "distance_max_m": ADVANTAGE_DISTANCE_MAX_M,
         },
-        "conditions": [
-            {
-                **asdict(condition),
-                "degradation": asdict(condition.degradation),
-            }
-            for condition in EXPERIMENT_CONDITIONS
-        ],
+        "conditions": [asdict(condition) for condition in conditions],
     }
 
 
 def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """支持命令行覆盖路径、场景、局数和设备；无参数时沿用顶部配置。"""
-    parser = argparse.ArgumentParser(description="1v1 部分可观测鲁棒性与记忆有效性评估")
-    parser.add_argument("--actor-a-path", type=Path, default=None, help="被测 Actor A 权重或目录")
+    parser = argparse.ArgumentParser(description="普通无武器 Selfplay 的 E0–E6 观测退化评估")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--actor-a-path", type=Path, help="被测 Actor A 权重或目录")
+    inputs.add_argument("--model", action="append", nargs=2, metavar=("LABEL", "PATH"),
+                        help="增加一组被测 Actor A，可重复传入模型标签和权重路径")
+    inputs.add_argument("--compare-result", action="append", nargs=2, metavar=("LABEL", "DIR"),
+                        help="读取一组已有的评估结果出图，可重复传入标签和结果目录")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline-actor-path", type=Path,
+                          help="配合 --model，在 E0 评估干净训练的 Actor A")
+    baseline.add_argument("--baseline-result", type=Path,
+                          help="配合 --compare-result，读取已有干净 Actor A 的 E0 奖励")
     parser.add_argument("--actor-b-path", type=Path, default=None, help="对手 Actor B 权重或目录")
     parser.add_argument("--actor-a-scenario", type=str, default=None, help="Actor A 训练场景名")
     parser.add_argument("--actor-b-scenario", type=str, default=None, help="Actor B 训练场景名")
@@ -1049,70 +1445,237 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--episodes", type=int, default=None, help="每个实验条件运行的对局数")
     parser.add_argument("--device", type=str, default=None, help="推理设备，如 auto / cpu / cuda:0")
     parser.add_argument("--output-dir", type=Path, default=None, help="自定义结果输出目录")
-    return parser.parse_args(argv)
+    parser.add_argument("--ownship-degradation", action="store_true",
+                        help="只运行普通无武器 Selfplay 的 E0/E2 快验，默认运行 E0–E6")
+    parser.add_argument("--degradation-mode", choices=["ownship", "radar", "joint"], default=None,
+                        help="显式指定退化口径：ownship（仅前9维本机）、radar（仅后6维雷达）、joint（本机+雷达联合）")
+    parser.add_argument("--quick", action="store_true",
+                        help="仅运行 E0 与 E2 两档快验（适用于 ownship / radar / joint 模式）")
+    parser.add_argument("--degrade-both", action="store_true",
+                        help="红蓝双方同时施加同档观测退化，用于公平的跨实验 1v1 对抗评估")
+    parser.add_argument("--reward-smooth", choices=REWARD_SMOOTH_METHODS, default=None,
+                        help="单局奖励曲线平滑方式（默认沿用顶部配置 moving_average）")
+    parser.add_argument("--reward-window", type=int, default=None,
+                        help="单局奖励平滑窗口局数；高斯平滑未传 --reward-sigma 时按 window / 3 联动")
+    parser.add_argument("--reward-sigma", type=float, default=None,
+                        help="高斯平滑标准差 sigma（可选，传入时覆盖 window / 3）")
+    artillery = parser.add_mutually_exclusive_group()
+    artillery.add_argument("--use-artillery", dest="use_artillery", type=str_to_bool,
+                           nargs="?", const=True, default=None,
+                           help="是否开启评估环境火炮（支持裸传开启，或传 true/false）；不传时沿用场景 YAML")
+    artillery.add_argument("--no-use-artillery", dest="use_artillery", action="store_false",
+                           help="强制关闭评估环境火炮")
+    args = parser.parse_args(argv)
+    if args.model and args.baseline_actor_path is None:
+        parser.error("--model 需要搭配 --baseline-actor-path")
+    if args.baseline_actor_path is not None and not args.model:
+        parser.error("--baseline-actor-path 需要搭配 --model")
+    if args.baseline_result is not None and not args.compare_result:
+        parser.error("--baseline-result 需要搭配 --compare-result")
+    if args.reward_window is not None and args.reward_window < 1:
+        parser.error("--reward-window 必须是正整数")
+    if args.reward_sigma is not None and (not np.isfinite(args.reward_sigma) or args.reward_sigma <= 0):
+        parser.error("--reward-sigma 必须是正数")
+    named_inputs = args.model or args.compare_result or []
+    labels = [label for label, _ in named_inputs]
+    if len(set(labels)) != len(labels) or any(not label.strip() for label in labels):
+        parser.error("模型标签须非空且不能重复")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     cli = parse_cli_args(argv)
+    reward_smooth = cli.reward_smooth or REWARD_SMOOTH_METHOD
+    reward_window = cli.reward_window if cli.reward_window is not None else REWARD_MOVING_AVERAGE_WINDOW
+    reward_sigma = cli.reward_sigma if cli.reward_sigma is not None else REWARD_GAUSSIAN_SIGMA
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_dir = (cli.output_dir.resolve() if cli.output_dir is not None else OUTPUT_ROOT / f"run_{timestamp}")
+    if cli.compare_result:
+        plot_path = plot_saved_model_rewards(
+            {label: Path(directory) for label, directory in cli.compare_result},
+            cli.baseline_result,
+            output_dir,
+            smooth_method=reward_smooth,
+            reward_window=reward_window,
+            reward_sigma=reward_sigma,
+        )
+        if plot_path is not None:
+            print(f"奖励对比图: {plot_path}")
+        return
+
     num_episodes = cli.episodes if cli.episodes is not None else NUM_EPISODES_PER_CONDITION
     actor_a_scenario = cli.actor_a_scenario or ACTOR_A_SCENARIO_NAME
     actor_b_scenario = cli.actor_b_scenario or ACTOR_B_SCENARIO_NAME
     eval_scenario = cli.eval_scenario or EVAL_SCENARIO_NAME
     device_name = cli.device or DEVICE
+    artillery_override = cli.use_artillery if cli.use_artillery is not None else USE_ARTILLERY
 
     if num_episodes <= 0:
         raise ValueError("NUM_EPISODES_PER_CONDITION 必须为正整数。")
-    validate_experiment_design()
+    if reward_window <= 0:
+        raise ValueError("奖励曲线平滑窗口必须为正整数。")
+    effective_sigma = (
+        resolve_gaussian_sigma(reward_window, reward_sigma)
+        if reward_smooth == "gaussian" else None
+    )
 
     validate_scenario_configs(
         (actor_a_scenario, actor_b_scenario, eval_scenario)
     )
-    actor_a_path = resolve_actor_path(cli.actor_a_path or ACTOR_A_PATH)
+    effective_use_artillery = resolve_use_artillery(eval_scenario, artillery_override)
+    if cli.model:
+        candidate_paths = [(label, resolve_actor_path(path)) for label, path in cli.model]
+        baseline_path = resolve_actor_path(cli.baseline_actor_path)
+    else:
+        candidate_paths = [("Actor A", resolve_actor_path(cli.actor_a_path or ACTOR_A_PATH))]
     actor_b_path = resolve_actor_path(cli.actor_b_path or ACTOR_B_PATH)
 
     base = load_base_eval_module()
     configure_base_module(base)
+    from envs.JSBSim.envs.selfplay_observation import SELFPLAY_SCENARIO, validate_unarmed_selfplay
+
+    is_unarmed_selfplay = (actor_a_scenario, actor_b_scenario, eval_scenario) == (SELFPLAY_SCENARIO,) * 3
+    quick_mode = bool(cli.quick or cli.ownship_degradation)
+    if cli.ownship_degradation and cli.degradation_mode not in (None, "ownship"):
+        raise ValueError("--ownship-degradation 与非 ownship 的 --degradation-mode 冲突")
+    if cli.ownship_degradation and not is_unarmed_selfplay:
+        raise ValueError("本机状态退化快验的双方模型和评估环境都须使用普通无武器 Selfplay")
+
+    selected_mode = cli.degradation_mode
+    if selected_mode is None:
+        selected_mode = "ownship" if is_unarmed_selfplay else "relative"
+
+    if selected_mode in ("ownship", "joint"):
+        if not is_unarmed_selfplay:
+            raise ValueError(f"{selected_mode} 退化评估的双方模型和评估环境都须使用普通无武器 Selfplay")
+        from envs.JSBSim.utils.utils import parse_config
+
+        eval_config = parse_config(SELFPLAY_SCENARIO)
+        if artillery_override is None:
+            validate_unarmed_selfplay(eval_config)
+        else:
+            checked_config = copy.copy(eval_config)
+            checked_config.use_artillery = False
+            validate_unarmed_selfplay(checked_config)
+        conditions = (
+            ownship_conditions(quick=quick_mode)
+            if selected_mode == "ownship"
+            else joint_conditions(quick=quick_mode)
+        )
+        observation_mode = f"{selected_mode}_degradation"
+    elif selected_mode == "radar":
+        conditions = radar_conditions(quick=quick_mode)
+        observation_mode = "radar_degradation"
+    else:
+        validate_experiment_design()
+        conditions = RELATIVE_CONDITIONS
+        observation_mode = "relative_degradation"
+
     np.random.seed(ENV_SEED)
     base.torch.manual_seed(ENV_SEED)
     device = base.resolve_device(device_name)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = (cli.output_dir.resolve() if cli.output_dir is not None else OUTPUT_ROOT / f"run_{timestamp}")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = config_snapshot(actor_a_path, actor_b_path)
-    snapshot.update({
-        "actor_a_scenario_name": actor_a_scenario,
-        "actor_b_scenario_name": actor_b_scenario,
-        "eval_scenario_name": eval_scenario,
-        "num_episodes_per_condition": num_episodes,
-        "device": str(device),
-    })
-    save_json(snapshot, output_dir / "config.json")
-
     needs_lowlevel = any("Hierarchy" in name for name in (actor_a_scenario, actor_b_scenario))
     lowlevel_policy = base.load_lowlevel_policy(device) if needs_lowlevel else None
-    actor_a = base.load_controller(
-        "actor_a", actor_a_path, actor_a_scenario, lowlevel_policy, device
-    )
     actor_b = base.load_controller(
         "actor_b", actor_b_path, actor_b_scenario, lowlevel_policy, device
     )
-    if (actor_a.is_hierarchical or actor_b.is_hierarchical) and lowlevel_policy is None:
-        lowlevel_policy = base.load_lowlevel_policy(device)
-        actor_a.lowlevel_policy = lowlevel_policy
-        actor_b.lowlevel_policy = lowlevel_policy
+
+    jobs = [
+        (label, path, conditions, output_dir / f"model_{index:02d}" if cli.model else output_dir)
+        for index, (label, path) in enumerate(candidate_paths, start=1)
+    ]
+    if cli.model:
+        jobs.append((None, baseline_path, conditions[:1], output_dir / "clean_baseline"))
+
+    rows_by_model = {}
+    baseline_rows = None
+    for label, actor_path, run_conditions, run_dir in jobs:
+        actor_a = base.load_controller("actor_a", actor_path, actor_a_scenario, lowlevel_policy, device)
+        if (actor_a.is_hierarchical or actor_b.is_hierarchical) and lowlevel_policy is None:
+            lowlevel_policy = base.load_lowlevel_policy(device)
+            actor_a.lowlevel_policy = lowlevel_policy
+            actor_b.lowlevel_policy = lowlevel_policy
+
+        snapshot = config_snapshot(actor_path, actor_b_path, run_conditions)
+        snapshot.update({
+            "actor_a_scenario_name": actor_a_scenario,
+            "actor_b_scenario_name": actor_b_scenario,
+            "eval_scenario_name": eval_scenario,
+            "num_episodes_per_condition": num_episodes,
+            "device": str(device),
+            "observation_mode": observation_mode,
+            "degrade_both": bool(cli.degrade_both),
+            "use_artillery": effective_use_artillery,
+            "reward_smooth_method": reward_smooth,
+            "reward_moving_average_window": reward_window,
+            "reward_gaussian_sigma": effective_sigma,
+        })
+        if cli.model:
+            snapshot["model_label"] = label or "干净 A 基线（E0）"
+            print(f"\n===== {snapshot['model_label']} =====")
+        rows = evaluate_pair(
+            base,
+            actor_a,
+            actor_b,
+            run_conditions,
+            run_dir,
+            snapshot,
+            quick_mode=quick_mode,
+            artillery_override=artillery_override,
+        )
+        if label is None:
+            baseline_rows = rows
+        else:
+            rows_by_model[label] = rows
+
+    if cli.model:
+        plot_path = plot_model_reward_comparison(
+            rows_by_model,
+            baseline_rows,
+            output_dir,
+            smooth_method=reward_smooth,
+            reward_window=reward_window,
+            reward_sigma=reward_sigma,
+        )
+        if plot_path is not None:
+            print(f"奖励对比图: {plot_path}")
+
+
+def evaluate_pair(
+    base: Any,
+    actor_a: Any,
+    actor_b: Any,
+    conditions: Sequence[ExperimentCondition],
+    output_dir: Path,
+    snapshot: Dict[str, Any],
+    *,
+    quick_mode: bool,
+    artillery_override: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    """评估一组 A/B，按原有目录结构保存逐局结果和汇总。"""
+    save_json(snapshot, output_dir / "config.json")
+    num_episodes = snapshot["num_episodes_per_condition"]
+    effective_artillery = snapshot.get("use_artillery")
+    override_to_apply = artillery_override if artillery_override is not None else effective_artillery
 
     print(f"输出目录: {output_dir}")
-    print(f"设备: {device}")
+    print(f"设备: {snapshot['device']}")
     print(f"每组回合数: {num_episodes}")
+    print(
+        f"退化口径: {snapshot['observation_mode']} | "
+        f"双方同退化: {snapshot['degrade_both']} | "
+        f"开启火炮: {bool(effective_artillery)}"
+    )
 
     all_rows: List[Dict[str, object]] = []
     summaries: List[Dict[str, object]] = []
-    for condition_index, condition in enumerate(EXPERIMENT_CONDITIONS):
+    for condition_index, condition in enumerate(conditions):
         print(f"\n===== {condition.condition_id}: {condition.label} =====")
         condition_dir = output_dir / condition.condition_id
         condition_dir.mkdir(parents=True, exist_ok=True)
-        env = base.SingleCombatEnv(eval_scenario)
+        env = base.SingleCombatEnv(snapshot["eval_scenario_name"])
+        apply_artillery_setting(env, override_to_apply)
         env.seed(ENV_SEED)
         try:
             base.validate_setup(env, [actor_a, actor_b])
@@ -1125,6 +1688,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     actor_a,
                     actor_b,
                     condition_dir,
+                    save_acmi=not quick_mode,
+                    degrade_both=snapshot["degrade_both"],
                 )
                 for episode in range(num_episodes)
             ]
@@ -1159,11 +1724,24 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 float(summary["actor_a_avg_reward"])
                 - float(baseline["actor_a_avg_reward"])
             )
+            summary["reward_margin_drop_from_e0"] = (
+                float(baseline["mean_reward_margin"]) - float(summary["mean_reward_margin"])
+            )
 
     save_csv(all_rows, output_dir / "all_episodes.csv")
     save_csv(summaries, output_dir / "summary.csv")
-    plot_paths = plot_summaries(summaries, output_dir)
-    plot_paths.extend(plot_episode_reward_curves(all_rows, output_dir))
+    plot_paths = []
+    if not quick_mode:
+        plot_paths = plot_summaries(summaries, output_dir)
+        plot_paths.extend(
+            plot_episode_reward_curves(
+                all_rows,
+                output_dir,
+                smooth_method=str(snapshot.get("reward_smooth_method", REWARD_SMOOTH_METHOD)),
+                reward_window=int(snapshot.get("reward_moving_average_window", REWARD_MOVING_AVERAGE_WINDOW)),
+                reward_sigma=snapshot.get("reward_gaussian_sigma", REWARD_GAUSSIAN_SIGMA),
+            )
+        )
     combined_summary = {
         "output_dir": str(output_dir),
         "conditions": summaries,
@@ -1172,6 +1750,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     save_json(combined_summary, output_dir / "summary.json")
     print("\n===== 全部实验完成 =====")
     print(json.dumps(combined_summary, ensure_ascii=False, indent=2))
+    return all_rows
 
 
 if __name__ == "__main__":

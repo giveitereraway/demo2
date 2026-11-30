@@ -1,0 +1,179 @@
+import csv
+import json
+from dataclasses import asdict
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from envs.JSBSim.envs.singlecombat_env import RadarDegradationSpec, RadarTrackDegrader
+from envs.JSBSim.termination_conditions.timeout import Timeout
+from experiments.partial_observability_gru_eval import load_base_eval_module, radar_conditions
+
+
+@pytest.fixture
+def evaluation(monkeypatch):
+    module = load_base_eval_module()
+    monkeypatch.setattr(module, "SAVE_ACMI", False)
+    monkeypatch.setattr(module, "SAVE_PLOTS", False)
+    return module
+
+
+def read_rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+class RecordingController:
+    """记录真实环境交给策略的观测与导引几何，使用固定平飞动作。"""
+
+    family = "NoWeapon"
+    obs_dim = 15
+    is_shoot = False
+
+    def __init__(self, name, module):
+        self.name = name
+        self.module = module
+        self.geometry_controller = module.ActorController.__new__(module.ActorController)
+        self.reset()
+
+    def reset(self):
+        self.observations = []
+        self.tracks = []
+        self.geometries = []
+
+    def act(self, obs, *, env, agent_id):
+        self.observations.append(obs.copy())
+        track = self.module._get_enemy_radar_track(env, agent_id)
+        self.tracks.append(None if track is None else track.copy())
+        self.geometries.append(self.geometry_controller._combat_geometry(env, agent_id))
+        return np.array([20, 20, 20, 15], dtype=np.float32)
+
+
+def test_radar_switch_accepts_bare_flag_and_explicit_boolean(evaluation):
+    parser = evaluation.build_arg_parser()
+    assert parser.parse_args([]).radar_degradation is False
+    assert parser.parse_args(["--radar-degradation"]).radar_degradation is True
+    assert parser.parse_args(["--radar-degradation", "true"]).radar_degradation is True
+    assert parser.parse_args(["--radar-degradation", "false"]).radar_degradation is False
+
+
+@pytest.mark.parametrize("fail_action", [False, True])
+def test_radar_observation_and_tactical_geometry_share_track_and_restore_override(
+    evaluation, fail_action
+):
+    """全丢帧冻结敌机旧航迹，异常返回也必须恢复决策前的覆盖。"""
+    env = evaluation.SingleCombatEnv("1v1/NoWeapon/Selfplay")
+    try:
+        env.seed(7)
+        evaluation.reset_eval_env(env)
+        agent_id = env.ego_ids[0]
+        initial_track = evaluation.extract_true_enemy_track(env, agent_id)
+        degrader = RadarTrackDegrader(
+            RadarDegradationSpec(dropout_probability=1.0), np.random.default_rng(11)
+        )
+        degrader.reset(initial_track)
+        actions = np.array([[20, 20, 20, 15], [20, 20, 20, 15]])
+        for _ in range(4):
+            obs, _, _, _ = env.step(actions)
+        clean_obs = obs[0].copy()
+        controller = RecordingController("actor_a", evaluation)
+        previous_overrides = {"other_agent": initial_track.copy()}
+        env._radar_track_overrides = previous_overrides
+
+        if fail_action:
+            def fail(obs, **kwargs):
+                raise RuntimeError("测试策略异常")
+
+            controller.act = fail
+            with pytest.raises(RuntimeError, match="测试策略异常"):
+                evaluation.controller_action(controller, clean_obs, env, agent_id, degrader)
+        else:
+            evaluation.controller_action(controller, clean_obs, env, agent_id, degrader)
+            np.testing.assert_array_equal(controller.tracks[0], initial_track)
+            np.testing.assert_allclose(controller.observations[0][:9], clean_obs[:9])
+            assert not np.allclose(controller.observations[0][9:], clean_obs[9:])
+            expected_relative = initial_track[:2] - env.agents[agent_id].get_position()[:2]
+            np.testing.assert_allclose(
+                controller.geometries[0]["relative_xy"], expected_relative, atol=1e-3
+            )
+        assert env._radar_track_overrides is previous_overrides
+    finally:
+        env.close()
+
+
+def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
+    evaluation, monkeypatch, tmp_path
+):
+    """通过主入口验证七档目录、双方注入、换边和初态复用，以及关停后的 E0 一致性。"""
+    env_type = evaluation.SingleCombatEnv
+
+    def short_env(scenario):
+        env = env_type(scenario)
+        env.task.termination_conditions = [Timeout(SimpleNamespace(max_steps=8))]
+        return env
+
+    actor_a = RecordingController("actor_a", evaluation)
+    actor_b = RecordingController("actor_b", evaluation)
+    monkeypatch.setattr(evaluation, "SingleCombatEnv", short_env)
+    monkeypatch.setattr(evaluation, "load_lowlevel_policy", lambda device: None)
+    controllers = {"actor_a": actor_a, "actor_b": actor_b}
+    monkeypatch.setattr(evaluation, "load_controller", lambda name, *args: controllers[name])
+    sensor_streams = []
+
+    def record_degrader(spec, rng):
+        sensor_streams.append(rng.bit_generator.state)
+        return RadarTrackDegrader(spec, rng)
+
+    monkeypatch.setattr(evaluation, "RadarTrackDegrader", record_degrader)
+    common_args = [
+        "--actor-a-path", "actor_a.pt", "--actor-b-path", "actor_b.pt",
+        "--num-episodes", "2", "--seed", "17", "--radar-seed", "91",
+        "--device", "cpu", "--save-acmi", "false", "--save-plots", "false",
+    ]
+    result_dir = tmp_path / "radar"
+    evaluation.main(common_args + ["--radar-degradation", "--output-dir", str(result_dir)])
+
+    summary = json.loads((result_dir / "summary.json").read_text(encoding="utf-8"))
+    conditions = radar_conditions(quick=False)
+    assert [item["condition_id"] for item in summary["conditions"]] == [f"E{i}" for i in range(7)]
+    assert summary["num_episodes"] == 14
+    assert len(read_rows(result_dir / "all_episodes.csv")) == 14
+    baseline = read_rows(result_dir / "E0/episodes.csv")
+    initial_keys = [key for key in baseline[0] if key.startswith("init_") or "_init_" in key]
+    for condition, item in zip(conditions, summary["conditions"]):
+        rows = read_rows(result_dir / condition.condition_id / "episodes.csv")
+        assert len(rows) == 2
+        assert item["radar_parameters"] == asdict(condition.degradation)
+        assert item["seed"] == 17 and item["radar_seed"] == 91
+        assert rows[0]["actor_a_agent_id"] == "A0100"
+        assert rows[1]["actor_a_agent_id"] == "B0100"
+        for expected, actual in zip(baseline, rows):
+            assert {key: actual[key] for key in initial_keys} == {
+                key: expected[key] for key in initial_keys
+            }
+
+    # 双方在 E6 中均获得航迹覆盖，传感器没有遗留到已完成的对局之外。
+    assert all(track is not None for track in actor_a.tracks + actor_b.tracks)
+    assert sensor_streams[0] != sensor_streams[1]
+    assert sensor_streams[:4] == sensor_streams[4:8]
+    first_observations = [obs.copy() for obs in actor_a.observations + actor_b.observations]
+    evaluation.main(common_args + ["--radar-degradation", "--output-dir", str(tmp_path / "repeat")])
+    for first, repeated in zip(first_observations, actor_a.observations + actor_b.observations):
+        np.testing.assert_array_equal(first, repeated)
+
+    clean_dir = tmp_path / "clean"
+    evaluation.main(common_args + ["--radar-degradation", "false", "--output-dir", str(clean_dir)])
+    clean_rows = read_rows(clean_dir / "episodes.csv")
+    for clean, e0 in zip(clean_rows, baseline):
+        assert clean == {key: e0[key] for key in clean}
+    assert all(track is None for track in actor_a.tracks + actor_b.tracks)
+
+    # 从七档根目录补画图时，缺失的单档汇总仍从 CSV 恢复原始传感器种子。
+    (result_dir / "E3/summary.json").unlink()
+    monkeypatch.setattr(evaluation, "RADAR_SENSOR_SEED", 999)
+    monkeypatch.setattr(evaluation, "SEED", 999)
+    restored = evaluation.plot_existing_results(result_dir)
+    assert restored["conditions"][3]["radar_seed"] == 91
+    assert restored["conditions"][3]["seed"] == 17
+    assert restored["conditions"][3]["radar_degradation"] is True

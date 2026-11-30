@@ -86,7 +86,7 @@ class TrainConfig:
     algorithm_name: str = "ppo"
     experiment_name: str = "agent_hierarchy_no_weapon"
     seed: int = 1
-    cuda: bool = True
+    cuda: bool = False
     swanlab_mode: str = DEFAULT_TRAIN_SWANLAB_MODE
     use_selfplay: bool = True
     selfplay_algorithm: str = "fsp"

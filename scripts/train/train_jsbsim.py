@@ -13,6 +13,17 @@ from config import get_config
 from runner.experiment_tracking import create_run_dir, track_swanlab
 from runner.share_jsbsim_runner import ShareJSBSimRunner
 from envs.JSBSim.envs import SingleCombatEnv, SingleControlEnv, MultipleCombatEnv
+from envs.JSBSim.envs.selfplay_observation import (
+    JOINT_EVAL_LEVEL,
+    JOINT_TRAIN_PROBABILITIES,
+    OWN_SHIP_DEGRADATION_SPECS,
+    OWN_SHIP_EVAL_LEVEL,
+    OWN_SHIP_TRAIN_PROBABILITIES,
+    TACTICAL_SELFPLAY_SCENARIO,
+    UNARMED_SELFPLAY_TASKS,
+    SelfplayJointDegradationEnv,
+    SelfplayOwnshipDegradationEnv,
+)
 from envs.JSBSim.envs.singlecombat_env import (
     RADAR_DEGRADATION_SPECS,
     RADAR_TRAIN_PROBABILITIES,
@@ -38,8 +49,17 @@ def make_train_env(all_args):
     def get_env_fn(rank):
         def init_env():
             if all_args.env_name == "SingleCombat":
-                env_type = SingleCombatRadarDegradationEnv if all_args.combat_radar_degradation else SingleCombatEnv
-                env = env_type(all_args.scenario_name)
+                if getattr(all_args, "selfplay_joint_degradation", False):
+                    env = SelfplayJointDegradationEnv(all_args.scenario_name)
+                elif getattr(all_args, "selfplay_ownship_degradation", False):
+                    env = SelfplayOwnshipDegradationEnv(all_args.scenario_name)
+                elif all_args.combat_radar_degradation:
+                    env = SingleCombatRadarDegradationEnv(
+                        all_args.scenario_name,
+                        shared_episode_level=all_args.scenario_name == TACTICAL_SELFPLAY_SCENARIO,
+                    )
+                else:
+                    env = SingleCombatEnv(all_args.scenario_name)
             elif all_args.env_name == "SingleControl":
                 if all_args.heading_mixed_degradation:
                     env_type = HeadingMixedDegradationEnv
@@ -71,7 +91,11 @@ def make_eval_env(all_args):
     def get_env_fn(rank):
         def init_env():
             if all_args.env_name == "SingleCombat":
-                if all_args.combat_radar_degradation:
+                if getattr(all_args, "selfplay_joint_degradation", False):
+                    env = SelfplayJointDegradationEnv(all_args.scenario_name, degradation_level=JOINT_EVAL_LEVEL)
+                elif getattr(all_args, "selfplay_ownship_degradation", False):
+                    env = SelfplayOwnshipDegradationEnv(all_args.scenario_name, degradation_level=OWN_SHIP_EVAL_LEVEL)
+                elif all_args.combat_radar_degradation:
                     env = SingleCombatRadarDegradationEnv(all_args.scenario_name, radar_level=HEADING_EVAL_NOISE_LEVEL)
                 else:
                     env = SingleCombatEnv(all_args.scenario_name)
@@ -121,6 +145,10 @@ def parse_args(args, parser):
                        help="Heading 训练采样按概率混合注入高斯噪声、零阶保持丢帧与队列时延，定期评估固定使用 E2 档")
     group.add_argument("--combat-radar-degradation", action="store_true",
                        help="SingleCombat 1v1 训练采样混合注入机载火控雷达航迹退化（噪声+丢帧+时延），评估固定使用 E2 档")
+    group.add_argument("--selfplay-ownship-degradation", action="store_true",
+                       help="无武器 Selfplay 的策略本机观测混合退化，训练采样 E0–E2，内置评估固定使用 E2")
+    group.add_argument("--selfplay-joint-degradation", action="store_true",
+                       help="无武器 Selfplay 的本机观测与雷达航迹同档退化，训练采样 E0–E2，内置评估固定使用 E2")
     offpolicy = parser.add_argument_group("Heading 离策略基线参数")
     offpolicy.add_argument("--offpolicy-replay-size", type=int, default=500_000, help="回放容量，单位为转移条数")
     offpolicy.add_argument("--offpolicy-batch-size", type=int, default=256, help="单次回放采样条数")
@@ -143,6 +171,18 @@ def parse_args(args, parser):
         all_args.env_name != "SingleCombat" or all_args.algorithm_name != "ppo"
     ):
         parser.error("--combat-radar-degradation 仅支持 SingleCombat 的 PPO 训练")
+    if all_args.selfplay_ownship_degradation or all_args.selfplay_joint_degradation:
+        if (
+            (all_args.env_name, all_args.algorithm_name) != ("SingleCombat", "ppo")
+            or all_args.scenario_name not in UNARMED_SELFPLAY_TASKS
+            or not all_args.use_selfplay
+        ):
+            parser.error("本机与联合观测退化仅支持无武器 Selfplay 和 TacticalHierarchySelfplay 的 PPO 自博弈训练")
+    if all_args.selfplay_ownship_degradation and all_args.combat_radar_degradation:
+        parser.error("本机状态退化和雷达航迹退化互斥")
+    if all_args.selfplay_joint_degradation:
+        if all_args.selfplay_ownship_degradation or all_args.combat_radar_degradation:
+            parser.error("--selfplay-joint-degradation 与单类观测退化参数互斥，请只传其中之一")
     if all_args.policy_loss == "spo" and (all_args.algorithm_name != "ppo"
             or all_args.env_name not in {"SingleControl", "SingleCombat"}):
         parser.error("SPO 仅支持 SingleControl / SingleCombat 的 PPO 训练，暂不支持 MAPPO / MultipleCombat")
@@ -210,6 +250,15 @@ def main(args):
     if all_args.combat_radar_degradation:
         logging.info("SingleCombat 雷达航迹退化：训练档位 %s，采样概率 %s",
                      RADAR_DEGRADATION_SPECS[:len(RADAR_TRAIN_PROBABILITIES)], RADAR_TRAIN_PROBABILITIES)
+    if all_args.selfplay_ownship_degradation:
+        logging.info("Selfplay 本机状态混合退化：档位 %s，采样概率 %s",
+                     OWN_SHIP_DEGRADATION_SPECS[:len(OWN_SHIP_TRAIN_PROBABILITIES)],
+                     OWN_SHIP_TRAIN_PROBABILITIES)
+    if all_args.selfplay_joint_degradation:
+        logging.info("Selfplay 联合观测退化（本机 + 雷达同档同步）：本机档位 %s，雷达档位 %s，采样概率 %s",
+                     OWN_SHIP_DEGRADATION_SPECS[:len(JOINT_TRAIN_PROBABILITIES)],
+                     RADAR_DEGRADATION_SPECS[:len(JOINT_TRAIN_PROBABILITIES)],
+                     JOINT_TRAIN_PROBABILITIES)
 
     # seed
     np.random.seed(all_args.seed) # 设置NumPy随机种子，all_args.seed固定时，每次生成的随机数一样

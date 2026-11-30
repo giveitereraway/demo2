@@ -7,11 +7,14 @@ import io
 import json
 import sys
 import contextlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from experiments.partial_observability_gru_eval import ExperimentCondition
 
 HELP_REQUESTED = any(arg in {"-h", "--help"} for arg in sys.argv[1:])
 RUNTIME_IMPORT_ERROR = None
@@ -55,6 +58,7 @@ try:
     from algorithms.ppo.ppo_actor import PPOActor
     from envs.JSBSim.core.catalog import Catalog as c
     from envs.JSBSim.envs import SingleCombatEnv
+    from envs.JSBSim.envs.singlecombat_env import RadarTrackDegrader, extract_true_enemy_track
     from envs.JSBSim.tasks.singlecombat_task import _get_enemy_radar_track
     from envs.JSBSim.utils.utils import NEU2LLA, get_AO_TA_R
 except Exception as exc:
@@ -92,6 +96,10 @@ SEED = 1
 DEVICE = "cuda:0"  # auto / cpu / cuda:0
 DETERMINISTIC = True
 WIN_REWARD_MARGIN = 100.0
+
+# 开启后逐档运行参考评估脚本的 radar E0–E6，NUM_EPISODES 为每档局数。
+RADAR_DEGRADATION = False
+RADAR_SENSOR_SEED = 31001
 
 # 是否交替 actor A/B 控制 A0100 与 B0100，减少固定阵营偏差。
 SWAP_ACTOR_ORDER = True
@@ -215,10 +223,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--actor-b-path", help="Actor B 的权重文件路径")
     parser.add_argument("--actor-b-scenario-name", default=ACTOR_B_SCENARIO_NAME)
     parser.add_argument("--lowlevel-actor-path", default=str(LOWLEVEL_ACTOR_PATH))
-    parser.add_argument("--num-episodes", type=int, default=NUM_EPISODES)
+    parser.add_argument("--num-episodes", type=int, default=NUM_EPISODES,
+                        help="对战局数；启用 radar 退化时为每档局数")
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--device", default=DEVICE, help="auto / cpu / cuda:0")
     parser.add_argument("--deterministic", type=str_to_bool, default=DETERMINISTIC)
+    parser.add_argument("--radar-degradation", type=str_to_bool, nargs="?", const=True,
+                        default=RADAR_DEGRADATION,
+                        help="开启双方 radar 噪声、丢帧和时延，逐档运行 E0–E6；默认关闭")
+    parser.add_argument("--radar-seed", type=int, default=RADAR_SENSOR_SEED,
+                        help="独立的雷达传感器随机种子，默认 31001")
     parser.add_argument("--win-reward-margin", type=float, default=WIN_REWARD_MARGIN)
     parser.add_argument("--swap-actor-order", type=str_to_bool, default=SWAP_ACTOR_ORDER)
     parser.add_argument("--random-side-swap", type=str_to_bool, default=RANDOM_SIDE_SWAP)
@@ -243,6 +257,7 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     global ACTOR_A_PATH, ACTOR_A_SCENARIO_NAME, ACTOR_B_PATH, ACTOR_B_SCENARIO_NAME
     global LOWLEVEL_ACTOR_PATH, NUM_EPISODES, SEED, DEVICE, DETERMINISTIC
     global WIN_REWARD_MARGIN, SWAP_ACTOR_ORDER, RANDOM_SIDE_SWAP, CUSTOM_INITIAL_STATES
+    global RADAR_DEGRADATION, RADAR_SENSOR_SEED
     global INITIAL_STATE_MODE, RANDOM_INITIAL_STATE_CONFIG
     global SAVE_ACMI, ACMI_EPISODES, OUTPUT_ROOT, OUTPUT_DIR, SAVE_PLOTS
     global PLOT_DPI, MOVING_AVERAGE_WINDOW, PLOT_ONLY_RESULT_DIR, SUPPRESS_POLICY_DEBUG_PRINT
@@ -258,6 +273,8 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     SEED = int(args.seed)
     DEVICE = args.device
     DETERMINISTIC = bool(args.deterministic)
+    RADAR_DEGRADATION = bool(args.radar_degradation)
+    RADAR_SENSOR_SEED = int(args.radar_seed)
     WIN_REWARD_MARGIN = float(args.win_reward_margin)
     SWAP_ACTOR_ORDER = bool(args.swap_actor_order)
     RANDOM_SIDE_SWAP = bool(args.random_side_swap)
@@ -1134,8 +1151,10 @@ def decide_winner(
     return "tie"
 
 
-def make_output_dir() -> Path:
-    if OUTPUT_DIR is not None:
+def make_output_dir(output_dir: Optional[Path] = None) -> Path:
+    if output_dir is not None:
+        output_dir = Path(output_dir)
+    elif OUTPUT_DIR is not None:
         output_dir = Path(OUTPUT_DIR)
     else:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1205,7 +1224,11 @@ def has_metric(rows: List[Dict[str, object]], key: str) -> bool:
     return bool(metric_values(rows, key))
 
 
-def build_summary(rows: List[Dict[str, object]], output_dir: Path) -> Dict[str, object]:
+def build_summary(
+    rows: List[Dict[str, object]],
+    output_dir: Path,
+    radar_condition: Optional[ExperimentCondition] = None,
+) -> Dict[str, object]:
     total = len(rows)
     actor_a_wins = sum(row["winner"] == "actor_a" for row in rows)
     actor_b_wins = sum(row["winner"] == "actor_b" for row in rows)
@@ -1225,6 +1248,7 @@ def build_summary(rows: List[Dict[str, object]], output_dir: Path) -> Dict[str, 
         "actor_b_path": str(ACTOR_B_PATH),
         "actor_b_scenario_name": ACTOR_B_SCENARIO_NAME,
         "num_episodes": total,
+        "radar_degradation": radar_condition is not None,
         "initial_state_mode": INITIAL_STATE_MODE,
         "random_side_swap": RANDOM_SIDE_SWAP,
         "random_initial_state_config": RANDOM_INITIAL_STATE_CONFIG,
@@ -1250,6 +1274,19 @@ def build_summary(rows: List[Dict[str, object]], output_dir: Path) -> Dict[str, 
         "actor_a_missile_hit_rate": actor_a_hits / actor_a_launched if actor_a_launched else 0.0,
         "actor_b_missile_hit_rate": actor_b_hits / actor_b_launched if actor_b_launched else 0.0,
     }
+    if radar_condition is not None:
+        summary.update(
+            {
+                "condition_id": radar_condition.condition_id,
+                "condition_label": radar_condition.label,
+                "radar_level": radar_condition.radar_level,
+                "radar_parameters": asdict(radar_condition.degradation),
+                "radar_seed": int(rows[0]["radar_seed"]) if rows else RADAR_SENSOR_SEED,
+                "seed": int(rows[0]["seed"]) if rows else SEED,
+                "actor_a_radar_dropout_rate": metric_mean(rows, "actor_a_radar_dropout_rate"),
+                "actor_b_radar_dropout_rate": metric_mean(rows, "actor_b_radar_dropout_rate"),
+            }
+        )
     if has_metric(rows, "final_distance_m"):
         summary.update(
             {
@@ -1698,12 +1735,36 @@ def plot_results(rows: List[Dict[str, object]], output_dir: Path) -> List[Path]:
     return plot_paths
 
 
+def controller_action(
+    controller: ActorController,
+    obs: np.ndarray,
+    env: SingleCombatEnv,
+    agent_id: str,
+    radar_degrader: Optional[RadarTrackDegrader] = None,
+) -> np.ndarray:
+    """在一次决策中让策略观测与战术导引共用退化航迹，结束后恢复环境覆盖。"""
+    if radar_degrader is None:
+        return controller.act(obs, env=env, agent_id=agent_id)
+
+    degraded_track = radar_degrader.transform(
+        env.agents[agent_id].get_position(), extract_true_enemy_track(env, agent_id)
+    )
+    previous_overrides = getattr(env, "_radar_track_overrides", None)
+    env._radar_track_overrides = {**(previous_overrides or {}), agent_id: degraded_track}
+    try:
+        degraded_obs = env.task.get_obs(env, agent_id).astype(np.float32)
+        return controller.act(degraded_obs, env=env, agent_id=agent_id)
+    finally:
+        env._radar_track_overrides = previous_overrides
+
+
 def run_episode(
     episode: int,
     env: SingleCombatEnv,
     actor_a: ActorController,
     actor_b: ActorController,
     output_dir: Path,
+    radar_condition: Optional[ExperimentCondition] = None,
 ) -> Dict[str, object]:
     actor_a.reset()
     actor_b.reset()
@@ -1721,6 +1782,17 @@ def run_episode(
         controller.name: agent_ids[idx] for idx, controller in enumerate(slot_controllers)
     }
 
+    radar_degraders = {}
+    if radar_condition is not None and radar_condition.radar_level > 0:
+        # 按模型身份分配独立随机流；各退化档位复用种子组，与参考脚本保持一致。
+        base_seed = RADAR_SENSOR_SEED + radar_condition.sensor_seed_group * 100000 + episode
+        for actor_index, actor_name in enumerate(("actor_a", "actor_b")):
+            agent_id = actor_to_agent_id[actor_name]
+            rng = np.random.default_rng(base_seed + actor_index * 1000003)
+            degrader = RadarTrackDegrader(radar_condition.degradation, rng)
+            degrader.reset(extract_true_enemy_track(env, agent_id))
+            radar_degraders[actor_name] = degrader
+
     actor_rewards = {"actor_a": 0.0, "actor_b": 0.0}
     relative_history: Dict[str, List[float]] = {}
     acmi_path = None
@@ -1731,7 +1803,10 @@ def run_episode(
 
     while True:
         actions = [
-            controller.act(obs[idx], env=env, agent_id=actor_to_agent_id[controller.name])
+            controller_action(
+                controller, obs[idx], env, actor_to_agent_id[controller.name],
+                radar_degraders.get(controller.name),
+            )
             for idx, controller in enumerate(slot_controllers)
         ]
         obs, rewards, dones, info = env.step(np.stack(actions, axis=0))
@@ -1796,6 +1871,20 @@ def run_episode(
         "actor_b_missiles_remaining": actor_b_missiles["missiles_remaining"],
         "acmi_path": str(acmi_path) if acmi_path is not None else "",
     }
+    if radar_condition is not None:
+        row.update(
+            {
+                "condition_id": radar_condition.condition_id,
+                "radar_level": radar_condition.radar_level,
+                "radar_seed": RADAR_SENSOR_SEED,
+                "seed": SEED,
+            }
+        )
+        for actor_name in ("actor_a", "actor_b"):
+            degrader = radar_degraders.get(actor_name)
+            row[f"{actor_name}_radar_dropout_rate"] = (
+                degrader.actual_dropout_rate if degrader is not None else 0.0
+            )
     print(
         f"[{episode + 1}/{NUM_EPISODES}] winner={winner} "
         f"A_reward={row['actor_a_reward']:.2f} B_reward={row['actor_b_reward']:.2f} "
@@ -1804,19 +1893,92 @@ def run_episode(
     return row
 
 
-def plot_existing_results(result_dir: Path) -> None:
-    """只读取已有 episodes.csv 并补充生成图表。"""
+def save_results(
+    rows: List[Dict[str, object]],
+    output_dir: Path,
+    radar_condition: Optional[ExperimentCondition] = None,
+) -> Dict[str, object]:
+    """保存一组对战的逐局记录、汇总与图表。"""
+    save_csv(rows, output_dir / "episodes.csv")
+    summary = build_summary(rows, output_dir, radar_condition)
+    summary["plot_files"] = [str(path) for path in plot_results(rows, output_dir)]
+    save_summary(summary, output_dir / "summary.json")
+    return summary
+
+
+def run_radar_evaluation(
+    env: SingleCombatEnv,
+    actor_a: ActorController,
+    actor_b: ActorController,
+    output_dir: Path,
+) -> Dict[str, object]:
+    """双方同档退化，按参考脚本的 E0–E6 逐档评估并保存。"""
+    from experiments.partial_observability_gru_eval import radar_conditions
+
+    all_rows = []
+    summaries = []
+    for condition in radar_conditions(quick=False):
+        print(f"\n{condition.condition_id} {condition.label}，双方同档，每档 {NUM_EPISODES} 局")
+        # 初态与动作采样使用相同种子，传感器另用独立随机流。
+        env.seed(SEED)
+        np.random.seed(SEED)
+        torch.manual_seed(SEED)
+        condition_dir = make_output_dir(output_dir / condition.condition_id)
+        rows = [
+            run_episode(episode, env, actor_a, actor_b, condition_dir, condition)
+            for episode in range(NUM_EPISODES)
+        ]
+        summaries.append(save_results(rows, condition_dir, condition))
+        all_rows.extend(rows)
+
+    summary = {
+        "experiment_name": EXPERIMENT_NAME,
+        "output_dir": str(output_dir),
+        "radar_degradation": True,
+        "radar_seed": RADAR_SENSOR_SEED,
+        "seed": SEED,
+        "num_episodes_per_condition": NUM_EPISODES,
+        "num_episodes": len(all_rows),
+        "conditions": summaries,
+        "plot_files": [path for item in summaries for path in item["plot_files"]],
+    }
+    save_csv(all_rows, output_dir / "all_episodes.csv")
+    save_summary(summary, output_dir / "summary.json")
+    return summary
+
+
+def plot_existing_results(result_dir: Path) -> Dict[str, object]:
+    """读取已有单组结果或 radar 七档结果根目录，补充生成图表。"""
     episodes_path = result_dir / "episodes.csv"
     summary_path = result_dir / "summary.json"
+    summary = load_summary(summary_path)
+    if not episodes_path.exists() and summary.get("conditions"):
+        summary["conditions"] = [
+            plot_existing_results(result_dir / item["condition_id"])
+            for item in summary["conditions"]
+        ]
+        summary["plot_files"] = [
+            path for item in summary["conditions"] for path in item["plot_files"]
+        ]
+        save_summary(summary, summary_path)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return summary
     if not episodes_path.exists():
         raise FileNotFoundError(f"未找到已有结果文件: {episodes_path}")
 
     rows = load_csv(episodes_path)
-    summary = load_summary(summary_path) or build_summary(rows, result_dir)
+    if not summary:
+        radar_condition = None
+        if rows and "radar_level" in rows[0]:
+            from experiments.partial_observability_gru_eval import radar_conditions
+
+            radar_condition = radar_conditions(quick=False)[int(rows[0]["radar_level"])]
+        summary = build_summary(rows, result_dir, radar_condition)
     plot_files = plot_results(rows, result_dir)
     summary["plot_files"] = [str(path) for path in plot_files]
     save_summary(summary, summary_path)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -1824,6 +1986,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     args = parser.parse_args(argv)
     if not args.plot_only_result_dir and not (args.actor_a_path and args.actor_b_path):
         parser.error("对战评估需要指定 --actor-a-path 和 --actor-b-path。")
+    if args.radar_seed < 0:
+        parser.error("--radar-seed 不能为负数。")
     apply_cli_args(args)
 
     if PLOT_ONLY_RESULT_DIR is not None:
@@ -1858,18 +2022,18 @@ def main(argv: Optional[List[str]] = None) -> None:
             device,
         )
         validate_setup(env, [actor_a, actor_b])
-        rows = [
-            run_episode(episode, env, actor_a, actor_b, output_dir)
-            for episode in range(NUM_EPISODES)
-        ]
+        if RADAR_DEGRADATION:
+            summary = run_radar_evaluation(env, actor_a, actor_b, output_dir)
+        else:
+            rows = [
+                run_episode(episode, env, actor_a, actor_b, output_dir)
+                for episode in range(NUM_EPISODES)
+            ]
     finally:
         env.close()
 
-    save_csv(rows, output_dir / "episodes.csv")
-    summary = build_summary(rows, output_dir)
-    plot_files = plot_results(rows, output_dir)
-    summary["plot_files"] = [str(path) for path in plot_files]
-    save_summary(summary, output_dir / "summary.json")
+    if not RADAR_DEGRADATION:
+        summary = save_results(rows, output_dir)
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
