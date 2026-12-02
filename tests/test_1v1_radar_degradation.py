@@ -58,6 +58,19 @@ def test_radar_switch_accepts_bare_flag_and_explicit_boolean(evaluation):
     assert parser.parse_args(["--radar-degradation", "false"]).radar_degradation is False
 
 
+@pytest.mark.parametrize(
+    ("cli_args", "expected"),
+    [([], None), (["--use-artillery"], True), (["--use-artillery", "true"], True),
+     (["--use-artillery", "false"], False)],
+)
+def test_artillery_cli_and_radar_worker_use_the_same_setting(evaluation, tmp_path, cli_args, expected):
+    parser = evaluation.build_arg_parser()
+    use_artillery = parser.parse_args(cli_args).use_artillery
+    assert use_artillery is expected
+    command = evaluation.build_radar_worker_command(0, tmp_path, use_artillery=use_artillery)
+    assert parser.parse_args(command[3:]).use_artillery is expected
+
+
 @pytest.mark.parametrize("fail_action", [False, True])
 def test_radar_observation_and_tactical_geometry_share_track_and_restore_override(
     evaluation, fail_action
@@ -105,7 +118,7 @@ def test_radar_observation_and_tactical_geometry_share_track_and_restore_overrid
 def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
     evaluation, monkeypatch, tmp_path
 ):
-    """通过主入口验证七档目录、双方注入、换边和初态复用，以及关停后的 E0 一致性。"""
+    """通过主入口验证六档目录、双方注入、换边和初态复用，以及关停后的 E0 一致性。"""
     env_type = evaluation.SingleCombatEnv
 
     def short_env(scenario):
@@ -136,9 +149,9 @@ def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
 
     summary = json.loads((result_dir / "summary.json").read_text(encoding="utf-8"))
     conditions = radar_conditions(quick=False)
-    assert [item["condition_id"] for item in summary["conditions"]] == [f"E{i}" for i in range(7)]
-    assert summary["num_episodes"] == 14
-    assert len(read_rows(result_dir / "all_episodes.csv")) == 14
+    assert [item["condition_id"] for item in summary["conditions"]] == [f"E{i}" for i in range(6)]
+    assert summary["num_episodes"] == 12
+    assert len(read_rows(result_dir / "all_episodes.csv")) == 12
     baseline = read_rows(result_dir / "E0/episodes.csv")
     initial_keys = [key for key in baseline[0] if key.startswith("init_") or "_init_" in key]
     for condition, item in zip(conditions, summary["conditions"]):
@@ -153,7 +166,7 @@ def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
                 key: expected[key] for key in initial_keys
             }
 
-    # 双方在 E6 中均获得航迹覆盖，传感器没有遗留到已完成的对局之外。
+    # 双方在 E5 中均获得航迹覆盖，传感器没有遗留到已完成的对局之外。
     assert all(track is not None for track in actor_a.tracks + actor_b.tracks)
     assert sensor_streams[0] != sensor_streams[1]
     assert sensor_streams[:4] == sensor_streams[4:8]
@@ -169,7 +182,10 @@ def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
         assert clean == {key: e0[key] for key in clean}
     assert all(track is None for track in actor_a.tracks + actor_b.tracks)
 
-    # 从七档根目录补画图时，缺失的单档汇总仍从 CSV 恢复原始传感器种子。
+    # 模拟旧雷达参数。单档汇总缺失时，用总汇总恢复原始参数和种子。
+    archived_parameters = asdict(RadarDegradationSpec(0.30, 3, 300, 4, 80, 8))
+    summary["conditions"][3]["radar_parameters"] = archived_parameters
+    evaluation.save_summary(summary, result_dir / "summary.json")
     (result_dir / "E3/summary.json").unlink()
     monkeypatch.setattr(evaluation, "RADAR_SENSOR_SEED", 999)
     monkeypatch.setattr(evaluation, "SEED", 999)
@@ -177,6 +193,17 @@ def test_radar_suite_main_pairs_initial_states_and_saves_reproducible_results(
     assert restored["conditions"][3]["radar_seed"] == 91
     assert restored["conditions"][3]["seed"] == 17
     assert restored["conditions"][3]["radar_degradation"] is True
+    assert restored["conditions"][3]["radar_parameters"] == archived_parameters
+
+    # 只有旧逐局 CSV 时，仍能补画图并保留档位号与种子。
+    archived_dir = tmp_path / "archive" / "E6"
+    archived_dir.mkdir(parents=True)
+    archived_csv = (result_dir / "E5/episodes.csv").read_text(encoding="utf-8")
+    (archived_dir / "episodes.csv").write_text(archived_csv.replace(",E5,5,", ",E6,6,"), encoding="utf-8")
+    archived = evaluation.plot_existing_results(archived_dir)
+    assert archived["condition_id"] == "E6"
+    assert archived["radar_seed"] == 91
+    assert archived["radar_parameters"] is None
 
 
 def test_independent_igru_and_gru_lowlevel_policies_and_radar_summary_plots(
@@ -266,7 +293,10 @@ def test_independent_igru_and_gru_lowlevel_policies_and_radar_summary_plots(
     assert (tmp_path / "radar_plots" / "plots" / "plot_index.json").is_file()
 
     # 5. 验证 radar_levels 筛选和子进程 worker 命令构造
-    assert evaluation.parse_radar_levels("0,2,6") == [0, 2, 6]
+    assert evaluation.parse_radar_levels("0,2,5") == [0, 2, 5]
+    evaluation.RADAR_LEVELS = [6]
+    with pytest.raises(ValueError, match="不支持的雷达退化档位: 6"):
+        evaluation.select_radar_conditions()
     evaluation.RADAR_LEVELS = [0, 3]
     assert [item.condition_id for item in evaluation.select_radar_conditions()] == ["E0", "E3"]
     cmd = evaluation.build_radar_worker_command(3, tmp_path / "out_parallel")

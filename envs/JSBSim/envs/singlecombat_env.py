@@ -142,11 +142,22 @@ class RadarTrackDegrader:
         return self.dropout_count / self.transform_count if self.transform_count else 0.0
 
 
+HIERARCHICAL_SINGLECOMBAT_TASKS = frozenset({
+    "hierarchical_singlecombat",
+    "tactical_hierarchical_singlecombat",
+    "hierarchical_singlecombat_dodge_missile",
+    "hierarchical_singlecombat_shoot",
+    "tactical_hierarchical_singlecombat_dodge_missile",
+    "tactical_hierarchical_singlecombat_shoot",
+})
+
+
 class SingleCombatEnv(BaseEnv):
     """
     SingleCombatEnv is an one-to-one competitive environment.
     """
-    def __init__(self, config_name: str):
+    def __init__(self, config_name: str, *, lowlevel_actor_path=None):
+        self.lowlevel_actor_path = lowlevel_actor_path
         super().__init__(config_name)
         # Env-Specific initialization here!
         assert len(self.agents.keys()) == 2, f"{self.__class__.__name__} only supports 1v1 scenarios!"
@@ -155,6 +166,10 @@ class SingleCombatEnv(BaseEnv):
 
     def load_task(self):
         taskname = getattr(self.config, 'task', None)
+        if self.lowlevel_actor_path is not None:
+            if taskname not in HIERARCHICAL_SINGLECOMBAT_TASKS:
+                raise ValueError(f"任务 {taskname} 不是分层 SingleCombat 任务，不支持指定 lowlevel_actor_path")
+            self.config.lowlevel_actor_path = self.lowlevel_actor_path
         if taskname == 'singlecombat':
             self.task = SingleCombatTask(self.config)
         elif taskname == 'hierarchical_singlecombat':
@@ -207,7 +222,7 @@ class SingleCombatRadarDegradationEnv(SingleCombatEnv):
 
     def __init__(
         self, config_name: str, *, radar_level=None, agent_radar_levels=None, sensor_seed=0,
-        shared_episode_level=False,
+        shared_episode_level=False, lowlevel_actor_path=None,
     ):
         self.radar_level = radar_level
         self.agent_radar_levels = dict(agent_radar_levels) if agent_radar_levels is not None else None
@@ -216,7 +231,7 @@ class SingleCombatRadarDegradationEnv(SingleCombatEnv):
         self._degraders = {}
         self._latest_radar_tracks = {}
         self._radar_track_steps = {}
-        super().__init__(config_name)
+        super().__init__(config_name, lowlevel_actor_path=lowlevel_actor_path)
         self._share_episode_level = (
             shared_episode_level
             and self.config.task == "tactical_hierarchical_singlecombat"

@@ -5,6 +5,7 @@
 普通无武器 Selfplay 默认以 E0 完整观测为基线，E1–E6 逐档增加 Actor A 本机状态的噪声、丢帧和时延。
 Actor B 始终接收完整观测，双方每回合按各自的编码器正常维护时序状态。
 使用 --ownship-degradation 可只评估 E0 和 E2。
+使用 --degradation-mode radar 评估 E0–E5 雷达航迹退化。
 
 运行方式：
     python experiments/partial_observability_gru_eval.py
@@ -20,9 +21,11 @@ import csv
 import importlib.util
 import json
 import math
+import subprocess
 import sys
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -62,6 +65,7 @@ ENV_SEED = 20260716
 SENSOR_SEED = 31001
 BOOTSTRAP_SEED = 41001
 DEVICE = "auto"                                  # auto / cpu / cuda:0
+WORKERS = 1                                      # 按退化档位并行评估的子进程数（1 表示串行）
 DETERMINISTIC = True
 SWAP_ACTOR_ORDER = True                          # 奇偶回合交换双方物理阵营
 STRICT_WINNER = True                             # 超时双方存活时记为平局，不用训练奖励判胜
@@ -232,15 +236,13 @@ def radar_conditions(*, quick: bool) -> Tuple[ExperimentCondition, ...]:
     from envs.JSBSim.envs.selfplay_observation import JOINT_EVAL_LEVEL
     from envs.JSBSim.envs.singlecombat_env import RADAR_DEGRADATION_SPECS, RadarDegradationSpec
 
-    # 丢帧率以整数百分比设档，噪声标准差按各自物理单位取整数。原 E4 作为评估的 E6。
+    # E0–E2 沿用训练参数。E3–E5 的丢帧率和延迟与 Heading 评估同档。
+    # 距离、方位角、高度和速度的噪声标准差从 E2 开始分别每档增加 100 m、2°、30 m 和 3 m/s。
     eval_specs = (
-        RADAR_DEGRADATION_SPECS[0],
-        replace(RADAR_DEGRADATION_SPECS[1], azimuth_noise_std_deg=2),
-        RADAR_DEGRADATION_SPECS[2],
-        RadarDegradationSpec(0.30, 3, 300, 4, 80, 8),
-        RadarDegradationSpec(0.35, 4, 350, 5, 100, 10),
-        RadarDegradationSpec(0.45, 4, 450, 7, 130, 13),
-        RADAR_DEGRADATION_SPECS[4],
+        *RADAR_DEGRADATION_SPECS[:3],
+        RadarDegradationSpec(0.30, 3, 300, 5, 90, 9),
+        RadarDegradationSpec(0.40, 4, 400, 7, 120, 12),
+        RadarDegradationSpec(0.50, 5, 500, 9, 150, 15),
     )
     levels = (0, JOINT_EVAL_LEVEL) if quick else range(len(eval_specs))
     return tuple(
@@ -1426,7 +1428,7 @@ def config_snapshot(
 
 def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """支持命令行覆盖路径、场景、局数和设备；无参数时沿用顶部配置。"""
-    parser = argparse.ArgumentParser(description="普通无武器 Selfplay 的 E0–E6 观测退化评估")
+    parser = argparse.ArgumentParser(description="普通无武器 Selfplay 的观测退化评估")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--actor-a-path", type=Path, help="被测 Actor A 权重或目录")
     inputs.add_argument("--model", action="append", nargs=2, metavar=("LABEL", "PATH"),
@@ -1444,11 +1446,15 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--eval-scenario", type=str, default=None, help="对战评估环境场景名")
     parser.add_argument("--episodes", type=int, default=None, help="每个实验条件运行的对局数")
     parser.add_argument("--device", type=str, default=None, help="推理设备，如 auto / cpu / cuda:0")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="按退化档位并行评估的子进程数，默认 1（串行）")
+    parser.add_argument("--condition-index", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--worker-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output-dir", type=Path, default=None, help="自定义结果输出目录")
     parser.add_argument("--ownship-degradation", action="store_true",
                         help="只运行普通无武器 Selfplay 的 E0/E2 快验，默认运行 E0–E6")
     parser.add_argument("--degradation-mode", choices=["ownship", "radar", "joint"], default=None,
-                        help="显式指定退化口径：ownship（仅前9维本机）、radar（仅后6维雷达）、joint（本机+雷达联合）")
+                        help="显式指定退化口径：ownship（仅前9维本机）、radar（后6维雷达，E0–E5）、joint（本机+雷达联合）")
     parser.add_argument("--quick", action="store_true",
                         help="仅运行 E0 与 E2 两档快验（适用于 ownship / radar / joint 模式）")
     parser.add_argument("--degrade-both", action="store_true",
@@ -1476,6 +1482,12 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--reward-window 必须是正整数")
     if args.reward_sigma is not None and (not np.isfinite(args.reward_sigma) or args.reward_sigma <= 0):
         parser.error("--reward-sigma 必须是正数")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers 必须是正整数")
+    if args.condition_index is not None and args.condition_index < 0:
+        parser.error("--condition-index 不能为负数")
+    if args.worker_child and args.condition_index is None:
+        parser.error("--worker-child 需要搭配 --condition-index")
     named_inputs = args.model or args.compare_result or []
     labels = [label for label, _ in named_inputs]
     if len(set(labels)) != len(labels) or any(not label.strip() for label in labels):
@@ -1508,10 +1520,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     actor_b_scenario = cli.actor_b_scenario or ACTOR_B_SCENARIO_NAME
     eval_scenario = cli.eval_scenario or EVAL_SCENARIO_NAME
     device_name = cli.device or DEVICE
+    workers = cli.workers if cli.workers is not None else WORKERS
     artillery_override = cli.use_artillery if cli.use_artillery is not None else USE_ARTILLERY
 
     if num_episodes <= 0:
         raise ValueError("NUM_EPISODES_PER_CONDITION 必须为正整数。")
+    if workers <= 0:
+        raise ValueError("WORKERS 必须为正整数。")
     if reward_window <= 0:
         raise ValueError("奖励曲线平滑窗口必须为正整数。")
     effective_sigma = (
@@ -1574,12 +1589,44 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     np.random.seed(ENV_SEED)
     base.torch.manual_seed(ENV_SEED)
     device = base.resolve_device(device_name)
+    if getattr(device, "type", str(device)) == "cpu" and hasattr(base.torch, "set_num_threads"):
+        # batch=1 小网络推理在多核 CPU 上默认 OpenMP 多线程反而显著变慢，固定为单线程。
+        base.torch.set_num_threads(1)
 
     needs_lowlevel = any("Hierarchy" in name for name in (actor_a_scenario, actor_b_scenario))
     lowlevel_policy = base.load_lowlevel_policy(device) if needs_lowlevel else None
     actor_b = base.load_controller(
         "actor_b", actor_b_path, actor_b_scenario, lowlevel_policy, device
     )
+
+    if cli.worker_child:
+        condition_index = int(cli.condition_index)
+        if condition_index >= len(conditions):
+            raise ValueError(
+                f"--condition-index 超出范围: {condition_index}（当前共 {len(conditions)} 档）"
+            )
+        actor_path = candidate_paths[0][1]
+        actor_a = base.load_controller("actor_a", actor_path, actor_a_scenario, lowlevel_policy, device)
+        if (actor_a.is_hierarchical or actor_b.is_hierarchical) and lowlevel_policy is None:
+            lowlevel_policy = base.load_lowlevel_policy(device)
+            actor_a.lowlevel_policy = lowlevel_policy
+            actor_b.lowlevel_policy = lowlevel_policy
+        evaluate_condition(
+            base,
+            actor_a,
+            actor_b,
+            conditions[condition_index],
+            condition_index,
+            output_dir,
+            eval_scenario_name=eval_scenario,
+            num_episodes=num_episodes,
+            override_to_apply=(
+                artillery_override if artillery_override is not None else effective_use_artillery
+            ),
+            quick_mode=quick_mode,
+            degrade_both=bool(cli.degrade_both),
+        )
+        return
 
     jobs = [
         (label, path, conditions, output_dir / f"model_{index:02d}" if cli.model else output_dir)
@@ -1623,6 +1670,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             snapshot,
             quick_mode=quick_mode,
             artillery_override=artillery_override,
+            workers=workers,
+            degradation_mode=cli.degradation_mode,
+            ownship_degradation=bool(cli.ownship_degradation),
+            quick_flag=bool(cli.quick),
         )
         if label is None:
             baseline_rows = rows
@@ -1642,6 +1693,205 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             print(f"奖励对比图: {plot_path}")
 
 
+def evaluate_condition(
+    base: Any,
+    actor_a: Any,
+    actor_b: Any,
+    condition: ExperimentCondition,
+    condition_index: int,
+    output_dir: Path,
+    *,
+    eval_scenario_name: str,
+    num_episodes: int,
+    override_to_apply: Optional[bool],
+    quick_mode: bool,
+    degrade_both: bool,
+) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
+    """运行单个退化档位的全部对局，并保存该档位的 episodes.csv 与 summary.json。"""
+    print(f"\n===== {condition.condition_id}: {condition.label} =====", flush=True)
+    condition_dir = output_dir / condition.condition_id
+    condition_dir.mkdir(parents=True, exist_ok=True)
+    env = base.SingleCombatEnv(eval_scenario_name)
+    apply_artillery_setting(env, override_to_apply)
+    env.seed(ENV_SEED)
+    try:
+        base.validate_setup(env, [actor_a, actor_b])
+        rows = [
+            run_episode(
+                base,
+                condition,
+                episode,
+                env,
+                actor_a,
+                actor_b,
+                condition_dir,
+                save_acmi=not quick_mode,
+                degrade_both=degrade_both,
+            )
+            for episode in range(num_episodes)
+        ]
+    finally:
+        env.close()
+
+    summary = summarize_condition(
+        condition,
+        rows,
+        BOOTSTRAP_SEED + condition_index * 100,
+    )
+    save_csv(rows, condition_dir / "episodes.csv")
+    save_json(summary, condition_dir / "summary.json")
+    return rows, summary
+
+
+def build_condition_worker_command(
+    condition_index: int,
+    output_dir: Path,
+    snapshot: Dict[str, Any],
+    *,
+    degradation_mode: Optional[str] = None,
+    ownship_degradation: bool = False,
+    quick_flag: bool = False,
+    artillery_override: Optional[bool] = None,
+) -> List[str]:
+    """构造单档评估子进程命令（list[str] + shell=False），保证进程隔离且种子与串行严格一致。"""
+    command: List[str] = [
+        sys.executable,
+        "-u",
+        str(Path(__file__).resolve()),
+        "--actor-a-path",
+        str(snapshot["actor_a_path"]),
+        "--actor-b-path",
+        str(snapshot["actor_b_path"]),
+        "--actor-a-scenario",
+        str(snapshot["actor_a_scenario_name"]),
+        "--actor-b-scenario",
+        str(snapshot["actor_b_scenario_name"]),
+        "--eval-scenario",
+        str(snapshot["eval_scenario_name"]),
+        "--episodes",
+        str(int(snapshot["num_episodes_per_condition"])),
+        "--device",
+        str(snapshot["device"]),
+        "--output-dir",
+        str(output_dir),
+        "--workers",
+        "1",
+        "--condition-index",
+        str(int(condition_index)),
+        "--worker-child",
+        "--reward-smooth",
+        str(snapshot.get("reward_smooth_method", REWARD_SMOOTH_METHOD)),
+        "--reward-window",
+        str(int(snapshot.get("reward_moving_average_window", REWARD_MOVING_AVERAGE_WINDOW))),
+    ]
+    if degradation_mode is not None:
+        command.extend(["--degradation-mode", str(degradation_mode)])
+    if ownship_degradation:
+        command.append("--ownship-degradation")
+    elif quick_flag:
+        command.append("--quick")
+    if snapshot.get("degrade_both"):
+        command.append("--degrade-both")
+    if artillery_override is not None:
+        command.extend(["--use-artillery", "true" if artillery_override else "false"])
+    reward_sigma = snapshot.get("reward_gaussian_sigma")
+    if reward_sigma is not None and snapshot.get("reward_smooth_method") == "gaussian":
+        command.extend(["--reward-sigma", str(reward_sigma)])
+    return command
+
+
+def load_condition_outputs(
+    condition_dir: Path,
+) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
+    """读取子进程产出的单档 episodes.csv 与 summary.json。"""
+    with (condition_dir / "episodes.csv").open(encoding="utf-8-sig", newline="") as file:
+        rows: List[Dict[str, object]] = list(csv.DictReader(file))
+    with (condition_dir / "summary.json").open(encoding="utf-8") as file:
+        summary: Dict[str, object] = json.load(file)
+    return rows, summary
+
+
+def evaluate_pair_parallel(
+    base: Any,
+    actor_a: Any,
+    actor_b: Any,
+    conditions: Sequence[ExperimentCondition],
+    output_dir: Path,
+    snapshot: Dict[str, Any],
+    *,
+    workers: int,
+    degradation_mode: Optional[str],
+    ownship_degradation: bool,
+    quick_flag: bool,
+    artillery_override: Optional[bool],
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]:
+    """按退化档位派生独立子进程并行评估，并在完成后按档位顺序汇总。"""
+    # 派生子进程前先校验一次场景与模型维度，避免配置错误延迟到子进程才暴露。
+    check_env = base.SingleCombatEnv(snapshot["eval_scenario_name"])
+    try:
+        base.validate_setup(check_env, [actor_a, actor_b])
+    finally:
+        check_env.close()
+
+    max_workers = min(int(workers), len(conditions))
+    num_episodes = int(snapshot["num_episodes_per_condition"])
+    print(
+        f"启用多进程按退化档位并行评估：共 {len(conditions)} 档，并行数 {max_workers}，每档 {num_episodes} 局",
+        flush=True,
+    )
+
+    def _run_one(condition_index: int, condition: ExperimentCondition) -> Tuple[int, str]:
+        cmd = build_condition_worker_command(
+            condition_index,
+            output_dir,
+            snapshot,
+            degradation_mode=degradation_mode,
+            ownship_degradation=ownship_degradation,
+            quick_flag=quick_flag,
+            artillery_override=artillery_override,
+        )
+        completed = subprocess.run(
+            cmd,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"退化档位 {condition.condition_id} 子进程失败 (exit={completed.returncode}):\n"
+                f"STDOUT:\n{completed.stdout[-2000:]}\nSTDERR:\n{completed.stderr[-2000:]}"
+            )
+        return condition_index, condition.condition_id
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(_run_one, idx, condition): condition
+            for idx, condition in enumerate(conditions)
+        }
+        for future in as_completed(futures):
+            _, cid = future.result()
+            _, cond_summary = load_condition_outputs(output_dir / cid)
+            print(
+                f"[完成 {cid}] 胜负得分={float(cond_summary.get('win_score', 0.0)):.3f} "
+                f"A胜率={float(cond_summary.get('actor_a_win_rate', 0.0)) * 100:.1f}% "
+                f"B胜率={float(cond_summary.get('actor_b_win_rate', 0.0)) * 100:.1f}% "
+                f"平局={float(cond_summary.get('tie_rate', 0.0)) * 100:.1f}% "
+                f"A均奖={float(cond_summary.get('actor_a_avg_reward', 0.0)):.2f}",
+                flush=True,
+            )
+
+    all_rows: List[Dict[str, object]] = []
+    summaries: List[Dict[str, object]] = []
+    for condition in conditions:
+        rows, summary = load_condition_outputs(output_dir / condition.condition_id)
+        all_rows.extend(rows)
+        summaries.append(summary)
+    return all_rows, summaries
+
+
 def evaluate_pair(
     base: Any,
     actor_a: Any,
@@ -1652,6 +1902,10 @@ def evaluate_pair(
     *,
     quick_mode: bool,
     artillery_override: Optional[bool] = None,
+    workers: int = 1,
+    degradation_mode: Optional[str] = None,
+    ownship_degradation: bool = False,
+    quick_flag: bool = False,
 ) -> List[Dict[str, Any]]:
     """评估一组 A/B，按原有目录结构保存逐局结果和汇总。"""
     save_json(snapshot, output_dir / "config.json")
@@ -1668,43 +1922,39 @@ def evaluate_pair(
         f"开启火炮: {bool(effective_artillery)}"
     )
 
-    all_rows: List[Dict[str, object]] = []
-    summaries: List[Dict[str, object]] = []
-    for condition_index, condition in enumerate(conditions):
-        print(f"\n===== {condition.condition_id}: {condition.label} =====")
-        condition_dir = output_dir / condition.condition_id
-        condition_dir.mkdir(parents=True, exist_ok=True)
-        env = base.SingleCombatEnv(snapshot["eval_scenario_name"])
-        apply_artillery_setting(env, override_to_apply)
-        env.seed(ENV_SEED)
-        try:
-            base.validate_setup(env, [actor_a, actor_b])
-            rows = [
-                run_episode(
-                    base,
-                    condition,
-                    episode,
-                    env,
-                    actor_a,
-                    actor_b,
-                    condition_dir,
-                    save_acmi=not quick_mode,
-                    degrade_both=snapshot["degrade_both"],
-                )
-                for episode in range(num_episodes)
-            ]
-        finally:
-            env.close()
-
-        summary = summarize_condition(
-            condition,
-            rows,
-            BOOTSTRAP_SEED + condition_index * 100,
+    if workers > 1 and len(conditions) > 1:
+        all_rows, summaries = evaluate_pair_parallel(
+            base,
+            actor_a,
+            actor_b,
+            conditions,
+            output_dir,
+            snapshot,
+            workers=workers,
+            degradation_mode=degradation_mode,
+            ownship_degradation=ownship_degradation,
+            quick_flag=quick_flag,
+            artillery_override=artillery_override,
         )
-        save_csv(rows, condition_dir / "episodes.csv")
-        save_json(summary, condition_dir / "summary.json")
-        all_rows.extend(rows)
-        summaries.append(summary)
+    else:
+        all_rows = []
+        summaries = []
+        for condition_index, condition in enumerate(conditions):
+            rows, summary = evaluate_condition(
+                base,
+                actor_a,
+                actor_b,
+                condition,
+                condition_index,
+                output_dir,
+                eval_scenario_name=snapshot["eval_scenario_name"],
+                num_episodes=num_episodes,
+                override_to_apply=override_to_apply,
+                quick_mode=quick_mode,
+                degrade_both=snapshot["degrade_both"],
+            )
+            all_rows.extend(rows)
+            summaries.append(summary)
 
     if summaries:
         baseline = summaries[0]

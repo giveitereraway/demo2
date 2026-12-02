@@ -166,7 +166,7 @@ class HierarchicalSingleCombatDodgeMissileTask(HierarchicalSingleCombatTask, Sin
         return HierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action)
 
     def reset(self, env):
-        self._inner_rnn_states = {agent_id: np.zeros((1, 1, 128)) for agent_id in env.agents.keys()}
+        self._inner_rnn_states = self._init_inner_rnn_states(env)
         return SingleCombatDodgeMissileTask.reset(self, env)
 
     def step(self, env):
@@ -318,7 +318,7 @@ class TacticalHierarchicalSingleCombatDodgeMissileTask(
         return TacticalHierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action)
 
     def reset(self, env):
-        self._inner_rnn_states = {agent_id: np.zeros((1, 1, 128)) for agent_id in env.agents.keys()}
+        self._inner_rnn_states = self._init_inner_rnn_states(env)
         return SingleCombatDodgeMissileTask.reset(self, env)
 
     def step(self, env):
@@ -412,7 +412,7 @@ class HierarchicalSingleCombatShootTask(HierarchicalSingleCombatTask, SingleComb
         return HierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action[:-1].astype(np.int32))
 
     def reset(self, env):
-        self._inner_rnn_states = {agent_id: np.zeros((1, 1, 128)) for agent_id in env.agents.keys()}
+        self._inner_rnn_states = self._init_inner_rnn_states(env)
         SingleCombatShootMissileTask.reset(self, env)
 
     def step(self, env):
@@ -448,7 +448,7 @@ class TacticalHierarchicalSingleCombatShootTask(
         return TacticalHierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action[0])
 
     def reset(self, env):
-        self._inner_rnn_states = {agent_id: np.zeros((1, 1, 128)) for agent_id in env.agents.keys()}
+        self._inner_rnn_states = self._init_inner_rnn_states(env)
         return SingleCombatShootMissileTask.reset(self, env)
 
     def step(self, env):

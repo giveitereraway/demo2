@@ -14,6 +14,7 @@ from envs.JSBSim.envs.selfplay_observation import (
     SelfplayOwnshipDegradationEnv,
     validate_unarmed_selfplay,
 )
+from envs.JSBSim.envs.singlecombat_env import RADAR_DEGRADATION_SPECS, RadarDegradationSpec
 from experiments.partial_observability_gru_eval import (
     joint_conditions,
     ownship_conditions,
@@ -64,15 +65,24 @@ def test_ownship_full_suite_increases_each_factor_and_keeps_quick_mode():
     assert len(OWN_SHIP_TRAIN_PROBABILITIES) == 3
 
 
-def test_joint_and_radar_conditions_align_with_e0_to_e4_and_quick_mode():
+def test_radar_conditions_use_training_specs_and_increase_through_e5():
     radar = radar_conditions(quick=False)
+    assert [c.condition_id for c in radar] == [f"E{i}" for i in range(6)]
+    assert all(c.radar_level == i and c.ownship_level is None for i, c in enumerate(radar))
+    assert tuple(c.degradation for c in radar) == (
+        *RADAR_DEGRADATION_SPECS[:3],
+        RadarDegradationSpec(0.30, 3, 300, 5, 90, 9),
+        RadarDegradationSpec(0.40, 4, 400, 7, 120, 12),
+        RadarDegradationSpec(0.50, 5, 500, 9, 150, 15),
+    )
+    assert radar_conditions(quick=True) == (radar[0], radar[2])
+
+
+def test_joint_conditions_keep_e0_to_e4_and_quick_mode():
     joint = joint_conditions(quick=False)
     expected_ids = [f"E{i}" for i in range(JOINT_DEGRADATION_MAX_LEVEL + 1)]
-    assert [c.condition_id for c in radar] == expected_ids
     assert [c.condition_id for c in joint] == expected_ids
-    assert all(c.radar_level == i and c.ownship_level is None for i, c in enumerate(radar))
     assert all(c.ownship_level == i and c.radar_level == i for i, c in enumerate(joint))
-    assert radar_conditions(quick=True) == (radar[0], radar[2])
     assert joint_conditions(quick=True) == (joint[0], joint[2])
     assert len(JOINT_TRAIN_PROBABILITIES) == 3
 

@@ -101,7 +101,7 @@ DEVICE = "cuda:0"  # auto / cpu / cuda:0
 DETERMINISTIC = True
 WIN_REWARD_MARGIN = 100.0
 
-# 开启后逐档运行参考评估脚本的 radar E0–E6，NUM_EPISODES 为每档局数。
+# 开启后逐档运行参考评估脚本的 radar E0–E5，NUM_EPISODES 为每档局数。
 RADAR_DEGRADATION = False
 RADAR_SENSOR_SEED = 31001
 RADAR_LEVELS: Optional[List[int]] = None
@@ -273,6 +273,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="1v1 actor 对战评估脚本。")
     parser.add_argument("--experiment-name", default=EXPERIMENT_NAME)
     parser.add_argument("--eval-scenario-name", default=EVAL_SCENARIO_NAME)
+    parser.add_argument("--use-artillery", type=str_to_bool, nargs="?", const=True,
+                        help="评估环境的火炮扣血开关，支持 true/false，省略时沿用场景 YAML")
     parser.add_argument("--actor-a-path", default=ACTOR_A_PATH, help="Actor A 的权重文件路径")
     parser.add_argument("--actor-a-scenario-name", default=ACTOR_A_SCENARIO_NAME)
     parser.add_argument("--actor-b-path", default=ACTOR_B_PATH, help="Actor B 的权重文件路径")
@@ -295,11 +297,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--deterministic", type=str_to_bool, default=DETERMINISTIC)
     parser.add_argument("--radar-degradation", type=str_to_bool, nargs="?", const=True,
                         default=RADAR_DEGRADATION,
-                        help="开启双方 radar 噪声、丢帧和时延，逐档运行 E0–E6；默认关闭")
+                        help="开启双方 radar 噪声、丢帧和时延，逐档运行 E0–E5；默认关闭")
     parser.add_argument("--radar-seed", type=int, default=RADAR_SENSOR_SEED,
                         help="独立的雷达传感器随机种子，默认 31001")
     parser.add_argument("--radar-levels", default=None,
-                        help="可选：仅运行指定雷达退化档位，如 0,2,4；默认全部 E0–E6")
+                        help="可选：仅运行指定雷达退化档位，如 0,2,4；默认全部 E0–E5")
     parser.add_argument("--workers", type=int, default=WORKERS,
                         help="雷达退化多档评估的并行进程数，默认 1（串行）")
     parser.add_argument("--radar-worker-child", action="store_true", help=argparse.SUPPRESS)
@@ -1362,6 +1364,7 @@ def build_summary(
     actor_b_launched = sum(int(row["actor_b_missiles_launched"]) for row in rows)
     actor_a_hits = sum(int(row["actor_a_missile_hits"]) for row in rows)
     actor_b_hits = sum(int(row["actor_b_missile_hits"]) for row in rows)
+    radar_record = rows[0] if rows and "radar_level" in rows[0] else None
 
     summary = {
         "experiment_name": EXPERIMENT_NAME,
@@ -1374,7 +1377,7 @@ def build_summary(
         "actor_b_scenario_name": ACTOR_B_SCENARIO_NAME,
         "actor_b_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)),
         "num_episodes": total,
-        "radar_degradation": radar_condition is not None,
+        "radar_degradation": radar_condition is not None or radar_record is not None,
         "initial_state_mode": INITIAL_STATE_MODE,
         "random_side_swap": RANDOM_SIDE_SWAP,
         "random_initial_state_config": RANDOM_INITIAL_STATE_CONFIG,
@@ -1400,13 +1403,16 @@ def build_summary(
         "actor_a_missile_hit_rate": actor_a_hits / actor_a_launched if actor_a_launched else 0.0,
         "actor_b_missile_hit_rate": actor_b_hits / actor_b_launched if actor_b_launched else 0.0,
     }
-    if radar_condition is not None:
+    if rows and "use_artillery" in rows[0]:
+        summary["use_artillery"] = str_to_bool(rows[0]["use_artillery"])
+    if radar_condition is not None or radar_record is not None:
+        condition_id = radar_condition.condition_id if radar_condition else radar_record["condition_id"]
         summary.update(
             {
-                "condition_id": radar_condition.condition_id,
-                "condition_label": radar_condition.label,
-                "radar_level": radar_condition.radar_level,
-                "radar_parameters": asdict(radar_condition.degradation),
+                "condition_id": condition_id,
+                "condition_label": radar_condition.label if radar_condition else condition_id,
+                "radar_level": radar_condition.radar_level if radar_condition else int(radar_record["radar_level"]),
+                "radar_parameters": asdict(radar_condition.degradation) if radar_condition else None,
                 "radar_seed": int(rows[0]["radar_seed"]) if rows else RADAR_SENSOR_SEED,
                 "seed": int(rows[0]["seed"]) if rows else SEED,
                 "actor_a_radar_dropout_rate": metric_mean(rows, "actor_a_radar_dropout_rate"),
@@ -1865,7 +1871,7 @@ def plot_radar_summary(
     summaries: List[Dict[str, object]],
     output_dir: Path,
 ) -> List[Path]:
-    """在雷达退化评估根目录生成跨 E0–E6 档位的汇总对比图表。"""
+    """在雷达退化评估根目录生成跨档位的汇总对比图表。"""
     if not SAVE_PLOTS:
         return []
     if plt is None:
@@ -1957,7 +1963,7 @@ def plot_radar_summary(
             {
                 "plot_files": [str(path) for path in plot_paths],
                 "conditions": condition_ids,
-                "note": "跨雷达退化档位 E0–E6 对比汇总图。",
+                "note": "跨雷达退化档位对比汇总图。",
             },
             f,
             ensure_ascii=False,
@@ -2091,6 +2097,7 @@ def run_episode(
         "reward_margin": actor_rewards["actor_a"] - actor_rewards["actor_b"],
         **initial_summary,
         **relative_summary,
+        "use_artillery": env.task.use_artillery,
         "actor_a_bloods": float(actor_a_sim.bloods),
         "actor_b_bloods": float(actor_b_sim.bloods),
         "actor_a_status": actor_a_status,
@@ -2139,7 +2146,7 @@ def save_results(
 
 
 def select_radar_conditions() -> List[ExperimentCondition]:
-    """返回本次要运行的雷达退化档位列表；未筛选时返回完整 E0–E6。"""
+    """返回本次要运行的雷达退化档位列表；未筛选时返回完整 E0–E5。"""
     from experiments.partial_observability_gru_eval import radar_conditions
 
     all_conditions = list(radar_conditions(quick=False))
@@ -2180,6 +2187,8 @@ def build_radar_summary(
         "radar_summary_plot_files": radar_summary_plots,
         "plot_files": radar_summary_plots + [path for item in summaries for path in item["plot_files"]],
     }
+    if summaries and "use_artillery" in summaries[0]:
+        summary["use_artillery"] = summaries[0]["use_artillery"]
     save_csv(all_rows, output_dir / "all_episodes.csv")
     save_summary(summary, output_dir / "summary.json")
     return summary
@@ -2193,7 +2202,7 @@ def run_radar_evaluation(
     *,
     worker_child: bool = False,
 ) -> Dict[str, object]:
-    """双方同档退化，按参考脚本的 E0–E6 逐档评估并保存。"""
+    """双方同档退化，按参考脚本的 E0–E5 逐档评估并保存。"""
     all_rows = []
     summaries = []
     for condition in select_radar_conditions():
@@ -2215,7 +2224,9 @@ def run_radar_evaluation(
     return build_radar_summary(summaries, all_rows, output_dir)
 
 
-def build_radar_worker_command(level: int, output_dir: Path) -> List[str]:
+def build_radar_worker_command(
+    level: int, output_dir: Path, *, use_artillery: Optional[bool] = None
+) -> List[str]:
     """构造单档雷达退化子进程命令，确保每个档位物理进程隔离且种子与串行严格一致。"""
     command = [
         sys.executable,
@@ -2285,10 +2296,14 @@ def build_radar_worker_command(level: int, output_dir: Path) -> List[str]:
         command.extend(
             ["--custom-initial-states-json", json.dumps(CUSTOM_INITIAL_STATES, ensure_ascii=False)]
         )
+    if use_artillery is not None:
+        command.extend(["--use-artillery", "true" if use_artillery else "false"])
     return command
 
 
-def run_radar_evaluation_parallel(output_dir: Path) -> Dict[str, object]:
+def run_radar_evaluation_parallel(
+    output_dir: Path, *, use_artillery: Optional[bool] = None
+) -> Dict[str, object]:
     """使用多个独立子进程按雷达退化档位并行运行，完成后按档位顺序汇总结果。"""
     conditions = select_radar_conditions()
     max_workers = min(int(WORKERS), len(conditions))
@@ -2298,7 +2313,9 @@ def run_radar_evaluation_parallel(output_dir: Path) -> Dict[str, object]:
     )
 
     def _run_one(condition: ExperimentCondition) -> Tuple[int, str]:
-        cmd = build_radar_worker_command(int(condition.radar_level), output_dir)
+        cmd = build_radar_worker_command(
+            int(condition.radar_level), output_dir, use_artillery=use_artillery
+        )
         completed = subprocess.run(
             cmd,
             cwd=str(REPO_ROOT),
@@ -2339,7 +2356,7 @@ def run_radar_evaluation_parallel(output_dir: Path) -> Dict[str, object]:
 
 
 def plot_existing_results(result_dir: Path) -> Dict[str, object]:
-    """读取已有单组结果或 radar 七档结果根目录，补充生成图表。"""
+    """读取已有单组或多档雷达结果，补充生成图表。"""
     episodes_path = result_dir / "episodes.csv"
     summary_path = result_dir / "summary.json"
     summary = load_summary(summary_path)
@@ -2362,13 +2379,17 @@ def plot_existing_results(result_dir: Path) -> Dict[str, object]:
         raise FileNotFoundError(f"未找到已有结果文件: {episodes_path}")
 
     rows = load_csv(episodes_path)
+    if not summary and rows and "radar_level" in rows[0]:
+        condition_id = rows[0]["condition_id"]
+        if result_dir.name == condition_id:
+            # 档位编号可能沿用旧参数，优先从本次评估的总汇总恢复。
+            parent_summary = load_summary(result_dir.parent / "summary.json")
+            summary = next(
+                (item for item in parent_summary.get("conditions", []) if item["condition_id"] == condition_id),
+                {},
+            )
     if not summary:
-        radar_condition = None
-        if rows and "radar_level" in rows[0]:
-            from experiments.partial_observability_gru_eval import radar_conditions
-
-            radar_condition = radar_conditions(quick=False)[int(rows[0]["radar_level"])]
-        summary = build_summary(rows, result_dir, radar_condition)
+        summary = build_summary(rows, result_dir)
     plot_files = plot_results(rows, result_dir)
     summary["plot_files"] = [str(path) for path in plot_files]
     save_summary(summary, summary_path)
@@ -2408,6 +2429,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     run_parallel_radar = False
 
     try:
+        if args.use_artillery is not None:
+            env.config.use_artillery = args.use_artillery
+            env.task.use_artillery = args.use_artillery
         actor_a_lowlevel_path = resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)
         actor_b_lowlevel_path = resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)
         lowlevel_cache: Dict[Path, PPOActor] = {}
@@ -2461,7 +2485,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         env.close()
 
     if run_parallel_radar:
-        summary = run_radar_evaluation_parallel(output_dir)
+        summary = run_radar_evaluation_parallel(output_dir, use_artillery=args.use_artillery)
     elif not RADAR_DEGRADATION:
         summary = save_results(rows, output_dir)
 

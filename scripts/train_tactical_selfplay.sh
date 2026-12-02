@@ -1,26 +1,119 @@
 #!/bin/sh
 # 1v1 战术分层自博弈训练脚本（核心训练与评估超参已与 train_selfplay.sh 对齐，便于 1:1 对比）
-# 纯 PPO（单帧 MLP）：   sh scripts/train_tactical_selfplay.sh ppo-mlp [clean|mixed|radar|joint] [seed]
-# PPO + GRU：            sh scripts/train_tactical_selfplay.sh ppo-gru [clean|mixed|radar|joint] [seed]
-# PPO + IGRU：           sh scripts/train_tactical_selfplay.sh ppo-igru [clean|mixed|radar|joint] [seed]
-# PPO + 注意力：         sh scripts/train_tactical_selfplay.sh ppo-attention [clean|mixed|radar|joint] [seed]
-# PPO + GRU + 注意力：   sh scripts/train_tactical_selfplay.sh ppo-gru-attention [clean|mixed|radar|joint] [seed]
-# SPO（单帧 MLP）：      sh scripts/train_tactical_selfplay.sh spo-mlp [clean|mixed|radar|joint] [seed]
-# SPO + GRU：            sh scripts/train_tactical_selfplay.sh spo-gru [clean|mixed|radar|joint] [seed]
-# SPO + IGRU：           sh scripts/train_tactical_selfplay.sh spo-igru [clean|mixed|radar|joint] [seed]
-# SPO + 注意力：         sh scripts/train_tactical_selfplay.sh spo-attention [clean|mixed|radar|joint] [seed]
-# SPO + GRU + 注意力：   sh scripts/train_tactical_selfplay.sh spo-gru-attention [clean|mixed|radar|joint] [seed]
+# 纯 PPO（单帧 MLP）：   sh scripts/train_tactical_selfplay.sh ppo-mlp [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# PPO + GRU：            sh scripts/train_tactical_selfplay.sh ppo-gru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# PPO + IGRU：           sh scripts/train_tactical_selfplay.sh ppo-igru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# PPO + 注意力：         sh scripts/train_tactical_selfplay.sh ppo-attention [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# PPO + GRU + 注意力：   sh scripts/train_tactical_selfplay.sh ppo-gru-attention [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# SPO（单帧 MLP）：      sh scripts/train_tactical_selfplay.sh spo-mlp [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# SPO + GRU：            sh scripts/train_tactical_selfplay.sh spo-gru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# SPO + IGRU：           sh scripts/train_tactical_selfplay.sh spo-igru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# SPO + 注意力：         sh scripts/train_tactical_selfplay.sh spo-attention [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+# SPO + GRU + 注意力：   sh scripts/train_tactical_selfplay.sh spo-gru-attention [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
+#
+# 自定义底层控制器权重（优先级：--lowlevel-actor-path > 第 4 位置参数 > LOWLEVEL_ACTOR_PATH > 默认 actor_heading.pt）：
+#   sh scripts/train_tactical_selfplay.sh spo-igru clean 1 --lowlevel-actor-path path/to/actor_best.pt
+#   sh scripts/train_tactical_selfplay.sh spo-igru clean 1 path/to/actor_best.pt
+#   LOWLEVEL_ACTOR_PATH=path/to/actor_best.pt sh scripts/train_tactical_selfplay.sh spo-igru clean 1
 #
 # 说明：
 # - clean 无退化；mixed 退化高层本机观测；radar 退化雷达航迹；joint 对两者使用同一退化档位。
-# - 支持环境变量覆盖：SEED、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、SELFPLAY_ALGO、
+# - 支持环境变量覆盖：SEED、LOWLEVEL_ACTOR_PATH、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、SELFPLAY_ALGO、
 #   N_CHOOSE_OPPONENTS、N_EVAL_ROLLOUT_THREADS、EVAL_EPISODES、HISTORY_LENGTH、EXP_NAME。
 
+usage() {
+    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>]"
+}
+
+caller_pwd="$(pwd)"
 cd "$(dirname "$0")" || exit 1
 
-variant="${1:-spo-igru}"
-observation="${2:-clean}"
-seed="${SEED:-${3:-1}}"
+pos_count=0
+pos1=""
+pos2=""
+pos3=""
+pos4=""
+cli_lowlevel_actor_path=""
+parse_options=1
+
+while [ $# -gt 0 ]; do
+    if [ "$parse_options" -eq 1 ]; then
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --lowlevel-actor-path)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "错误：--lowlevel-actor-path 需要提供非空权重文件路径" >&2
+                    usage >&2
+                    exit 2
+                fi
+                cli_lowlevel_actor_path="$2"
+                shift 2
+                continue
+                ;;
+            --lowlevel-actor-path=*)
+                cli_lowlevel_actor_path="${1#--lowlevel-actor-path=}"
+                if [ -z "$cli_lowlevel_actor_path" ]; then
+                    echo "错误：--lowlevel-actor-path 需要提供非空权重文件路径" >&2
+                    usage >&2
+                    exit 2
+                fi
+                shift
+                continue
+                ;;
+            --)
+                parse_options=0
+                shift
+                continue
+                ;;
+            -*)
+                echo "错误：未知参数 $1" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+    fi
+
+    pos_count=$((pos_count + 1))
+    case "$pos_count" in
+        1) pos1="$1" ;;
+        2) pos2="$1" ;;
+        3) pos3="$1" ;;
+        4) pos4="$1" ;;
+        *)
+            echo "错误：多余的位置参数 $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+variant="${pos1:-spo-igru}"
+observation="${pos2:-clean}"
+seed="${SEED:-${pos3:-1}}"
+if [ -n "$cli_lowlevel_actor_path" ]; then
+    lowlevel_actor_path="$cli_lowlevel_actor_path"
+elif [ -n "$pos4" ]; then
+    lowlevel_actor_path="$pos4"
+else
+    lowlevel_actor_path="${LOWLEVEL_ACTOR_PATH:-}"
+fi
+
+# 切换目录前调用方传入的相对路径优先按调用时工作目录展开，避免 cd scripts 后路径失效。
+if [ -n "$lowlevel_actor_path" ]; then
+    case "$lowlevel_actor_path" in
+        /*|[A-Za-z]:/*|[A-Za-z]:\\*|~*)
+            ;;
+        *)
+            if [ -e "$caller_pwd/$lowlevel_actor_path" ]; then
+                lowlevel_actor_path="$caller_pwd/$lowlevel_actor_path"
+            fi
+            ;;
+    esac
+fi
 num_env_steps="${NUM_ENV_STEPS:-1e8}"
 ppo_epoch="${PPO_EPOCH:-4}"
 num_mini_batch="${NUM_MINI_BATCH:-5}"
@@ -98,7 +191,7 @@ case "$variant" in
             --data-chunk-length 10
         ;;
     *)
-        echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed]" >&2
+        usage >&2
         exit 2
         ;;
 esac
@@ -126,9 +219,14 @@ case "$observation" in
         ;;
 esac
 
-exp="${EXP_NAME:-1v1_tactical_${variant}_${obs_tag}_${num_env_steps}}"
+if [ -n "$lowlevel_actor_path" ]; then
+    set -- "$@" --lowlevel-actor-path "$lowlevel_actor_path"
+fi
 
-echo "env=${env}, scenario=${scenario}, algo=${algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, exp=${exp}, seed=${seed}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, eval=${n_eval_rollout_threads}x${eval_episodes}"
+exp="${EXP_NAME:-1v1_tactical_${variant}_${obs_tag}_${num_env_steps}}"
+lowlevel_display="${lowlevel_actor_path:-envs/JSBSim/model/actor_heading.pt (default)}"
+
+echo "env=${env}, scenario=${scenario}, algo=${algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, exp=${exp}, seed=${seed}, lowlevel=${lowlevel_display}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, eval=${n_eval_rollout_threads}x${eval_episodes}"
 
 . ./train/device.sh || exit 1
 run_jsbsim_training \

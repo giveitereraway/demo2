@@ -542,3 +542,207 @@ def test_1v1_top_level_defaults_not_overwritten_by_cli(tmp_path):
     )
     base.apply_cli_args(args_override)
     assert base.CUSTOM_INITIAL_STATES == {"B0100": {"ic_h_sl_ft": 19500.0}}
+
+
+def test_workers_cli_flags_and_worker_command_construction(tmp_path):
+    from experiments.partial_observability_gru_eval import (
+        build_condition_worker_command,
+        parse_cli_args,
+    )
+
+    assert parse_cli_args([]).workers is None
+    assert parse_cli_args(["--workers", "6"]).workers == 6
+    with pytest.raises(SystemExit):
+        parse_cli_args(["--workers", "0"])
+    with pytest.raises(SystemExit):
+        parse_cli_args(["--worker-child"])
+    with pytest.raises(SystemExit):
+        parse_cli_args(["--condition-index", "-1", "--worker-child"])
+
+    snapshot = {
+        "actor_a_path": str(tmp_path / "a.pt"),
+        "actor_b_path": str(tmp_path / "b.pt"),
+        "actor_a_scenario_name": "1v1/NoWeapon/Selfplay",
+        "actor_b_scenario_name": "1v1/NoWeapon/Selfplay",
+        "eval_scenario_name": "1v1/NoWeapon/Selfplay",
+        "num_episodes_per_condition": 500,
+        "device": "cpu",
+        "degrade_both": False,
+        "reward_smooth_method": "moving_average",
+        "reward_moving_average_window": 50,
+        "reward_gaussian_sigma": None,
+    }
+    cmd = build_condition_worker_command(
+        3,
+        tmp_path / "out",
+        snapshot,
+        degradation_mode="radar",
+        ownship_degradation=False,
+        quick_flag=False,
+        artillery_override=True,
+    )
+    assert isinstance(cmd, list)
+    assert all(isinstance(part, str) for part in cmd)
+    assert "--workers" in cmd and cmd[cmd.index("--workers") + 1] == "1"
+    assert "--condition-index" in cmd and cmd[cmd.index("--condition-index") + 1] == "3"
+    assert "--worker-child" in cmd
+    assert "--degradation-mode" in cmd and cmd[cmd.index("--degradation-mode") + 1] == "radar"
+    assert "--use-artillery" in cmd and cmd[cmd.index("--use-artillery") + 1] == "true"
+    assert "--reward-window" in cmd and cmd[cmd.index("--reward-window") + 1] == "50"
+    assert "--degrade-both" not in cmd
+    assert "--quick" not in cmd
+
+
+def test_parallel_workers_matches_serial_and_uses_shell_false(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import experiments.partial_observability_gru_eval as module
+
+    monkeypatch.setattr(module, "SAVE_ACMI", False)
+    monkeypatch.setattr(module, "SAVE_PLOTS", False)
+
+    actor_file = tmp_path / "actor_latest.pt"
+    actor_file.write_bytes(b"checkpoint")
+    thread_calls = []
+
+    class DummySim:
+        is_alive = True
+        is_crash = False
+        is_shotdown = False
+        bloods = 100.0
+
+        def get_position(self):
+            return np.zeros(3, dtype=np.float64)
+
+    class DummyTask:
+        use_artillery = False
+
+        def get_obs(self, env, agent_id):
+            return np.zeros(15, dtype=np.float32)
+
+        def normalize_action(self, env, agent_id, action):
+            return np.zeros(4, dtype=np.float32)
+
+    class DummyEnv:
+        ego_ids = ["A0100"]
+        enm_ids = ["B0100"]
+        num_agents = 2
+        time_interval = 0.2
+
+        def __init__(self, scenario_name):
+            self.config = SimpleNamespace(task="singlecombat", use_artillery=False)
+            self.task = DummyTask()
+            self.agents = {"A0100": DummySim(), "B0100": DummySim()}
+            self.current_step = 0
+
+        def seed(self, seed):
+            pass
+
+        def step(self, actions):
+            self.current_step += 1
+            obs = np.zeros((2, 15), dtype=np.float32)
+            rewards = np.array([[12.5], [7.5]], dtype=np.float32)
+            dones = np.ones((2, 1), dtype=bool)
+            return obs, rewards, dones, {}
+
+        def close(self):
+            pass
+
+    class DummyController:
+        is_hierarchical = False
+        is_tactical = False
+
+        def __init__(self, name):
+            self.name = name
+
+        def reset(self):
+            pass
+
+        def act(self, obs, env=None, agent_id=None):
+            return np.array([20, 20, 20, 15], dtype=np.float32)
+
+    fake_base = SimpleNamespace(
+        torch=SimpleNamespace(
+            manual_seed=lambda seed: None,
+            set_num_threads=lambda n: thread_calls.append(n),
+        ),
+        resolve_device=lambda name: SimpleNamespace(type="cpu", __str__=lambda self: "cpu"),
+        load_lowlevel_policy=lambda device: None,
+        load_controller=lambda name, *args: DummyController(name),
+        SingleCombatEnv=DummyEnv,
+        validate_setup=lambda env, controllers: None,
+        reset_eval_env=lambda env: np.zeros((2, 15), dtype=np.float32),
+        relative_state_metrics=lambda a, b: {
+            "distance_m": 2000.0,
+            "actor_a_ao_deg": 15.0,
+            "actor_a_ta_deg": 25.0,
+            "actor_b_ao_deg": 155.0,
+            "actor_b_ta_deg": 165.0,
+        },
+        append_metric_history=lambda history, metrics: [
+            history.setdefault(k, []).append(v) for k, v in metrics.items()
+        ],
+        status_name=lambda sim: "alive",
+        initial_state_row=lambda env, a, b: {"init_distance_m": 5000.0},
+        summarize_relative_history=lambda history: {"final_distance_m": 2000.0},
+        decide_winner=lambda *args: "tie",
+    )
+    monkeypatch.setattr(module, "load_base_eval_module", lambda: fake_base)
+
+    serial_dir = tmp_path / "serial_out"
+    module.main(
+        [
+            "--actor-a-path", str(actor_file),
+            "--actor-b-path", str(actor_file),
+            "--degradation-mode", "ownship",
+            "--episodes", "2",
+            "--quick",
+            "--use-artillery", "true",
+            "--device", "cpu",
+            "--workers", "1",
+            "--output-dir", str(serial_dir),
+        ]
+    )
+    assert thread_calls == [1]
+
+    invoked = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        assert isinstance(cmd, list)
+        assert kwargs.get("shell") is False
+        invoked.append(cmd)
+        # 在同进程内执行子进程参数，验证 --worker-child 的端到端汇总一致性。
+        script_index = cmd.index(str(module.Path(module.__file__).resolve()))
+        module.main(cmd[script_index + 1 :])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_subprocess_run)
+
+    parallel_dir = tmp_path / "parallel_out"
+    module.main(
+        [
+            "--actor-a-path", str(actor_file),
+            "--actor-b-path", str(actor_file),
+            "--degradation-mode", "ownship",
+            "--episodes", "2",
+            "--quick",
+            "--use-artillery", "true",
+            "--device", "cpu",
+            "--workers", "2",
+            "--output-dir", str(parallel_dir),
+        ]
+    )
+
+    assert len(invoked) == 2
+    serial_summary = json.loads((serial_dir / "summary.json").read_text(encoding="utf-8"))
+    parallel_summary = json.loads((parallel_dir / "summary.json").read_text(encoding="utf-8"))
+    assert parallel_summary["conditions"] == serial_summary["conditions"]
+    assert (parallel_dir / "all_episodes.csv").read_text(encoding="utf-8-sig") == (
+        serial_dir / "all_episodes.csv"
+    ).read_text(encoding="utf-8-sig")
+    # 校验串行与并行输出可直接通过 --compare-result 校验口径一致性。
+    module.plot_saved_model_rewards(
+        {"serial": serial_dir, "parallel": parallel_dir},
+        None,
+        tmp_path / "compare_out",
+    )

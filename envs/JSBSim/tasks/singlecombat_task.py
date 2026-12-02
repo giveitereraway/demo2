@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 import torch
 import numpy as np
 from gymnasium import spaces
@@ -11,6 +13,97 @@ from ..reward_functions import AltitudeReward, PostureReward, EventDrivenReward
 from ..utils.utils import get_AO_TA_R, get2d_AO_TA_R, in_range_rad, LLA2NEU, get_root_dir
 from ..model.baseline_actor import BaselineActor
 from algorithms.ppo.ppo_actor import PPOActor
+
+
+DEFAULT_LOWLEVEL_ACTOR_PATH = (Path(get_root_dir()) / "model" / "actor_heading.pt").resolve()
+LOWLEVEL_OBS_SPACE = spaces.Box(low=-10, high=10.0, shape=(12,))
+LOWLEVEL_ACT_SPACE = spaces.MultiDiscrete([41, 41, 41, 30])
+_REPO_ROOT = Path(get_root_dir()).resolve().parents[1]
+
+
+def resolve_lowlevel_actor_path(actor_path=None) -> Path:
+    """解析低层 Heading 控制器 .pt 权重路径，支持绝对路径及相对当前目录/仓库根目录的路径。"""
+    if actor_path is None:
+        return DEFAULT_LOWLEVEL_ACTOR_PATH
+    text = str(actor_path).strip().strip('"').strip("'")
+    if not text:
+        raise ValueError("底层模型路径不能为空")
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        cwd_candidate = Path.cwd() / candidate
+        if cwd_candidate.exists():
+            candidate = cwd_candidate
+        else:
+            repo_candidate = _REPO_ROOT / candidate
+            candidate = repo_candidate if repo_candidate.exists() else cwd_candidate
+    resolved = candidate.resolve()
+    if resolved.is_dir():
+        raise ValueError(f"底层模型路径必须指向具体的 .pt 权重文件，不能是目录: {resolved}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"找不到底层控制器权重文件: {resolved}")
+    return resolved
+
+
+def build_lowlevel_actor_args(actor_path: Path) -> SimpleNamespace:
+    """读取低层权重同目录的 model_config.json；缺省时回退原版 128 维 GRU 结构。"""
+    heading_args = SimpleNamespace(
+        gain=0.01,
+        hidden_size="128 128",
+        act_hidden_size="128 128",
+        activation_id=1,
+        use_feature_normalization=False,
+        use_recurrent_policy=True,
+        recurrent_hidden_size=128,
+        recurrent_hidden_layers=1,
+        use_prior=False,
+        algorithm_name="ppo",
+    )
+    config_path = actor_path.with_name("model_config.json")
+    if not config_path.is_file():
+        return heading_args
+
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config.get("observation_space") != str(LOWLEVEL_OBS_SPACE) or config.get("action_space") != str(LOWLEVEL_ACT_SPACE):
+        raise ValueError(f"{config_path} 的观测或动作空间与低层 Heading 任务不匹配")
+
+    heading_args.memory_encoder = config["memory_encoder"]
+    heading_args.hidden_size = config["hidden_size"]
+    heading_args.act_hidden_size = config["act_hidden_size"]
+    heading_args.activation_id = config["activation_id"]
+    heading_args.use_feature_normalization = config["use_feature_normalization"]
+    heading_args.use_prior = config["use_prior"]
+
+    if heading_args.memory_encoder in {"mlp", "gru"}:
+        heading_args.use_recurrent_policy = heading_args.memory_encoder == "gru"
+        heading_args.recurrent_hidden_layers, heading_args.recurrent_hidden_size = config["state_shape"]
+    elif heading_args.memory_encoder == "temporal_attention":
+        heading_args.history_length = config["history_length"]
+        heading_args.attention_hidden_size = config["attention_hidden_size"]
+        heading_args.attention_heads = config["attention_heads"]
+    elif heading_args.memory_encoder == "gru_attention":
+        heading_args.recurrent_hidden_size = config["recurrent_hidden_size"]
+        heading_args.recurrent_hidden_layers = config["recurrent_hidden_layers"]
+        heading_args.history_length = config["history_length"]
+        heading_args.attention_hidden_size = config["attention_hidden_size"]
+        heading_args.attention_heads = config["attention_heads"]
+    elif heading_args.memory_encoder == "igru":
+        heading_args.recurrent_hidden_size = config["recurrent_hidden_size"]
+        heading_args.recurrent_hidden_layers = config["recurrent_hidden_layers"]
+    else:
+        raise ValueError(f"{config_path} 的低层编码器不受支持: {heading_args.memory_encoder}")
+    return heading_args
+
+
+def load_lowlevel_policy(actor_path=None, device=None) -> PPOActor:
+    """加载低层 Heading 控制器权重并冻结梯度，兼容 mlp/gru/igru/temporal_attention/gru_attention。"""
+    resolved_path = resolve_lowlevel_actor_path(actor_path)
+    target_device = torch.device("cpu") if device is None else device
+    heading_args = build_lowlevel_actor_args(resolved_path)
+    policy = PPOActor(heading_args, LOWLEVEL_OBS_SPACE, LOWLEVEL_ACT_SPACE, device=target_device)
+    policy.load_state_dict(torch.load(str(resolved_path), map_location=target_device, weights_only=True))
+    policy.eval()
+    policy.requires_grad_(False)
+    return policy
 
 
 def _get_enemy_radar_track(env, agent_id):
@@ -231,34 +324,26 @@ class SingleCombatTask(BaseTask):
 
 class HierarchicalSingleCombatTask(SingleCombatTask):
 
-    def __init__(self, config: str):
+    def __init__(self, config: str, lowlevel_actor_path=None):
         super().__init__(config)
-        # 使用 heading 任务训练好的 PPOActor 作为低层策略
-        heading_args = SimpleNamespace()
-        heading_args.gain = 0.01
-        heading_args.hidden_size = '128 128'
-        heading_args.act_hidden_size = '128 128'
-        heading_args.activation_id = 1
-        heading_args.use_feature_normalization = False
-        heading_args.use_recurrent_policy = True
-        heading_args.recurrent_hidden_size = 128
-        heading_args.recurrent_hidden_layers = 1
-        heading_args.use_prior = False
-
-        obs_space = spaces.Box(low=-10, high=10., shape=(12,))
-        act_space = spaces.MultiDiscrete([41, 41, 41, 30])
+        # 使用 heading 任务训练好的 PPOActor 作为低层策略，支持通过配置或参数覆盖权重路径。
+        configured_path = (
+            lowlevel_actor_path
+            if lowlevel_actor_path is not None
+            else getattr(self.config, "lowlevel_actor_path", None)
+        )
+        self.lowlevel_actor_path = resolve_lowlevel_actor_path(configured_path)
         # 低层控制器会在每个 rollout 子进程中各加载一份，固定放在 CPU 可避免多进程抢占显存。
         device = torch.device("cpu")
-
-        self.lowlevel_policy = PPOActor(heading_args, obs_space, act_space, device=device)
-        self.lowlevel_policy.load_state_dict(
-            torch.load(get_root_dir() + '/model/actor_heading.pt', map_location=device)
-        )
-        self.lowlevel_policy.eval()
-        self.lowlevel_policy.requires_grad_(False)
+        self.lowlevel_policy = load_lowlevel_policy(self.lowlevel_actor_path, device=device)
         self.norm_delta_altitude = np.array([0.1, 0, -0.1])
         self.norm_delta_heading = np.array([-np.pi / 6, -np.pi / 12, 0, np.pi / 12, np.pi / 6])
         self.norm_delta_velocity = np.array([0.05, 0, -0.05])
+
+    def _init_inner_rnn_states(self, env):
+        # 按低层策略实际 state_shape 初始化记忆状态，兼容 GRU、IGRU、注意力及门控递归注意力。
+        state_shape = self.lowlevel_policy.state_shape
+        return {agent_id: np.zeros((1, *state_shape), dtype=np.float32) for agent_id in env.agents.keys()}
 
     def load_action_space(self):
         self.action_space = spaces.MultiDiscrete([3, 5, 3])
@@ -308,7 +393,7 @@ class HierarchicalSingleCombatTask(SingleCombatTask):
     def reset(self, env):
         """Task-specific reset, include reward function reset.
         """
-        self._inner_rnn_states = {agent_id: np.zeros((1, 1, 128)) for agent_id in env.agents.keys()}
+        self._inner_rnn_states = self._init_inner_rnn_states(env)
         return super().reset(env)
 
 

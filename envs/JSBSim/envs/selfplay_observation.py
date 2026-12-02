@@ -87,7 +87,7 @@ class OwnshipObservationDegrader:
 class SelfplayOwnshipDegradationEnv(SingleCombatEnv):
     """无武器 1v1 的本机状态混合观测退化，作用于环境返回的策略观测。"""
 
-    def __init__(self, config_name: str, *, degradation_level: int | None = None):
+    def __init__(self, config_name: str, *, degradation_level: int | None = None, lowlevel_actor_path=None):
         if config_name not in UNARMED_SELFPLAY_TASKS:
             raise ValueError("本机状态退化仅支持无武器 Selfplay 和 TacticalHierarchySelfplay")
         self._config_name = config_name
@@ -97,7 +97,7 @@ class SelfplayOwnshipDegradationEnv(SingleCombatEnv):
         self._sensor_rngs = {}
         self._obs_step = None
         self._cached_obs = None
-        super().__init__(config_name)
+        super().__init__(config_name, lowlevel_actor_path=lowlevel_actor_path)
 
     def load_task(self):
         validate_unarmed_selfplay(self.config, self._config_name)
@@ -141,7 +141,7 @@ class SelfplayOwnshipDegradationEnv(SingleCombatEnv):
 class SelfplayJointDegradationEnv(SingleCombatEnv):
     """无武器 1v1 的联合观测退化，本机状态和敌机雷达航迹使用同一退化档位。"""
 
-    def __init__(self, config_name: str, *, degradation_level: int | None = None):
+    def __init__(self, config_name: str, *, degradation_level: int | None = None, lowlevel_actor_path=None):
         if config_name not in UNARMED_SELFPLAY_TASKS:
             raise ValueError("联合观测退化仅支持无武器 Selfplay 和 TacticalHierarchySelfplay")
         if degradation_level is not None and not 0 <= degradation_level <= JOINT_DEGRADATION_MAX_LEVEL:
@@ -155,7 +155,7 @@ class SelfplayJointDegradationEnv(SingleCombatEnv):
         self._latest_radar_tracks = {}
         self._obs_step = None
         self._cached_obs = None
-        super().__init__(config_name)
+        super().__init__(config_name, lowlevel_actor_path=lowlevel_actor_path)
 
     def load_task(self):
         validate_unarmed_selfplay(self.config, self._config_name)

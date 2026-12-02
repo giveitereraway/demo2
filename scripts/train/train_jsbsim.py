@@ -24,10 +24,17 @@ from envs.JSBSim.envs.selfplay_observation import (
     SelfplayOwnshipDegradationEnv,
 )
 from envs.JSBSim.envs.singlecombat_env import (
+    HIERARCHICAL_SINGLECOMBAT_TASKS,
     RADAR_DEGRADATION_SPECS,
     RADAR_TRAIN_PROBABILITIES,
     SingleCombatRadarDegradationEnv,
 )
+from envs.JSBSim.tasks.singlecombat_task import (
+    DEFAULT_LOWLEVEL_ACTOR_PATH,
+    load_lowlevel_policy,
+    resolve_lowlevel_actor_path,
+)
+from envs.JSBSim.utils.utils import get_root_dir, parse_config
 from envs.JSBSim.envs.singlecontrol_env import (
     HEADING_MEASUREMENT_NOISE_PROBABILITIES,
     HEADING_MEASUREMENT_NOISE_STD,
@@ -44,21 +51,39 @@ from runner.tacview import Tacview
 HEADING_EVAL_NOISE_LEVEL = 2
 
 
+def _get_scenario_task_name(scenario_name: str):
+    config_path = os.path.join(get_root_dir(), "configs", f"{scenario_name}.yaml")
+    if not os.path.isfile(config_path):
+        return None
+    return getattr(parse_config(scenario_name), "task", None)
+
+
 def make_train_env(all_args):
     def get_env_fn(rank):
         def init_env():
             if all_args.env_name == "SingleCombat":
+                lowlevel_actor_path = getattr(all_args, "lowlevel_actor_path", None)
                 if getattr(all_args, "selfplay_joint_degradation", False):
-                    env = SelfplayJointDegradationEnv(all_args.scenario_name)
+                    env = SelfplayJointDegradationEnv(
+                        all_args.scenario_name,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
                 elif getattr(all_args, "selfplay_ownship_degradation", False):
-                    env = SelfplayOwnshipDegradationEnv(all_args.scenario_name)
+                    env = SelfplayOwnshipDegradationEnv(
+                        all_args.scenario_name,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
                 elif all_args.combat_radar_degradation:
                     env = SingleCombatRadarDegradationEnv(
                         all_args.scenario_name,
                         shared_episode_level=all_args.scenario_name == TACTICAL_SELFPLAY_SCENARIO,
+                        lowlevel_actor_path=lowlevel_actor_path,
                     )
                 else:
-                    env = SingleCombatEnv(all_args.scenario_name)
+                    env = SingleCombatEnv(
+                        all_args.scenario_name,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
             elif all_args.env_name == "SingleControl":
                 if all_args.heading_mixed_degradation:
                     env_type = HeadingMixedDegradationEnv
@@ -90,14 +115,30 @@ def make_eval_env(all_args):
     def get_env_fn(rank):
         def init_env():
             if all_args.env_name == "SingleCombat":
+                lowlevel_actor_path = getattr(all_args, "lowlevel_actor_path", None)
                 if getattr(all_args, "selfplay_joint_degradation", False):
-                    env = SelfplayJointDegradationEnv(all_args.scenario_name, degradation_level=JOINT_EVAL_LEVEL)
+                    env = SelfplayJointDegradationEnv(
+                        all_args.scenario_name,
+                        degradation_level=JOINT_EVAL_LEVEL,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
                 elif getattr(all_args, "selfplay_ownship_degradation", False):
-                    env = SelfplayOwnshipDegradationEnv(all_args.scenario_name, degradation_level=OWN_SHIP_EVAL_LEVEL)
+                    env = SelfplayOwnshipDegradationEnv(
+                        all_args.scenario_name,
+                        degradation_level=OWN_SHIP_EVAL_LEVEL,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
                 elif all_args.combat_radar_degradation:
-                    env = SingleCombatRadarDegradationEnv(all_args.scenario_name, radar_level=HEADING_EVAL_NOISE_LEVEL)
+                    env = SingleCombatRadarDegradationEnv(
+                        all_args.scenario_name,
+                        radar_level=HEADING_EVAL_NOISE_LEVEL,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
                 else:
-                    env = SingleCombatEnv(all_args.scenario_name)
+                    env = SingleCombatEnv(
+                        all_args.scenario_name,
+                        lowlevel_actor_path=lowlevel_actor_path,
+                    )
             elif all_args.env_name == "SingleControl":
                 if all_args.heading_mixed_degradation:
                     if all_args.heading_first_target:
@@ -148,7 +189,20 @@ def parse_args(args, parser):
                        help="无武器 Selfplay 的策略本机观测混合退化，训练采样 E0–E2，内置评估固定使用 E2")
     group.add_argument("--selfplay-joint-degradation", action="store_true",
                        help="无武器 Selfplay 的本机观测与雷达航迹同档退化，训练采样 E0–E2，内置评估固定使用 E2")
+    group.add_argument("--lowlevel-actor-path", type=str, default=None,
+                       help="分层 SingleCombat 场景使用的低层 Heading 控制器 .pt 权重路径；默认使用 envs/JSBSim/model/actor_heading.pt")
     all_args = parser.parse_known_args(args)[0]
+    scenario_task = _get_scenario_task_name(all_args.scenario_name) if all_args.env_name == "SingleCombat" else None
+    is_hierarchical_singlecombat = scenario_task in HIERARCHICAL_SINGLECOMBAT_TASKS
+    if all_args.lowlevel_actor_path is not None:
+        if not is_hierarchical_singlecombat:
+            parser.error("--lowlevel-actor-path 仅支持分层 SingleCombat 场景")
+        try:
+            all_args.lowlevel_actor_path = str(resolve_lowlevel_actor_path(all_args.lowlevel_actor_path))
+        except (ValueError, FileNotFoundError) as error:
+            parser.error(str(error))
+    elif is_hierarchical_singlecombat:
+        all_args.lowlevel_actor_path = str(DEFAULT_LOWLEVEL_ACTOR_PATH)
     if all_args.heading_measurement_noise and all_args.heading_mixed_degradation:
         parser.error("--heading-measurement-noise 与 --heading-mixed-degradation 互斥，请只传其中之一")
     if all_args.heading_measurement_noise and (
@@ -207,6 +261,16 @@ def parse_args(args, parser):
 def main(args):
     parser = get_config() # 构建解析器
     all_args = parse_args(args, parser) # 解析命令行参数
+    if all_args.lowlevel_actor_path is not None:
+        # 启动并行环境前先校验低层模型权重与结构配置，避免在子进程中重复报错。
+        lowlevel_policy = load_lowlevel_policy(all_args.lowlevel_actor_path, device=torch.device("cpu"))
+        logging.info(
+            "分层低层控制器: %s (encoder=%s, state_shape=%s)",
+            all_args.lowlevel_actor_path,
+            lowlevel_policy.memory_encoder,
+            lowlevel_policy.state_shape,
+        )
+        del lowlevel_policy
     if all_args.heading_measurement_noise:
         logging.info("Heading 测量噪声（高度 m、航向 °、前向速度 m/s）：标准差 %s，档位概率 %s",
                      HEADING_MEASUREMENT_NOISE_STD, HEADING_MEASUREMENT_NOISE_PROBABILITIES)
