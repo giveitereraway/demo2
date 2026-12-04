@@ -1,0 +1,104 @@
+import numpy as np
+import pytest
+
+from experiments import replay_acmi_dogfight as player
+
+
+ACMI_HEADER = "FileType=text/acmi/tacview\nFileVersion=2.1\n0,ReferenceTime=2020-04-01T00:00:00Z\n"
+
+
+def test_single_track_preserves_height_and_interpolates_across_north(tmp_path):
+    path = tmp_path / "单机.txt.acmi"
+    path.write_text(
+        ACMI_HEADER + "#5\nA0100,T=120|60|5000|0|0|350,Name=F16,Color=Red\n"
+        "#7\nA0100,T=120|60.01|5020|0|0|10,Name=F16,Color=Red\n",
+        encoding="utf-8-sig",
+    )
+
+    track, = player.load_tracks(path)
+    np.testing.assert_allclose(track.times, [0, 2])
+    midpoint = track.pose_at(1.0)
+    np.testing.assert_allclose(midpoint.matrix()[6:9], [0, 0, 1], atol=1e-12)
+    assert midpoint.position[1] == 5010.0
+    assert midpoint.velocity[1] == 10.0
+    assert 550 < midpoint.position[2] < 560
+
+
+def test_two_tracks_share_origin_and_skip_non_aircraft_records(tmp_path):
+    path = tmp_path / "duel.acmi"
+    path.write_text(
+        ACMI_HEADER + "#0\nB0100,T=120|60|6000|0|0|180,Name=F16,Color=Blue\n"
+        "A0100,T=120|59.95|6000|0|0|0,Name=F16,Color=Red\n"
+        "B01001,T=120|60|6000|0|0|180,Name=AIM-9L,Color=Blue\n"
+        "#1\n-B01001\nB01001F,T=120|60|6000|0|0|180,Type=Misc+Explosion\n",
+        encoding="utf-8",
+    )
+
+    tracks = player.load_tracks(path)
+    assert [track.object_id for track in tracks] == ["B0100", "A0100"]
+    assert player.assign_planes(tracks, ["ally_1", "ally_2", "ennemy_1"]) == ["ennemy_1", "ally_2"]
+    first, second = [track.pose_at(0).position for track in tracks]
+    np.testing.assert_allclose(first[:2], second[:2], atol=1e-8)
+    assert 5500 < first[2] - second[2] < 5600
+
+
+def test_report_invalid_pose_with_line_number(tmp_path):
+    path = tmp_path / "invalid.acmi"
+    path.write_text(ACMI_HEADER + "#0\nA0100,T=120|60|NaN|0|0|0,Name=F16\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="第 5 行.*6 个有限数值"):
+        player.load_tracks(path)
+
+
+def test_replay_sends_both_poses_and_labels_before_updating_scene(tmp_path, monkeypatch):
+    path = tmp_path / "duel.acmi"
+    path.write_text(
+        ACMI_HEADER + "#0\nA0100,T=120|60|6000|0|0|0,Color=Red\n"
+        "B0100,T=120|60.01|6000|0|0|180,Color=Blue\n"
+        "#0.16\nA0100,T=120|60|6020|0|0|0\nB0100,T=120|60.01|6100|0|0|180\n",
+        encoding="utf-8",
+    )
+    now = 0.0
+    sent = []
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    class Client:
+        def planes(self):
+            return ["ally_2", "ennemy_1"]
+
+        def plane_state(self, plane_id):
+            pass
+
+        def use_external_pose(self, plane_id):
+            pass
+
+        def send_pose(self, plane_id, pose):
+            sent.append((plane_id, pose.position[1]))
+
+        def confirm_pose(self, plane_id, pose):
+            pass
+
+        def command(self, name, **args):
+            if name == "DISPLAY_VECTOR":
+                sent.append((args["label"], args["position"][1], args["color"]))
+            else:
+                sent.append((name, args))
+
+    monkeypatch.setattr(player.time, "perf_counter", lambda: now)
+    monkeypatch.setattr(player.time, "sleep", sleep)
+    player.replay(Client(), player.load_tracks(path), speed=2.0)
+
+    assert now == pytest.approx(0.08)
+    assert sent == [
+        ("ally_2", 6000), ("ennemy_1", 6000),
+        ("SET_CLIENT_UPDATE_MODE", {"flag": True}),
+        ("[RED] A0100", 6000, player.LABEL_COLORS["red"]),
+        ("[BLUE] B0100", 6000, player.LABEL_COLORS["blue"]), ("UPDATE_SCENE", {}),
+        ("ally_2", 6010), ("ennemy_1", 6050),
+        ("[RED] A0100", 6010, player.LABEL_COLORS["red"]),
+        ("[BLUE] B0100", 6050, player.LABEL_COLORS["blue"]), ("UPDATE_SCENE", {}),
+        ("SET_CLIENT_UPDATE_MODE", {"flag": False}),
+        ("ally_2", 6020), ("ennemy_1", 6100),
+    ]
