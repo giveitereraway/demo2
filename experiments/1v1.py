@@ -61,7 +61,8 @@ try:
     from envs.JSBSim.core.catalog import Catalog as c
     from envs.JSBSim.envs import SingleCombatEnv
     from envs.JSBSim.envs.singlecombat_env import RadarTrackDegrader, extract_true_enemy_track
-    from envs.JSBSim.tasks.singlecombat_task import _get_enemy_radar_track
+    from envs.JSBSim.tasks.singlecombat_task import TacticalActionTranslator, _get_enemy_radar_track
+    from envs.JSBSim.tasks.singlecombat_with_missle_task import TacticalMissileAwareMixin
     from envs.JSBSim.utils.utils import NEU2LLA, get_AO_TA_R
 except Exception as exc:
     if not HELP_REQUESTED:
@@ -70,6 +71,8 @@ except Exception as exc:
     PPOActor = None
     c = None
     SingleCombatEnv = None
+    TacticalActionTranslator = object
+    TacticalMissileAwareMixin = object
     NEU2LLA = None
     get_AO_TA_R = None
 
@@ -472,7 +475,7 @@ def action_dim(action_space) -> int:
 
 
 @dataclass
-class ActorController:
+class ActorController(TacticalMissileAwareMixin):
     name: str
     path: Path
     scenario_name: str
@@ -525,13 +528,19 @@ class ActorController:
                 raise ValueError(f"{self.name} 是 tactical_hierarchical actor，act() 需要 env 和 agent_id。")
             lowlevel_action = self._tactical_to_lowlevel(obs, raw_action, env, agent_id)
         else:
-            lowlevel_action = self._hierarchical_to_lowlevel(obs, raw_action)
+            lowlevel_action = self._hierarchical_to_lowlevel(obs, raw_action, env=env, agent_id=agent_id)
         if self.is_shoot:
             return np.concatenate([lowlevel_action, raw_action[-1:]], axis=0)
         return lowlevel_action
 
     @torch.no_grad()
-    def _hierarchical_to_lowlevel(self, obs: np.ndarray, high_action: np.ndarray) -> np.ndarray:
+    def _hierarchical_to_lowlevel(
+        self,
+        obs: np.ndarray,
+        high_action: np.ndarray,
+        env: Optional[SingleCombatEnv] = None,
+        agent_id: Optional[str] = None,
+    ) -> np.ndarray:
         if self.lowlevel_policy is None:
             raise RuntimeError(f"{self.name} 是分层 actor，但未加载低层控制器。")
 
@@ -552,12 +561,29 @@ class ActorController:
             ],
             dtype=np.float32,
         )
-        return self._delta_control_to_lowlevel(obs, delta_control)
+        return self._delta_control_to_lowlevel(obs, delta_control, env=env, agent_id=agent_id)
 
-    def _delta_control_to_lowlevel(self, obs: np.ndarray, delta_control: np.ndarray) -> np.ndarray:
+    def _clean_ownship_obs(
+        self,
+        obs: np.ndarray,
+        env: Optional[SingleCombatEnv] = None,
+        agent_id: Optional[str] = None,
+    ) -> np.ndarray:
+        """获取低层飞控内环所需的 9 维干净本机状态，对齐训练端 _run_lowlevel_policy 信息边界。"""
+        if env is not None and agent_id is not None and getattr(env, "task", None) is not None:
+            return np.asarray(env.task.get_obs(env, agent_id)[:9], dtype=np.float32)
+        return np.asarray(obs[:9], dtype=np.float32)
+
+    def _delta_control_to_lowlevel(
+        self,
+        obs: np.ndarray,
+        delta_control: np.ndarray,
+        env: Optional[SingleCombatEnv] = None,
+        agent_id: Optional[str] = None,
+    ) -> np.ndarray:
         lowlevel_obs = np.zeros(12, dtype=np.float32)
         lowlevel_obs[0:3] = np.asarray(delta_control, dtype=np.float32)
-        lowlevel_obs[3:12] = obs[:9]
+        lowlevel_obs[3:12] = self._clean_ownship_obs(obs, env=env, agent_id=agent_id)
 
         lowlevel_action, _, self.lowlevel_rnn_states = self.lowlevel_policy(
             np.expand_dims(lowlevel_obs, axis=0),
@@ -568,318 +594,23 @@ class ActorController:
         self.lowlevel_rnn_states = _t2n(self.lowlevel_rnn_states)
         return _t2n(lowlevel_action).squeeze(0)
 
-    # ---- Tactical 辅助方法（与 TacticalHierarchicalSingleCombatTask 保持一致） ----
-
-    # 12 个战术动作常量
-    PURE_PURSUIT = 0
-    LEAD_PURSUIT = 1
-    LAG_PURSUIT = 2
-    DISENGAGE = 3
-    CLIMB_POSITION = 4
-    DIVE_ACCELERATE = 5
-    LEVEL_ACCELERATE = 6
-    LEVEL_DECELERATE = 7
-    DEFENSIVE_TURN_LEFT = 8
-    DEFENSIVE_TURN_RIGHT = 9
-    HIGH_YOYO = 10
-    LOW_YOYO = 11
-
-    _norm_delta_heading = np.array([-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6], dtype=np.float32)
-
-    def _safe_unit_vector(self, vector, fallback=None):
-        vector = np.asarray(vector, dtype=np.float32)
-        norm = np.linalg.norm(vector)
-        if norm > 1e-6:
-            return vector / norm
-        if fallback is None:
-            return np.zeros_like(vector, dtype=np.float32)
-        fallback = np.asarray(fallback, dtype=np.float32)
-        fallback_norm = np.linalg.norm(fallback)
-        if fallback_norm > 1e-6:
-            return fallback / fallback_norm
-        return np.zeros_like(vector, dtype=np.float32)
-
-    def _ego_heading_vector(self, env: SingleCombatEnv, agent_id: str):
-        ego = env.agents[agent_id]
-        ego_xy = np.asarray(ego.get_velocity()[:2], dtype=np.float32)
-        if np.linalg.norm(ego_xy) > 1e-6:
-            return self._safe_unit_vector(ego_xy)
-        heading = ego.get_property_value(c.attitude_heading_true_rad)
-        return np.array([np.cos(heading), np.sin(heading)], dtype=np.float32)
-
-    def _rotate_vector(self, vector, angle):
-        cos_angle = np.cos(angle)
-        sin_angle = np.sin(angle)
-        return np.array([
-            vector[0] * cos_angle - vector[1] * sin_angle,
-            vector[0] * sin_angle + vector[1] * cos_angle,
-        ], dtype=np.float32)
-
-    def _combat_geometry(self, env: SingleCombatEnv, agent_id: str):
-        ego = env.agents[agent_id]
-        enm = ego.enemies[0]
-        ego_pos = np.asarray(ego.get_position(), dtype=np.float32)
-        ego_vel = np.asarray(ego.get_velocity(), dtype=np.float32)
-        radar_track = _get_enemy_radar_track(env, agent_id)
-        if radar_track is not None:
-            enm_pos = np.asarray(radar_track[:3], dtype=np.float32)
-            enm_vel = np.array([radar_track[4], radar_track[5], -radar_track[6]], dtype=np.float32)
-        else:
-            enm_pos = np.asarray(enm.get_position(), dtype=np.float32)
-            enm_vel = np.asarray(enm.get_velocity(), dtype=np.float32)
-
-        relative = enm_pos - ego_pos
-        relative_xy = relative[:2]
-        distance_xy = np.linalg.norm(relative_xy)
-        if distance_xy < 1e-6:
-            relative_xy = self._ego_heading_vector(env, agent_id)
-            distance_xy = 0.0
-
-        return {
-            "ego": ego,
-            "enm": enm,
-            "ego_vel_xy": ego_vel[:2],
-            "enm_vel_xy": enm_vel[:2],
-            "relative_xy": relative_xy.astype(np.float32),
-            "distance_xy": float(distance_xy),
-            "ego_heading_xy": self._ego_heading_vector(env, agent_id),
-            "enm_heading_xy": self._safe_unit_vector(enm_vel[:2], fallback=relative_xy),
-        }
-
-    def _heading_error_to_vector(self, env: SingleCombatEnv, agent_id: str, target_xy: np.ndarray) -> float:
-        target_xy = np.asarray(target_xy, dtype=np.float32)
-        if np.linalg.norm(target_xy) < 1e-6:
-            return 0.0
-        ego_xy = self._ego_heading_vector(env, agent_id)
-        target_xy = self._safe_unit_vector(target_xy, fallback=ego_xy)
-        dot = np.clip(np.dot(ego_xy, target_xy), -1.0, 1.0)
-        cross_z = ego_xy[0] * target_xy[1] - ego_xy[1] * target_xy[0]
-        heading_error = np.arctan2(cross_z, dot)
-        return float(np.clip(heading_error, -np.pi / 6, np.pi / 6))
-
-    def _quantize_heading_error(self, heading_error: float) -> float:
-        index = np.argmin(np.abs(self._norm_delta_heading - heading_error))
-        return float(self._norm_delta_heading[index])
-
-    def _altitude_step_to_enemy(self, env: SingleCombatEnv, agent_id: str) -> float:
-        ego = env.agents[agent_id]
-        enm = ego.enemies[0]
-        radar_track = _get_enemy_radar_track(env, agent_id)
-        enm_alt = float(radar_track[3]) if radar_track is not None else float(enm.get_position()[2])
-        delta_altitude = float(enm_alt - ego.get_position()[2])
-        if delta_altitude > 250:
-            return 0.1
-        if delta_altitude < -250:
-            return -0.1
-        return 0.0
-
-    def _lead_target_vector(self, geometry):
-        ego_speed = np.linalg.norm(geometry["ego_vel_xy"])
-        lead_time = np.clip(geometry["distance_xy"] / (ego_speed + 1e-6), 1.0, 3.0)
-        return geometry["relative_xy"] + geometry["enm_vel_xy"] * lead_time
-
-    def _lag_target_vector(self, geometry):
-        lag_distance = np.clip(geometry["distance_xy"] * 0.35, 300.0, 900.0)
-        return geometry["relative_xy"] - geometry["enm_heading_xy"] * lag_distance
-
-    def _blend_with_enemy_vector(self, geometry, enemy_weight=0.7):
-        enemy_vector = self._safe_unit_vector(geometry["relative_xy"], fallback=geometry["ego_heading_xy"])
-        ego_vector = geometry["ego_heading_xy"]
-        return enemy_vector * enemy_weight + ego_vector * (1.0 - enemy_weight)
-
-    def _incoming_missile_geometry(self, env: SingleCombatEnv, agent_id: str):
-        ego = env.agents[agent_id]
-        missile_sim = ego.check_missile_warning()
-        if missile_sim is None:
-            return None
-
-        ego_pos = np.asarray(ego.get_position(), dtype=np.float32)
-        missile_pos = np.asarray(missile_sim.get_position(), dtype=np.float32)
-        ego_vel = np.asarray(ego.get_velocity(), dtype=np.float32)
-        missile_vel = np.asarray(missile_sim.get_velocity(), dtype=np.float32)
-
-        relative = missile_pos - ego_pos
-        relative_xy = relative[:2]
-        distance = float(np.linalg.norm(relative))
-        los_xy = self._safe_unit_vector(relative_xy, fallback=self._ego_heading_vector(env, agent_id))
-        relative_velocity = missile_vel - ego_vel
-        closing_speed = max(0.0, -float(np.dot(relative, relative_velocity) / (distance + 1e-6)))
-
-        danger_distance = getattr(env.config, "tactical_missile_danger_distance", 9000.0)
-        watch_distance = getattr(env.config, "max_attack_distance", 14000.0)
-        danger_closing_speed = getattr(env.config, "tactical_missile_danger_closing_speed", 150.0)
-        dangerous = distance <= danger_distance or (
-            distance <= watch_distance and closing_speed >= danger_closing_speed
-        )
-
-        return {
-            "distance": distance,
-            "closing_speed": closing_speed,
-            "los_xy": los_xy,
-            "away_xy": -los_xy,
-            "left_beam_xy": self._rotate_vector(los_xy, np.pi / 2),
-            "right_beam_xy": self._rotate_vector(los_xy, -np.pi / 2),
-            "dangerous": dangerous,
-        }
-
-    def _mix_tactical_vectors(self, primary, secondary, primary_weight):
-        primary_vector = self._safe_unit_vector(primary)
-        secondary_vector = self._safe_unit_vector(secondary, fallback=primary_vector)
-        return primary_vector * primary_weight + secondary_vector * (1.0 - primary_weight)
-
-    def _preferred_missile_beam(self, missile_geometry, ego_heading_xy):
-        left_score = np.dot(ego_heading_xy, missile_geometry["left_beam_xy"])
-        right_score = np.dot(ego_heading_xy, missile_geometry["right_beam_xy"])
-        return missile_geometry["left_beam_xy"] if left_score >= right_score else missile_geometry["right_beam_xy"]
-
-    def _apply_tactical_safety(self, env: SingleCombatEnv, agent_id: str, action_id: int,
-                               delta_altitude: float, delta_velocity: float, distance_xy: float):
-        ego = env.agents[agent_id]
-        altitude = ego.get_property_value(c.position_h_sl_m)
-        altitude_limit = 2500  # 默认低高度限制
-
-        if delta_altitude < 0.0 and altitude <= altitude_limit + 1000:
-            delta_altitude = 0.1 if altitude <= altitude_limit + 500 else 0.0
-
-        close_distance = min(3.0 * 1000 * 0.35, 1200.0)
-        if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT) and distance_xy < close_distance:
-            delta_velocity = 0.0
-
-        return delta_altitude, delta_velocity
-
-    def _missile_aware_action_to_delta_control(
-        self,
-        env: SingleCombatEnv,
-        agent_id: str,
-        action_id: int,
-        missile_geometry,
-    ) -> np.ndarray:
-        geometry = self._combat_geometry(env, agent_id)
-        relative_xy = geometry["relative_xy"]
-        ego_heading_xy = geometry["ego_heading_xy"]
-        distance_xy = geometry["distance_xy"]
-        preferred_beam_xy = self._preferred_missile_beam(missile_geometry, ego_heading_xy)
-        close_threat_distance = getattr(env.config, "tactical_missile_close_distance", 3500.0)
-        close_threat = missile_geometry["distance"] <= close_threat_distance
-
-        delta_altitude = 0.0
-        delta_velocity = 0.0
-
-        if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT, self.LAG_PURSUIT):
-            # 来袭导弹较近时，追击类动作改为带横切角的 crank，避免持续正对敌机暴露。
-            beam_weight = 0.8 if close_threat else 0.6
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, relative_xy, beam_weight)
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = 0.0 if close_threat else 0.05
-        elif action_id == self.DISENGAGE:
-            # 脱离动作优先远离来袭导弹，同时保留少量当前航向惯性。
-            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], ego_heading_xy, 0.85)
-            delta_velocity = 0.05
-        elif action_id == self.CLIMB_POSITION:
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, relative_xy, 0.7)
-            delta_altitude = 0.1
-        elif action_id == self.DIVE_ACCELERATE:
-            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.75)
-            delta_altitude = -0.1
-            delta_velocity = 0.05
-        elif action_id == self.LEVEL_ACCELERATE:
-            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.6)
-            delta_velocity = 0.05
-        elif action_id == self.LEVEL_DECELERATE:
-            # 导弹威胁下不主动减速，保留能量做横切。
-            target_xy = preferred_beam_xy
-        elif action_id == self.DEFENSIVE_TURN_LEFT:
-            # 左/右防御转弯改为相对导弹视线的 beam/notch。
-            target_xy = missile_geometry["left_beam_xy"]
-            delta_velocity = 0.05
-        elif action_id == self.DEFENSIVE_TURN_RIGHT:
-            target_xy = missile_geometry["right_beam_xy"]
-            delta_velocity = 0.05
-        elif action_id == self.HIGH_YOYO:
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, relative_xy, 0.65)
-            delta_altitude = 0.1
-        elif action_id == self.LOW_YOYO:
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, missile_geometry["away_xy"], 0.55)
-            delta_altitude = -0.1
-            delta_velocity = 0.05
-        else:
-            raise ValueError(f"未知 tactical action id: {action_id}")
-
-        delta_altitude, delta_velocity = self._apply_tactical_safety(
-            env, agent_id, action_id, delta_altitude, delta_velocity, distance_xy
-        )
-        delta_heading = self._quantize_heading_error(self._heading_error_to_vector(env, agent_id, target_xy))
-        return np.array([delta_altitude, delta_heading, delta_velocity], dtype=np.float32)
-
     def _tactical_action_to_delta_control(
         self,
         env: SingleCombatEnv,
         agent_id: str,
         action_id: int,
     ) -> np.ndarray:
-        if self.is_shoot:
-            missile_geometry = self._incoming_missile_geometry(env, agent_id)
-            if missile_geometry is not None and missile_geometry["dangerous"]:
-                return self._missile_aware_action_to_delta_control(
-                    env, agent_id, action_id, missile_geometry
-                )
-
-        geometry = self._combat_geometry(env, agent_id)
-        relative_xy = geometry["relative_xy"]
-        ego_heading_xy = geometry["ego_heading_xy"]
-        distance_xy = geometry["distance_xy"]
-
-        delta_altitude = 0.0
-        delta_velocity = 0.0
-
-        if action_id == self.PURE_PURSUIT:
-            target_xy = relative_xy
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = 0.05
-        elif action_id == self.LEAD_PURSUIT:
-            target_xy = self._lead_target_vector(geometry)
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = 0.05 if distance_xy > 2000.0 else 0.0
-        elif action_id == self.LAG_PURSUIT:
-            target_xy = self._lag_target_vector(geometry)
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = -0.05 if distance_xy < 1500.0 else 0.0
-        elif action_id == self.DISENGAGE:
-            target_xy = -relative_xy
-            delta_velocity = 0.05
-        elif action_id == self.CLIMB_POSITION:
-            target_xy = relative_xy
-            delta_altitude = 0.1
-        elif action_id == self.DIVE_ACCELERATE:
-            target_xy = relative_xy
-            delta_altitude = -0.1
-            delta_velocity = 0.05
-        elif action_id == self.LEVEL_ACCELERATE:
-            target_xy = ego_heading_xy
-            delta_velocity = 0.05
-        elif action_id == self.LEVEL_DECELERATE:
-            target_xy = ego_heading_xy
-            delta_velocity = -0.05
-        elif action_id == self.DEFENSIVE_TURN_LEFT:
-            target_xy = self._rotate_vector(ego_heading_xy, np.pi / 2)
-        elif action_id == self.DEFENSIVE_TURN_RIGHT:
-            target_xy = self._rotate_vector(ego_heading_xy, -np.pi / 2)
-        elif action_id == self.HIGH_YOYO:
-            target_xy = self._blend_with_enemy_vector(geometry, enemy_weight=0.7)
-            delta_altitude = 0.1
-            delta_velocity = -0.05
-        elif action_id == self.LOW_YOYO:
-            target_xy = self._blend_with_enemy_vector(geometry, enemy_weight=0.7)
-            delta_altitude = -0.1
-            delta_velocity = 0.05
-        else:
-            raise ValueError(f"未知 tactical action id: {action_id}")
-
-        delta_altitude, delta_velocity = self._apply_tactical_safety(
-            env, agent_id, action_id, delta_altitude, delta_velocity, distance_xy
+        """统一委托给任务模块单一实现；DodgeMissile 与 ShootMissile 均启用导弹威胁感知重映射。"""
+        missile_aware = getattr(self, "family", "") in {"DodgeMissile", "ShootMissile"} or bool(
+            getattr(self, "is_shoot", False)
         )
-        delta_heading = self._quantize_heading_error(self._heading_error_to_vector(env, agent_id, target_xy))
-        return np.array([delta_altitude, delta_heading, delta_velocity], dtype=np.float32)
+        if missile_aware:
+            return TacticalMissileAwareMixin._tactical_action_to_delta_control(
+                self, env, agent_id, action_id
+            )
+        return TacticalActionTranslator._tactical_action_to_delta_control(
+            self, env, agent_id, action_id
+        )
 
     def _tactical_to_lowlevel(
         self,
@@ -888,9 +619,11 @@ class ActorController:
         env: SingleCombatEnv,
         agent_id: str,
     ) -> np.ndarray:
+        if self.lowlevel_policy is None:
+            raise RuntimeError(f"{self.name} 是 tactical_hierarchical actor，但未加载低层控制器。")
         action_id = int(np.asarray(raw_action).reshape(-1)[0])
         delta_control = self._tactical_action_to_delta_control(env, agent_id, action_id)
-        return self._delta_control_to_lowlevel(obs, delta_control)
+        return self._delta_control_to_lowlevel(obs, delta_control, env=env, agent_id=agent_id)
 
 
 def resolve_actor_lowlevel_path(actor_override: Optional[Path]) -> Path:

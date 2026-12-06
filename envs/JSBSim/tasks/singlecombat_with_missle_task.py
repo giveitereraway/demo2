@@ -5,6 +5,7 @@ from collections import deque
 from .singlecombat_task import (
     SingleCombatTask,
     HierarchicalSingleCombatTask,
+    TacticalActionTranslator,
     TacticalHierarchicalSingleCombatTask,
     _get_enemy_radar_track,
 )
@@ -173,7 +174,9 @@ class HierarchicalSingleCombatDodgeMissileTask(HierarchicalSingleCombatTask, Sin
         return SingleCombatDodgeMissileTask.step(self, env)
 
 
-class TacticalMissileAwareMixin:
+class TacticalMissileAwareMixin(TacticalActionTranslator):
+    """导弹威胁感知的攻防解耦转换混入类：保留强攻动作对敌指向，将偏置与防御动作映射为 Crank/Beam/Pump。"""
+
     def _incoming_missile_geometry(self, env, agent_id):
         ego = env.agents[agent_id]
         missile_sim = ego.check_missile_warning()
@@ -192,20 +195,22 @@ class TacticalMissileAwareMixin:
         relative_velocity = missile_vel - ego_vel
         closing_speed = max(0.0, -float(np.dot(relative, relative_velocity) / (distance + 1e-6)))
 
-        danger_distance = getattr(self.config, "tactical_missile_danger_distance", 9000.0)
-        watch_distance = getattr(self.config, "max_attack_distance", 14000.0)
-        danger_closing_speed = getattr(self.config, "tactical_missile_danger_closing_speed", 150.0)
+        config = self._get_tactical_config(env)
+        danger_distance = float(getattr(config, "tactical_missile_danger_distance", 9000.0))
+        watch_distance = float(getattr(config, "max_attack_distance", 14000.0))
+        danger_closing_speed = float(getattr(config, "tactical_missile_danger_closing_speed", 150.0))
         dangerous = distance <= danger_distance or (
             distance <= watch_distance and closing_speed >= danger_closing_speed
         )
 
+        # NEU 坐标系下 -pi/2 为相对导弹视线逆时针左切向，+pi/2 为顺时针右切向。
         return {
             "distance": distance,
             "closing_speed": closing_speed,
             "los_xy": los_xy,
             "away_xy": -los_xy,
-            "left_beam_xy": self._rotate_vector(los_xy, np.pi / 2),
-            "right_beam_xy": self._rotate_vector(los_xy, -np.pi / 2),
+            "left_beam_xy": self._rotate_vector(los_xy, -np.pi / 2),
+            "right_beam_xy": self._rotate_vector(los_xy, np.pi / 2),
             "dangerous": dangerous,
         }
 
@@ -219,73 +224,92 @@ class TacticalMissileAwareMixin:
         right_score = np.dot(ego_heading_xy, missile_geometry["right_beam_xy"])
         return missile_geometry["left_beam_xy"] if left_score >= right_score else missile_geometry["right_beam_xy"]
 
+    def _crank_target_vector(self, relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0):
+        """围绕敌机视线向更顺应导弹切向的一侧偏置固定 Crank 角（默认 32° < 45° 发射锥上限）。"""
+        enm_unit_xy = self._safe_unit_vector(relative_xy, fallback=ego_heading_xy)
+        crank_rad = np.deg2rad(crank_deg)
+        left_crank = self._rotate_vector(enm_unit_xy, -crank_rad)
+        right_crank = self._rotate_vector(enm_unit_xy, crank_rad)
+        if np.dot(left_crank, preferred_beam_xy) >= np.dot(right_crank, preferred_beam_xy):
+            return left_crank
+        return right_crank
+
     def _missile_aware_action_to_delta_control(self, env, agent_id, action_id, missile_geometry):
+        # 强攻反击组：保持对敌追击几何，不强行偏出 45° 导弹发射窗口，由高层策略自主权衡抢射或规避。
+        if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT):
+            return TacticalActionTranslator._tactical_action_to_delta_control(self, env, agent_id, action_id)
+
         geometry = self._combat_geometry(env, agent_id)
         relative_xy = geometry["relative_xy"]
         ego_heading_xy = geometry["ego_heading_xy"]
-        distance_xy = geometry["distance_xy"]
         preferred_beam_xy = self._preferred_missile_beam(missile_geometry, ego_heading_xy)
-        close_threat_distance = getattr(self.config, "tactical_missile_close_distance", 3500.0)
-        close_threat = missile_geometry["distance"] <= close_threat_distance
 
         delta_altitude = 0.0
         delta_velocity = 0.0
+        max_heading = np.pi / 2
 
-        if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT, self.LAG_PURSUIT):
-            # 来袭导弹较近时，追击类动作改为带横切角的 crank，避免持续正对敌机暴露。
-            beam_weight = 0.8 if close_threat else 0.6
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, relative_xy, beam_weight)
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = 0.0 if close_threat else 0.05
-        elif action_id == self.DISENGAGE:
-            # 脱离动作优先远离来袭导弹，同时保留少量当前航向惯性。
-            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], ego_heading_xy, 0.85)
-            delta_velocity = 0.05
+        if action_id == self.LAG_PURSUIT:
+            # 偏置 Crank 占位：保持在 45° 发射锥内向导弹切向偏转 32°，兼顾照射/反击条件与降低接近率。
+            target_xy = self._crank_target_vector(relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0)
+            max_heading = 11.0 * np.pi / 36.0
+            delta_altitude = self._altitude_track(geometry["delta_alt"] + 120.0, 0.16)
+            delta_velocity = 0.04
         elif action_id == self.CLIMB_POSITION:
-            # 爬升占位在导弹威胁下改为横切爬升，兼顾规避和高度安全。
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, relative_xy, 0.7)
-            delta_altitude = 0.1
-        elif action_id == self.DIVE_ACCELERATE:
-            # 俯冲加速转为 away + beam，避免只朝敌机方向俯冲导致被导弹追尾。
-            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.75)
-            delta_altitude = -0.1
-            delta_velocity = 0.05
-        elif action_id == self.LEVEL_ACCELERATE:
-            # 平飞加速优先把速度投到 away/beam 方向，保留规避能量。
-            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.6)
-            delta_velocity = 0.05
-        elif action_id == self.LEVEL_DECELERATE:
-            # 导弹威胁下不主动减速，保留能量做横切。
-            target_xy = preferred_beam_xy
-        elif action_id == self.DEFENSIVE_TURN_LEFT:
-            # 左/右防御转弯改为相对导弹视线的 beam/notch。
-            target_xy = missile_geometry["left_beam_xy"]
-            delta_velocity = 0.05
-        elif action_id == self.DEFENSIVE_TURN_RIGHT:
-            target_xy = missile_geometry["right_beam_xy"]
-            delta_velocity = 0.05
+            # 偏置 Crank 爬升：32° 锥内偏置配合爬升占位。
+            target_xy = self._crank_target_vector(relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0)
+            max_heading = np.pi / 4
+            delta_altitude = 0.22
+            delta_velocity = 0.04
         elif action_id == self.HIGH_YOYO:
-            # 高悠悠在导弹威胁下解释为横切爬升，减少迎头暴露。
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, relative_xy, 0.65)
-            delta_altitude = 0.1
+            # 偏置 Crank 高悠悠：32° 锥内偏置拉起，避免威胁期收油失速。
+            target_xy = self._crank_target_vector(relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0)
+            max_heading = 11.0 * np.pi / 36.0
+            delta_altitude = 0.16
+            delta_velocity = 0.04
+        elif action_id == self.DEFENSIVE_TURN_LEFT:
+            # 左横切规避（Left Beam / Notch）：相对来袭导弹视线逆时针 90° 横切并加速保能。
+            target_xy = missile_geometry["left_beam_xy"]
+            delta_velocity = 0.08
+        elif action_id == self.DEFENSIVE_TURN_RIGHT:
+            # 右横切规避（Right Beam / Notch）：相对来袭导弹视线顺时针 90° 横切并加速保能。
+            target_xy = missile_geometry["right_beam_xy"]
+            delta_velocity = 0.08
+        elif action_id == self.LEVEL_DECELERATE:
+            # 顺势横切：导弹威胁下不主动减速，转为顺势 90° Beam 消耗导弹过载。
+            target_xy = preferred_beam_xy
+            delta_velocity = 0.08
+        elif action_id == self.DISENGAGE:
+            # 置尾拖拽脱离（Pump / Drag）：背离来袭导弹微降减阻并全速拉开。
+            target_xy = missile_geometry["away_xy"]
+            delta_altitude = -0.08
+            delta_velocity = 0.12
+        elif action_id == self.DIVE_ACCELERATE:
+            # 置尾下劈俯冲：向浓密低空置尾俯冲加速，利用大气阻力消耗导弹末段能量。
+            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.65)
+            delta_altitude = -0.20
+            delta_velocity = 0.12
+        elif action_id == self.LEVEL_ACCELERATE:
+            # 置尾偏切冲刺：在远离与切向合成方向上平飞加速维持规避能量。
+            target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.70)
+            delta_velocity = 0.12
         elif action_id == self.LOW_YOYO:
-            # 低悠悠解释为横切加速脱离，用能量换规避窗口。
-            target_xy = self._mix_tactical_vectors(preferred_beam_xy, missile_geometry["away_xy"], 0.55)
-            delta_altitude = -0.1
-            delta_velocity = 0.05
+            # 切向下劈规避：侧重横切方向的俯冲加速机动。
+            target_xy = self._mix_tactical_vectors(preferred_beam_xy, missile_geometry["away_xy"], 0.65)
+            delta_altitude = -0.20
+            delta_velocity = 0.12
         else:
             raise ValueError(f"Unknown tactical action id: {action_id}")
 
-        delta_altitude, delta_velocity = self._apply_tactical_safety(
-            env, agent_id, action_id, delta_altitude, delta_velocity, distance_xy
+        delta_heading = self._heading_error_to_vector(env, agent_id, target_xy, max_heading=max_heading)
+        delta_altitude, delta_heading, delta_velocity = self._apply_tactical_safety(
+            env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
         )
-        delta_heading = self._quantize_heading_error(self._heading_error_to_vector(env, agent_id, target_xy))
         return np.array([delta_altitude, delta_heading, delta_velocity], dtype=np.float32)
 
     def _tactical_action_to_delta_control(self, env, agent_id, action_id):
         missile_geometry = self._incoming_missile_geometry(env, agent_id)
         if missile_geometry is None or not missile_geometry["dangerous"]:
-            return TacticalHierarchicalSingleCombatTask._tactical_action_to_delta_control(
+            return TacticalActionTranslator._tactical_action_to_delta_control(
                 self, env, agent_id, action_id
             )
         return self._missile_aware_action_to_delta_control(env, agent_id, action_id, missile_geometry)
@@ -443,6 +467,9 @@ class TacticalHierarchicalSingleCombatShootTask(
 
     def normalize_action(self, env, agent_id, action):
         """将战术动作和发射标志转换为低层飞控动作。"""
+        if self.use_baseline and agent_id in env.enm_ids:
+            self._shoot_action[agent_id] = 0
+            return self.baseline_agent.get_action(env.agents[agent_id])
         action = np.asarray(action, dtype=np.int32).reshape(-1)
         self._shoot_action[agent_id] = action[-1]
         return TacticalHierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action[0])

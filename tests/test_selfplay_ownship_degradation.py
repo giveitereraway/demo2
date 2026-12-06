@@ -198,3 +198,97 @@ def test_tactical_selfplay_ownship_degradation_stays_in_high_level_obs(flag, env
     finally:
         hook.remove()
         eval_env.close()
+
+
+@pytest.mark.parametrize(
+    ("eval_scenario", "tactical_scenario", "family", "is_shoot"),
+    [
+        ("1v1/NoWeapon/Selfplay", "1v1/NoWeapon/TacticalHierarchySelfplay", "NoWeapon", False),
+        ("1v1/DodgeMissile/Selfplay", "1v1/DodgeMissile/TacticalHierarchySelfplay", "DodgeMissile", False),
+        ("1v1/ShootMissile/Selfplay", "1v1/ShootMissile/TacticalHierarchySelfplay", "ShootMissile", True),
+    ],
+)
+def test_eval_1v1_actor_controller_matches_task_single_source_and_isolates_lowlevel_ownship(
+    monkeypatch, eval_scenario, tactical_scenario, family, is_shoot
+):
+    """验证 1v1.py 单源复用任务战术映射（含 DodgeMissile 导弹感知），且低层不受高层本机退化污染。"""
+    pytest.importorskip("jsbsim")
+    import torch
+    from experiments.partial_observability_gru_eval import load_base_eval_module
+
+    eval_mod = load_base_eval_module()
+    eval_env = eval_mod.SingleCombatEnv(eval_scenario)
+    task_env = eval_mod.SingleCombatEnv(tactical_scenario)
+    try:
+        eval_env.seed(42)
+        task_env.seed(42)
+        eval_env.reset()
+        task_env.reset()
+        for uid in eval_env.agents:
+            task_env.agents[uid].reload(eval_env.agents[uid].init_state.copy())
+        eval_obs = eval_env._pack(eval_env.get_obs())
+        agent_id = eval_env.ego_ids[0]
+
+        if family in {"DodgeMissile", "ShootMissile"}:
+            ego = eval_env.agents[agent_id]
+            ego_pos = ego.get_position()
+            fake_missile = SimpleNamespace(
+                get_position=lambda: ego_pos + np.array([2500.0, 600.0, 0.0], dtype=np.float32),
+                get_velocity=lambda: np.array([-550.0, -100.0, 0.0], dtype=np.float32),
+            )
+            monkeypatch.setattr(eval_env.agents[agent_id], "check_missile_warning", lambda: fake_missile)
+            monkeypatch.setattr(task_env.agents[agent_id], "check_missile_warning", lambda: fake_missile)
+
+        seen_high_obs = []
+        seen_low_obs = []
+
+        class StubHighActor:
+            state_shape = (1, 8)
+
+            def __call__(self, obs_batch, rnn_states, masks, deterministic=True):
+                seen_high_obs.append(np.asarray(obs_batch[0]).copy())
+                out = np.array([[6, 1] if is_shoot else [6]], dtype=np.int64)
+                return torch.from_numpy(out), None, torch.from_numpy(rnn_states)
+
+        class StubLowActor:
+            state_shape = (1, 8)
+
+            def __call__(self, obs_batch, rnn_states, masks, deterministic=True):
+                seen_low_obs.append(np.asarray(obs_batch[0]).copy())
+                out = np.array([[20, 20, 20, 15]], dtype=np.int64)
+                return torch.from_numpy(out), None, torch.from_numpy(rnn_states)
+
+        controller = eval_mod.ActorController(
+            name="actor_a",
+            path=eval_mod.REPO_ROOT / "dummy.pt",
+            scenario_name=tactical_scenario,
+            task_name=task_env.config.task,
+            family=family,
+            is_hierarchical=True,
+            is_tactical=True,
+            is_shoot=is_shoot,
+            obs_dim=eval_obs.shape[1],
+            actor_action_dim=2 if is_shoot else 1,
+            actor=StubHighActor(),
+            lowlevel_policy=StubLowActor(),
+            device=torch.device("cpu"),
+        )
+        controller.reset()
+
+        # 逐动作对比 1v1.py 与真实战术 Task 输出的 3 维底层指令严格一致。
+        for action_id in range(12):
+            ctrl_delta = controller._tactical_action_to_delta_control(eval_env, agent_id, action_id)
+            task_delta = task_env.task._tactical_action_to_delta_control(task_env, agent_id, action_id)
+            np.testing.assert_allclose(ctrl_delta, task_delta, atol=1e-6)
+
+        # 对传入的高层观测前 9 维施加剧烈扰动，验证高层吃到退化观测而低层仍接收干净本机状态。
+        clean_task_obs = eval_env.task.get_obs(eval_env, agent_id).astype(np.float32)
+        degraded_obs = clean_task_obs.copy()
+        degraded_obs[:9] = np.linspace(-3.0, 3.0, 9, dtype=np.float32)
+        controller.act(degraded_obs, env=eval_env, agent_id=agent_id)
+
+        np.testing.assert_allclose(seen_high_obs[-1][:9], degraded_obs[:9], atol=1e-6)
+        np.testing.assert_allclose(seen_low_obs[-1][3:12], clean_task_obs[:9], atol=1e-6)
+    finally:
+        eval_env.close()
+        task_env.close()

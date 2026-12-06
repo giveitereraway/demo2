@@ -11,7 +11,13 @@ from envs.JSBSim.envs.singlecombat_env import SingleCombatEnv
 from envs.JSBSim.envs.multiplecombat_env import MultipleCombatEnv
 from envs.JSBSim.core.simulatior import MissileSimulator
 from envs.JSBSim.reward_functions.event_driven_reward import EventDrivenReward
-from envs.JSBSim.tasks.singlecombat_task import SingleCombatTask, TacticalHierarchicalSingleCombatTask
+from envs.JSBSim.core.catalog import Catalog as c
+from envs.JSBSim.tasks.singlecombat_task import (
+    SingleCombatTask,
+    TacticalActionTranslator,
+    TacticalHierarchicalSingleCombatTask,
+)
+from envs.JSBSim.tasks.singlecombat_with_missle_task import TacticalMissileAwareMixin
 from envs.JSBSim.utils.utils import parse_config
 from envs.env_wrappers import DummyVecEnv, SubprocVecEnv, ShareDummyVecEnv, ShareSubprocVecEnv
 
@@ -239,10 +245,155 @@ class TestSingleCombatEnv:
 
             missile_delta = env.task._tactical_action_to_delta_control(env, agent_id, action_id)
             assert missile_delta.shape == (3,)
-            assert np.any(np.isclose(missile_delta[1], env.task.norm_delta_heading))
+            assert abs(float(missile_delta[1])) <= np.pi / 2 + 1e-6
+            assert abs(float(missile_delta[1])) > 0.5
             assert not np.allclose(missile_delta, base_delta)
+
+            # 强攻反击组（PURE/LEAD）在敌弹危险期仍保持对敌指向，不强行偏出 45° 发射锥；LAG 保持锥内 Crank。
+            pure_delta = env.task._tactical_action_to_delta_control(env, agent_id, env.task.PURE_PURSUIT)
+            pure_base = TacticalHierarchicalSingleCombatTask._tactical_action_to_delta_control(
+                env.task, env, agent_id, env.task.PURE_PURSUIT
+            )
+            assert np.allclose(pure_delta, pure_base)
+
+            lag_delta = env.task._tactical_action_to_delta_control(env, agent_id, env.task.LAG_PURSUIT)
+            assert np.deg2rad(20.0) <= abs(lag_delta[1]) <= np.deg2rad(44.9)
+
+            # 左右防御横切（Beam）在迎头来袭导弹下必须严格左负右正且互为反向。
+            left_beam_delta = env.task._tactical_action_to_delta_control(
+                env, agent_id, env.task.DEFENSIVE_TURN_LEFT
+            )
+            right_beam_delta = env.task._tactical_action_to_delta_control(
+                env, agent_id, env.task.DEFENSIVE_TURN_RIGHT
+            )
+            assert np.isclose(left_beam_delta[1], -np.pi / 2, atol=1e-3)
+            assert np.isclose(right_beam_delta[1], np.pi / 2, atol=1e-3)
         finally:
             env.close()
+
+    def test_tactical_neu_turn_signs_continuous_deadzone_and_orthogonality(self):
+        translator = TacticalActionTranslator()
+
+        def make_plane(pos, vel, heading_rad=0.0):
+            u_mps = float(np.linalg.norm(vel[:2]))
+            props = {
+                c.position_h_sl_m: float(pos[2]),
+                c.velocities_u_mps: u_mps,
+                c.attitude_heading_true_rad: float(heading_rad),
+            }
+            plane = SimpleNamespace(
+                enemies=[],
+                get_position=lambda: np.asarray(pos, dtype=np.float32),
+                get_velocity=lambda: np.asarray(vel, dtype=np.float32),
+                get_property_value=lambda prop: props[prop],
+            )
+            return plane
+
+        # 1. NEU 左右转向符号：正北飞行（[1, 0]）与正东飞行（[0, 1]）均满足左转 < 0、右转 > 0。
+        for vel, hdg in [([240.0, 0.0, 0.0], 0.0), ([0.0, 240.0, 0.0], np.pi / 2)]:
+            ego = make_plane([0.0, 0.0, 6000.0], vel, hdg)
+            enm = make_plane([4000.0, 1500.0, 6000.0], [-200.0, 120.0, 0.0])
+            ego.enemies = [enm]
+            fake_env = SimpleNamespace(
+                agents={"A0100": ego},
+                config=SimpleNamespace(
+                    altitude_limit=2500.0,
+                    AltitudeReward_safe_altitude=4.0,
+                    PostureReward_target_dist=3.0,
+                ),
+            )
+            left_delta = translator._tactical_action_to_delta_control(
+                fake_env, "A0100", translator.DEFENSIVE_TURN_LEFT
+            )
+            right_delta = translator._tactical_action_to_delta_control(
+                fake_env, "A0100", translator.DEFENSIVE_TURN_RIGHT
+            )
+            assert np.isclose(left_delta[1], -np.pi / 2, atol=1e-5)
+            assert np.isclose(right_delta[1], np.pi / 2, atol=1e-5)
+            assert left_delta[2] > 0.0 and right_delta[2] > 0.0
+
+        # 2. 近轴无死区：敌机偏右 4° 时 PURE_PURSUIT 输出约 +4° 连续航向指令，不再归零。
+        angle_4deg = np.deg2rad(4.0)
+        ego = make_plane([0.0, 0.0, 6000.0], [250.0, 0.0, 0.0])
+        enm = make_plane([3000.0 * np.cos(angle_4deg), 3000.0 * np.sin(angle_4deg), 6150.0], [240.0, 0.0, 0.0])
+        ego.enemies = [enm]
+        fake_env = SimpleNamespace(
+            agents={"A0100": ego},
+            config=SimpleNamespace(altitude_limit=2500.0, AltitudeReward_safe_altitude=4.0, PostureReward_target_dist=3.0),
+        )
+        pure_near = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.PURE_PURSUIT)
+        assert np.isclose(pure_near[1], angle_4deg, atol=1e-4)
+        assert np.isclose(pure_near[0], 0.15, atol=1e-4)
+
+        # 3. 12 动作正交区分度：中近距横穿态势下，爬升/高悠悠、俯冲/低悠悠及三种追击两两不坍缩。
+        enm_cross = make_plane([1800.0, 1400.0, 6200.0], [-80.0, 230.0, 15.0])
+        ego.enemies = [enm_cross]
+        pure_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.PURE_PURSUIT)
+        lead_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.LEAD_PURSUIT)
+        lag_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.LAG_PURSUIT)
+        climb_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.CLIMB_POSITION)
+        dive_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.DIVE_ACCELERATE)
+        high_yoyo_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.HIGH_YOYO)
+        low_yoyo_d = translator._tactical_action_to_delta_control(fake_env, "A0100", translator.LOW_YOYO)
+
+        assert lead_d[1] > pure_d[1] > lag_d[1]
+        assert not np.allclose(dive_d, low_yoyo_d)
+        assert low_yoyo_d[1] > dive_d[1] + np.deg2rad(15.0)
+        assert not np.allclose(climb_d, high_yoyo_d)
+        assert climb_d[2] > 0.0 > high_yoyo_d[2]
+
+    def test_tactical_full_envelope_safety_overrides(self):
+        translator = TacticalActionTranslator()
+
+        def eval_safety(alt_m, vel_mps, u_mps, action_id):
+            props = {
+                c.position_h_sl_m: float(alt_m),
+                c.velocities_u_mps: float(u_mps),
+                c.attitude_heading_true_rad: 0.0,
+            }
+            ego = SimpleNamespace(
+                enemies=[],
+                get_position=lambda: np.array([0.0, 0.0, alt_m], dtype=np.float32),
+                get_velocity=lambda: np.asarray(vel_mps, dtype=np.float32),
+                get_property_value=lambda prop: props[prop],
+            )
+            enm_props = {
+                c.position_h_sl_m: 3000.0,
+                c.velocities_u_mps: 240.0,
+                c.attitude_heading_true_rad: 0.0,
+            }
+            enm = SimpleNamespace(
+                get_position=lambda: np.array([4000.0, 2000.0, 3000.0], dtype=np.float32),
+                get_velocity=lambda: np.array([240.0, 0.0, 0.0], dtype=np.float32),
+                get_property_value=lambda prop: enm_props[prop],
+            )
+            ego.enemies = [enm]
+            fake_env = SimpleNamespace(
+                agents={"A0100": ego},
+                config=SimpleNamespace(
+                    altitude_limit=2500.0,
+                    AltitudeReward_safe_altitude=4.0,
+                    PostureReward_target_dist=3.0,
+                ),
+            )
+            return translator._tactical_action_to_delta_control(fake_env, "A0100", action_id)
+
+        # 低空危险区（2800m <= 3200m）：即使选平飞左急转（原 delta_altitude == 0），也必须强制拉起并收窄转弯角。
+        low_turn = eval_safety(2800.0, [240.0, 0.0, -10.0], 240.0, translator.DEFENSIVE_TURN_LEFT)
+        assert low_turn[0] >= 0.18 - 1e-6
+        assert np.isclose(low_turn[1], -np.pi / 4, atol=1e-5)
+
+        # 低空警戒区（3600m <= 3800m）：俯冲动作被钳制不低于 0。
+        caution_dive = eval_safety(3600.0, [240.0, 0.0, -5.0], 240.0, translator.DIVE_ACCELERATE)
+        assert caution_dive[0] >= 0.0
+
+        # 高空升限区（12000m >= 11500m）：爬升动作被封顶 <= 0。
+        high_climb = eval_safety(12000.0, [220.0, 0.0, 10.0], 220.0, translator.CLIMB_POSITION)
+        assert high_climb[0] <= 0.0
+
+        # 低速防失速（u=140 m/s <= 155 m/s）：平飞减速被覆盖为强制补油加速。
+        slow_decel = eval_safety(6000.0, [140.0, 0.0, 0.0], 140.0, translator.LEVEL_DECELERATE)
+        assert slow_decel[2] >= 0.08 - 1e-6
 
     def test_shoot_missile_respects_launch_window(self):
         env = SingleCombatEnv("1v1/ShootMissile/Selfplay")

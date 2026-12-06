@@ -397,7 +397,9 @@ class HierarchicalSingleCombatTask(SingleCombatTask):
         return super().reset(env)
 
 
-class TacticalHierarchicalSingleCombatTask(HierarchicalSingleCombatTask):
+class TacticalActionTranslator:
+    """无状态战术机动几何解算与全包线安全兜底转换器，供训练任务与离线评估共用。"""
+
     PURE_PURSUIT = 0
     LEAD_PURSUIT = 1
     LAG_PURSUIT = 2
@@ -411,8 +413,9 @@ class TacticalHierarchicalSingleCombatTask(HierarchicalSingleCombatTask):
     HIGH_YOYO = 10
     LOW_YOYO = 11
 
-    def load_action_space(self):
-        self.action_space = spaces.Discrete(12)
+    def _get_tactical_config(self, env):
+        config = getattr(self, "config", None)
+        return config if config is not None else getattr(env, "config", None)
 
     def _safe_unit_vector(self, vector, fallback=None):
         vector = np.asarray(vector, dtype=np.float32)
@@ -438,6 +441,7 @@ class TacticalHierarchicalSingleCombatTask(HierarchicalSingleCombatTask):
         return np.array([np.cos(heading), np.sin(heading)], dtype=np.float32)
 
     def _rotate_vector(self, vector, angle):
+        """在 NEU [North, East] 水平坐标系下旋转向量：angle > 0 为顺时针右转，angle < 0 为逆时针左转。"""
         cos_angle = np.cos(angle)
         sin_angle = np.sin(angle)
         return np.array([
@@ -450,167 +454,272 @@ class TacticalHierarchicalSingleCombatTask(HierarchicalSingleCombatTask):
         enm = ego.enemies[0]
         ego_pos = np.asarray(ego.get_position(), dtype=np.float32)
         ego_vel = np.asarray(ego.get_velocity(), dtype=np.float32)
+        ego_alt = float(ego.get_property_value(c.position_h_sl_m))
+        ego_u = float(ego.get_property_value(c.velocities_u_mps))
+
         radar_track = _get_enemy_radar_track(env, agent_id)
         if radar_track is not None:
             enm_pos = np.asarray(radar_track[:3], dtype=np.float32)
+            enm_alt = float(radar_track[3])
             enm_vel = np.array([radar_track[4], radar_track[5], -radar_track[6]], dtype=np.float32)
+            enm_u = float(radar_track[7])
         else:
             enm_pos = np.asarray(enm.get_position(), dtype=np.float32)
+            enm_alt = float(enm.get_property_value(c.position_h_sl_m))
             enm_vel = np.asarray(enm.get_velocity(), dtype=np.float32)
+            enm_u = float(enm.get_property_value(c.velocities_u_mps))
 
+        ego_heading_xy = self._ego_heading_vector(env, agent_id)
         relative = enm_pos - ego_pos
         relative_xy = relative[:2]
-        distance_xy = np.linalg.norm(relative_xy)
+        distance_xy = float(np.linalg.norm(relative_xy))
         if distance_xy < 1e-6:
-            relative_xy = self._ego_heading_vector(env, agent_id)
+            relative_xy = ego_heading_xy.copy()
             distance_xy = 0.0
 
         return {
             "ego": ego,
             "enm": enm,
+            "ego_pos": ego_pos,
+            "enm_pos": enm_pos,
+            "ego_vel": ego_vel,
+            "enm_vel": enm_vel,
             "ego_vel_xy": ego_vel[:2],
             "enm_vel_xy": enm_vel[:2],
+            "ego_alt": ego_alt,
+            "enm_alt": enm_alt,
+            "delta_alt": enm_alt - ego_alt,
+            "ego_u": ego_u,
+            "enm_u": enm_u,
+            "delta_u": enm_u - ego_u,
             "relative_xy": relative_xy.astype(np.float32),
-            "distance_xy": float(distance_xy),
-            "ego_heading_xy": self._ego_heading_vector(env, agent_id),
+            "distance_xy": distance_xy,
+            "ego_heading_xy": ego_heading_xy,
             "enm_heading_xy": self._safe_unit_vector(enm_vel[:2], fallback=relative_xy),
         }
 
-    def _heading_error_to_vector(self, env, agent_id, target_xy):
+    def _heading_error_to_vector(self, env, agent_id, target_xy, max_heading=np.pi / 2):
+        """解算当前水平速度方向到目标向量的连续航向误差（右转为正，左转为负），按 max_heading 连续限幅。"""
+        if max_heading <= 0.0:
+            return 0.0
         target_xy = np.asarray(target_xy, dtype=np.float32)
-
         if np.linalg.norm(target_xy) < 1e-6:
             return 0.0
 
         ego_xy = self._ego_heading_vector(env, agent_id)
         target_xy = self._safe_unit_vector(target_xy, fallback=ego_xy)
         dot = np.clip(np.dot(ego_xy, target_xy), -1.0, 1.0)
-        # 二维向量叉积只需要 z 分量，用来判断目标在当前速度方向的左/右侧。
+        # NEU 下 x=North, y=East：cross_z > 0 表示目标在当前航向顺时针右侧（对应正 delta_heading）。
         cross_z = ego_xy[0] * target_xy[1] - ego_xy[1] * target_xy[0]
         heading_error = np.arctan2(cross_z, dot)
-        return np.clip(heading_error, -np.pi / 6, np.pi / 6)
+        return float(np.clip(heading_error, -max_heading, max_heading))
 
-    def _quantize_heading_error(self, heading_error):
-        # 航向指令量化回原分层任务的 5 个档位，减少低层控制器的输入分布偏移。
-        index = np.argmin(np.abs(self.norm_delta_heading - heading_error))
-        return float(self.norm_delta_heading[index])
+    def _altitude_track(self, delta_alt_m, max_step):
+        return float(np.clip(delta_alt_m / 1000.0, -max_step, max_step))
 
-    def _altitude_step_to_enemy(self, env, agent_id):
-        ego = env.agents[agent_id]
-        enm = ego.enemies[0]
-        radar_track = _get_enemy_radar_track(env, agent_id)
-        enm_alt = float(radar_track[3]) if radar_track is not None else enm.get_property_value(c.position_h_sl_m)
-        delta_altitude = enm_alt - ego.get_property_value(c.position_h_sl_m)
-        if delta_altitude > 250:
-            return 0.1
-        if delta_altitude < -250:
-            return -0.1
-        return 0.0
+    def _pursue_velocity_delta(self, distance_xy, delta_u_mps):
+        if distance_xy > 2500.0:
+            return 0.08
+        closure_bias = 0.02 * (distance_xy - 1200.0) / 1300.0
+        return float(np.clip(delta_u_mps / 340.0 + closure_bias, -0.06, 0.08))
 
-    def _lead_target_vector(self, geometry):
-        # 提前量追击：按敌机短时速度外推目标点，鼓励抢占敌机前方。
-        ego_speed = np.linalg.norm(geometry["ego_vel_xy"])
-        lead_time = np.clip(geometry["distance_xy"] / (ego_speed + 1e-6), 1.0, 3.0)
+    def _compute_lead_time(self, geometry):
+        rel_xy = geometry["relative_xy"]
+        dist_xy = geometry["distance_xy"]
+        if dist_xy < 1e-6:
+            return 0.4
+        ego_vel_xy = geometry["ego_vel_xy"]
+        enm_vel_xy = geometry["enm_vel_xy"]
+        ego_speed = float(np.linalg.norm(ego_vel_xy))
+        rel_vel_xy = enm_vel_xy - ego_vel_xy
+        radial_closing = -float(np.dot(rel_xy, rel_vel_xy)) / (dist_xy + 1e-6)
+        v_close = max(radial_closing, 0.5 * ego_speed, 80.0)
+        lead_time = float(np.clip(dist_xy / v_close, 0.4, 3.5))
+
+        # 防止敌机高速迎头时线性外推点越过本机位置导致机头反向掉头。
+        rel_unit = self._safe_unit_vector(rel_xy, fallback=geometry["ego_heading_xy"])
+        enm_toward_ego = max(0.0, -float(np.dot(rel_unit, enm_vel_xy)))
+        if enm_toward_ego > 1e-6:
+            lead_time = min(lead_time, 0.8 * dist_xy / enm_toward_ego)
+        return float(lead_time)
+
+    def _lead_target_vector(self, geometry, lead_time=None):
+        # 提前量追击：基于闭合速度外推截获点，切入敌机转弯内圈。
+        if lead_time is None:
+            lead_time = self._compute_lead_time(geometry)
         return geometry["relative_xy"] + geometry["enm_vel_xy"] * lead_time
 
     def _lag_target_vector(self, geometry):
-        # 滞后追击：瞄准敌机后方一点，减少过冲并更容易进入尾随位置。
-        lag_distance = np.clip(geometry["distance_xy"] * 0.35, 300.0, 900.0)
-        return geometry["relative_xy"] - geometry["enm_heading_xy"] * lag_distance
+        # 滞后追击：瞄准敌尾后方控制点；对头高进入角时向冷侧偏置，避免纯直线对冲或极近距越过本机。
+        rel_xy = geometry["relative_xy"]
+        dist_xy = geometry["distance_xy"]
+        enm_heading_xy = geometry["enm_heading_xy"]
+        ego_heading_xy = geometry["ego_heading_xy"]
+        lag_distance = min(float(np.clip(0.30 * dist_xy, 250.0, 1000.0)), 0.75 * dist_xy)
+        target_lag = rel_xy - enm_heading_xy * lag_distance
 
-    def _blend_with_enemy_vector(self, geometry, enemy_weight=0.7):
-        enemy_vector = self._safe_unit_vector(geometry["relative_xy"], fallback=geometry["ego_heading_xy"])
-        ego_vector = geometry["ego_heading_xy"]
-        return enemy_vector * enemy_weight + ego_vector * (1.0 - enemy_weight)
+        rel_unit = self._safe_unit_vector(rel_xy, fallback=ego_heading_xy)
+        headon_alignment = -float(np.dot(rel_unit, enm_heading_xy))
+        if headon_alignment > 0.7 and lag_distance > 1e-6:
+            alpha_headon = (headon_alignment - 0.7) / 0.3
+            left_normal = self._rotate_vector(enm_heading_xy, -np.pi / 2)
+            right_normal = self._rotate_vector(enm_heading_xy, np.pi / 2)
+            cold_normal = (
+                left_normal
+                if np.dot(ego_heading_xy, left_normal) >= np.dot(ego_heading_xy, right_normal)
+                else right_normal
+            )
+            target_lag = target_lag + cold_normal * (alpha_headon * 0.35 * lag_distance)
+        return target_lag
 
-    def _apply_tactical_safety(self, env, agent_id, action_id, delta_altitude, delta_velocity, distance_xy):
-        ego = env.agents[agent_id]
-        altitude = ego.get_property_value(c.position_h_sl_m)
-        altitude_limit = getattr(self.config, "altitude_limit", 2500)
+    def _apply_tactical_safety(
+        self, env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
+    ):
+        config = self._get_tactical_config(env)
+        altitude = geometry["ego_alt"]
+        ego_vz = float(geometry["ego_vel"][2])
+        ego_u = geometry["ego_u"]
+        delta_u = geometry["delta_u"]
+        distance_xy = geometry["distance_xy"]
 
-        # 接近低高度终止线时禁止继续俯冲，极低时主动给爬升指令。
-        if delta_altitude < 0.0 and altitude <= altitude_limit + 1000:
-            delta_altitude = 0.1 if altitude <= altitude_limit + 500 else 0.0
+        altitude_limit = float(getattr(config, "altitude_limit", 2500.0))
+        safe_alt_m = float(getattr(config, "AltitudeReward_safe_altitude", 4.0)) * 1000.0
+        critical_altitude = altitude_limit + 700.0
+        caution_altitude = max(altitude_limit + 1300.0, safe_alt_m - 200.0)
 
-        # 距离过近时，追击类动作不再强制加速，避免贴近后姿态奖励恶化。
-        close_distance = min(getattr(self.config, "PostureReward_target_dist", 3.0) * 1000 * 0.35, 1200.0)
-        if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT) and distance_xy < close_distance:
-            delta_velocity = 0.0
+        # 1. 低空两级防撞地兜底：危险区对含平飞急转在内的全部动作强制拉起并限制极端滚转角。
+        if altitude <= critical_altitude:
+            delta_altitude = max(delta_altitude, 0.18)
+            delta_heading = float(np.clip(delta_heading, -np.pi / 4, np.pi / 4))
+        elif altitude <= caution_altitude:
+            delta_altitude = max(delta_altitude, 0.0)
+            if ego_vz < -15.0:
+                delta_altitude = max(delta_altitude, 0.08)
 
-        return delta_altitude, delta_velocity
+        # 2. 高空升限封顶：防止稀薄大气持续爬升引发失速或极端状态。
+        if altitude >= 12500.0:
+            delta_altitude = min(delta_altitude, -0.10)
+        elif altitude >= 11500.0:
+            delta_altitude = min(delta_altitude, 0.0)
+
+        # 3. 低速防失速补油：空速过低时禁止减速并主动加推力，非低空救命区限制大仰角爬升。
+        if ego_u <= 155.0:
+            delta_velocity = max(delta_velocity, 0.08)
+            if altitude > critical_altitude:
+                delta_altitude = min(delta_altitude, 0.05)
+
+        # 4. 近距离防冲前控速：贴近敌机后追击动作不再盲目加速。
+        target_dist_km = float(getattr(config, "PostureReward_target_dist", 3.0))
+        close_distance = min(target_dist_km * 1000.0 * 0.35, 1050.0)
+        if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT) and distance_xy < close_distance and ego_u > 155.0:
+            match_dv = float(np.clip(delta_u / 340.0, -0.06, 0.0))
+            delta_velocity = min(delta_velocity, match_dv)
+
+        return float(delta_altitude), float(delta_heading), float(delta_velocity)
 
     def _tactical_action_to_delta_control(self, env, agent_id, action_id):
         geometry = self._combat_geometry(env, agent_id)
         relative_xy = geometry["relative_xy"]
         ego_heading_xy = geometry["ego_heading_xy"]
         distance_xy = geometry["distance_xy"]
+        delta_alt = geometry["delta_alt"]
+        delta_u = geometry["delta_u"]
 
         delta_altitude = 0.0
         delta_velocity = 0.0
+        max_heading = np.pi / 2
 
         if action_id == self.PURE_PURSUIT:
-            # 纯追击：直接指向敌机当前位置。
+            # 纯追击：视线直接跟踪，连续高度与距离自适应速度控制。
             target_xy = relative_xy
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = 0.05
+            max_heading = np.pi / 4
+            delta_altitude = self._altitude_track(delta_alt, 0.18)
+            delta_velocity = self._pursue_velocity_delta(distance_xy, delta_u)
         elif action_id == self.LEAD_PURSUIT:
-            # 提前量追击：瞄准敌机短时预测位置。
-            target_xy = self._lead_target_vector(geometry)
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = 0.05 if distance_xy > 2000.0 else 0.0
+            # 提前量截击：按闭合速度外推截获点，切入敌机转弯内圈。
+            lead_time = self._compute_lead_time(geometry)
+            target_xy = self._lead_target_vector(geometry, lead_time=lead_time)
+            max_heading = np.pi / 3
+            delta_altitude = self._altitude_track(delta_alt + float(geometry["enm_vel"][2]) * lead_time, 0.20)
+            delta_velocity = 0.08 if distance_xy > 1500.0 else self._pursue_velocity_delta(distance_xy, delta_u)
         elif action_id == self.LAG_PURSUIT:
-            # 滞后追击：瞄准敌机后方，适合距离较近时尾随占位。
+            # 滞后占位：瞄准敌尾后上方冷侧控制点并控速防止过冲。
             target_xy = self._lag_target_vector(geometry)
-            delta_altitude = self._altitude_step_to_enemy(env, agent_id)
-            delta_velocity = -0.05 if distance_xy < 1500.0 else 0.0
+            max_heading = 5.0 * np.pi / 18.0
+            delta_altitude = self._altitude_track(delta_alt + 120.0, 0.16)
+            delta_velocity = -0.06 if distance_xy < 2000.0 else float(np.clip(delta_u / 340.0, -0.05, 0.04))
         elif action_id == self.DISENGAGE:
-            # 脱离：背离敌机并加速拉开空间。
+            # 脱离拉开：最大转率背离敌机置尾，微降高度减阻并加速拉开空间。
             target_xy = -relative_xy
-            delta_velocity = 0.05
+            max_heading = np.pi / 2
+            delta_altitude = -0.05
+            delta_velocity = 0.10
         elif action_id == self.CLIMB_POSITION:
-            # 爬升占位：向敌机方向保持压力，同时换取高度优势。
+            # 卸荷爬升占位：限制小坡度减小诱导阻力，高效换取高度势能。
             target_xy = relative_xy
-            delta_altitude = 0.1
+            max_heading = 5.0 * np.pi / 36.0
+            delta_altitude = 0.22
+            delta_velocity = 0.04
         elif action_id == self.DIVE_ACCELERATE:
-            # 俯冲加速：向敌机方向压低高度并恢复能量。
+            # 卸荷俯冲蓄能：限制小坡度卸除过载，低速失能时快速恢复速度。
             target_xy = relative_xy
-            delta_altitude = -0.1
-            delta_velocity = 0.05
+            max_heading = 5.0 * np.pi / 36.0
+            delta_altitude = -0.22
+            delta_velocity = 0.12
         elif action_id == self.LEVEL_ACCELERATE:
-            # 平飞加速：保持当前航向恢复速度。
+            # 平飞直线加速：零转角最小阻力平飞冲刺。
             target_xy = ego_heading_xy
-            delta_velocity = 0.05
+            max_heading = 0.0
+            delta_altitude = 0.0
+            delta_velocity = 0.10
         elif action_id == self.LEVEL_DECELERATE:
-            # 平飞减速：保持当前航向并降低速度，缓解近距离过冲。
+            # 平飞减速控距：保持当前航迹收油减速。
             target_xy = ego_heading_xy
-            delta_velocity = -0.05
+            max_heading = 0.0
+            delta_altitude = 0.0
+            delta_velocity = -0.08
         elif action_id == self.DEFENSIVE_TURN_LEFT:
-            # 左防御转弯：基于本机当前航向左转，而不是围绕敌机相对位置旋转。
-            target_xy = self._rotate_vector(ego_heading_xy, np.pi / 2)
-        elif action_id == self.DEFENSIVE_TURN_RIGHT:
-            # 右防御转弯：基于本机当前航向右转。
+            # 左防御急转：NEU 下逆时针左转 90° (-pi/2)，补油维持大过载盘旋速度。
             target_xy = self._rotate_vector(ego_heading_xy, -np.pi / 2)
+            max_heading = np.pi / 2
+            delta_altitude = 0.0
+            delta_velocity = 0.06
+        elif action_id == self.DEFENSIVE_TURN_RIGHT:
+            # 右防御急转：NEU 下顺时针右转 90° (+pi/2)，补油维持大过载盘旋速度。
+            target_xy = self._rotate_vector(ego_heading_xy, np.pi / 2)
+            max_heading = np.pi / 2
+            delta_altitude = 0.0
+            delta_velocity = 0.06
         elif action_id == self.HIGH_YOYO:
-            # 高悠悠：朝敌机方向偏转、爬升、减速，换取高度和角度优势。
-            target_xy = self._blend_with_enemy_vector(geometry, enemy_weight=0.7)
-            delta_altitude = 0.1
-            delta_velocity = -0.05
+            # 高悠悠：带坡度向滞后点拉起并减速，将过剩接近率转化为高度与角度优势。
+            target_xy = self._lag_target_vector(geometry)
+            max_heading = 11.0 * np.pi / 36.0
+            delta_altitude = 0.16
+            delta_velocity = -0.06
         elif action_id == self.LOW_YOYO:
-            # 低悠悠：朝敌机方向偏转、俯冲、加速，先换速度再转入进攻。
-            target_xy = self._blend_with_enemy_vector(geometry, enemy_weight=0.7)
-            delta_altitude = -0.1
-            delta_velocity = 0.05
+            # 低悠悠：带大坡度向提前点俯冲加速，用势能换动能切入敌机转弯内圈。
+            target_xy = self._lead_target_vector(geometry)
+            max_heading = 13.0 * np.pi / 36.0
+            delta_altitude = -0.16
+            delta_velocity = 0.09
         else:
             raise ValueError(f"Unknown tactical action id: {action_id}")
 
-        delta_altitude, delta_velocity = self._apply_tactical_safety(
-            env, agent_id, action_id, delta_altitude, delta_velocity, distance_xy
+        delta_heading = self._heading_error_to_vector(env, agent_id, target_xy, max_heading=max_heading)
+        delta_altitude, delta_heading, delta_velocity = self._apply_tactical_safety(
+            env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
         )
-        delta_heading = self._quantize_heading_error(self._heading_error_to_vector(env, agent_id, target_xy))
         return np.array([delta_altitude, delta_heading, delta_velocity], dtype=np.float32)
+
+
+class TacticalHierarchicalSingleCombatTask(TacticalActionTranslator, HierarchicalSingleCombatTask):
+    def load_action_space(self):
+        self.action_space = spaces.Discrete(12)
 
     def normalize_action(self, env, agent_id, action):
         """将战术动作编号转换为低层飞控动作。"""
+        if self.use_baseline and agent_id in env.enm_ids:
+            return self.baseline_agent.get_action(env.agents[agent_id])
         action_id = int(np.asarray(action).reshape(-1)[0])
         delta_control = self._tactical_action_to_delta_control(env, agent_id, action_id)
         return self._run_lowlevel_policy(env, agent_id, delta_control)
