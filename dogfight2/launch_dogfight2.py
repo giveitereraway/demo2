@@ -1,5 +1,8 @@
 #!/usr/bin/env python
-"""从 demo2 启动带稳镜头的 Dogfight 2。"""
+"""
+从 demo2 启动带稳镜头的 Dogfight 2。
+在仓库根目录运行 python dogfight2/launch_dogfight2.py
+"""
 
 import argparse
 import os

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from experiments import replay_acmi_dogfight as player
+from dogfight2 import replay_acmi_dogfight as player
 
 
 ACMI_HEADER = "FileType=text/acmi/tacview\nFileVersion=2.1\n0,ReferenceTime=2020-04-01T00:00:00Z\n"

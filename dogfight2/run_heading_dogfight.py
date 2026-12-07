@@ -24,8 +24,8 @@ import torch
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from dogfight2.dogfight_client import SOCKET_TIMEOUT_SEC, DogfightClient, Pose, dogfight_quaternion
 from experiments import evaluate_lowlevel_controller as heading
-from experiments.dogfight_client import SOCKET_TIMEOUT_SEC, DogfightClient, Pose, dogfight_quaternion
 
 
 STAGE_LABELS = {

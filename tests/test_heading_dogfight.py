@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pytest
 
-from experiments.run_heading_dogfight import DogfightClient, Pose, dogfight_quaternion
+from dogfight2.run_heading_dogfight import DogfightClient, Pose, dogfight_quaternion
 
 
 @pytest.mark.parametrize(("rpy_deg", "axis", "expected"), [

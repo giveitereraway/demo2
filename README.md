@@ -88,7 +88,7 @@ This will generate a `*.acmi` file. We can use [**TacView**](https://www.tacview
 
 ```shell
 conda activate jsbsim
-python experiments/replay_acmi_dogfight.py "hierarchy1_follow_hierarchy2.txt.acmi"
+python dogfight2/replay_acmi_dogfight.py "hierarchy1_follow_hierarchy2.txt.acmi"
 ```
 
 默认原速播放一遍。可加 `--speed 2` 以两倍速播放，或加 `--speed 0.5` 慢放。连接失败时，将 `--host` 和 `--port` 分别设为游戏窗口左上角显示的 IP 和端口。
@@ -100,7 +100,7 @@ python experiments/replay_acmi_dogfight.py "hierarchy1_follow_hierarchy2.txt.acm
 需要稳定的后方和侧方镜头时，在 `.env` 中把 `DOGFIGHT2_DIR` 设为发行包目录，再用以下命令启动游戏。
 
 ```shell
-python experiments/launch_dogfight2.py
+python dogfight2/launch_dogfight2.py
 ```
 
 进入 `Network mode` 并照常运行 ACMI 回放。小键盘 `1` 切换所跟随的飞机，`2` 从后方跟拍，`4` 和 `6` 从两侧跟拍。这三个镜头按所选飞机的水平航向定位，保持固定距离和水平地平线。小键盘 `7` 仍可用于战术视角。
