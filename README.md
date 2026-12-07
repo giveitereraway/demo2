@@ -97,6 +97,14 @@ python experiments/replay_acmi_dogfight.py "hierarchy1_follow_hierarchy2.txt.acm
 
 双机回放会在画面中给两架飞机显示随位置移动的标签，示例中的红方为 `[RED] A0100`，蓝方为 `[BLUE] B0100`。要同时看到两枚标签，需要让两架飞机都进入镜头。
 
+需要稳定的后方和侧方镜头时，在 `.env` 中把 `DOGFIGHT2_DIR` 设为发行包目录，再用以下命令启动游戏。
+
+```shell
+python experiments/launch_dogfight2.py
+```
+
+进入 `Network mode` 并照常运行 ACMI 回放。小键盘 `1` 切换所跟随的飞机，`2` 从后方跟拍，`4` 和 `6` 从两侧跟拍。这三个镜头按所选飞机的水平航向定位，保持固定距离和水平地平线。小键盘 `7` 仍可用于战术视角。
+
 ### Real-time Telemetry Rendering during Training
 
 We have added support for real-time telemetry rendering using **Tacview Advanced**. This feature allows you to visualize the training process dynamically, providing a clearer understanding of the simulation data and agent behaviors.

@@ -54,7 +54,7 @@ def test_replay_sends_both_poses_and_labels_before_updating_scene(tmp_path, monk
     path.write_text(
         ACMI_HEADER + "#0\nA0100,T=120|60|6000|0|0|0,Color=Red\n"
         "B0100,T=120|60.01|6000|0|0|180,Color=Blue\n"
-        "#0.16\nA0100,T=120|60|6020|0|0|0\nB0100,T=120|60.01|6100|0|0|180\n",
+        "#0.10\nA0100,T=120|60|6020|0|0|0\nB0100,T=120|60.01|6100|0|0|180\n",
         encoding="utf-8",
     )
     now = 0.0
@@ -88,9 +88,9 @@ def test_replay_sends_both_poses_and_labels_before_updating_scene(tmp_path, monk
 
     monkeypatch.setattr(player.time, "perf_counter", lambda: now)
     monkeypatch.setattr(player.time, "sleep", sleep)
-    player.replay(Client(), player.load_tracks(path), speed=2.0)
+    player.replay(Client(), player.load_tracks(path), speed=3.0)
 
-    assert now == pytest.approx(0.08)
+    assert now == pytest.approx(1 / 30)
     assert sent == [
         ("ally_2", 6000), ("ennemy_1", 6000),
         ("SET_CLIENT_UPDATE_MODE", {"flag": True}),

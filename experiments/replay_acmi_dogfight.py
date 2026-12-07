@@ -2,7 +2,7 @@
 """
 用 Dogfight 2 的 Network mode 回放本项目导出的单机或双机 ACMI 轨迹。
 在仓库根目录运行以下命令。
-python experiments/replay_acmi_dogfight.py "hierarchy1_follow_hierarchy2.txt.acmi"
+python experiments/replay_acmi_dogfight.py "hierarchy2_follow_hierarchy1.txt.acmi"
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ if __package__ in {None, ""}:
 from experiments.dogfight_client import SOCKET_TIMEOUT_SEC, DogfightClient, Pose, dogfight_quaternion
 
 
-RENDER_HZ = 25
+RENDER_HZ = 60
 LABEL_COLORS = {
     "red": (1.0, 0.32, 0.28, 1.0),
     "blue": (0.35, 0.74, 1.0, 1.0),
