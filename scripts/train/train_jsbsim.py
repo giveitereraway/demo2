@@ -49,13 +49,23 @@ from envs.env_wrappers import SubprocVecEnv, DummyVecEnv, ShareSubprocVecEnv, Sh
 from runner.tacview import Tacview
 
 HEADING_EVAL_NOISE_LEVEL = 2
+MIX_PFSP_SUPPORTED_TASKS = frozenset({
+    "singlecombat",
+    "hierarchical_singlecombat",
+    "tactical_hierarchical_singlecombat",
+})
 
 
-def _get_scenario_task_name(scenario_name: str):
+def _get_scenario_config(scenario_name: str):
     config_path = os.path.join(get_root_dir(), "configs", f"{scenario_name}.yaml")
     if not os.path.isfile(config_path):
         return None
-    return getattr(parse_config(scenario_name), "task", None)
+    return parse_config(scenario_name)
+
+
+def _get_scenario_task_name(scenario_name: str):
+    scenario_cfg = _get_scenario_config(scenario_name)
+    return getattr(scenario_cfg, "task", None) if scenario_cfg is not None else None
 
 
 def make_train_env(all_args):
@@ -192,7 +202,24 @@ def parse_args(args, parser):
     group.add_argument("--lowlevel-actor-path", type=str, default=None,
                        help="分层 SingleCombat 场景使用的低层 Heading 控制器 .pt 权重路径；默认使用 envs/JSBSim/model/actor_heading.pt")
     all_args = parser.parse_known_args(args)[0]
-    scenario_task = _get_scenario_task_name(all_args.scenario_name) if all_args.env_name == "SingleCombat" else None
+    scenario_cfg = _get_scenario_config(all_args.scenario_name) if all_args.env_name == "SingleCombat" else None
+    scenario_task = getattr(scenario_cfg, "task", None) if scenario_cfg is not None else None
+    if all_args.selfplay_algorithm == "mix_pfsp":
+        if (
+            not all_args.use_selfplay
+            or all_args.env_name != "SingleCombat"
+            or all_args.algorithm_name != "ppo"
+            or scenario_task not in MIX_PFSP_SUPPORTED_TASKS
+            or getattr(scenario_cfg, "use_baseline", False)
+        ):
+            parser.error(
+                "mix_pfsp 仅支持 SingleCombat / PPO 的无武器 1v1 自博弈场景"
+                "（Selfplay、HierarchySelfplay、TacticalHierarchySelfplay）"
+            )
+        if not 1 <= all_args.n_choose_opponents <= all_args.n_rollout_threads:
+            parser.error("Mix-PFSP 对手数须在 1 到训练环境数之间")
+        if min(all_args.eval_interval, all_args.save_interval) < 1:
+            parser.error("Mix-PFSP 调度间隔和保存间隔须为正数")
     is_hierarchical_singlecombat = scenario_task in HIERARCHICAL_SINGLECOMBAT_TASKS
     if all_args.lowlevel_actor_path is not None:
         if not is_hierarchical_singlecombat:

@@ -1,6 +1,7 @@
 import torch
 import logging
 import json
+import shutil
 from pathlib import Path
 import numpy as np
 from typing import List
@@ -46,6 +47,22 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         # [Selfplay] allocate memory for opponent policy/data in training
         from algorithms.utils.selfplay import get_algorithm
         self.selfplay_algo = get_algorithm(self.all_args.selfplay_algorithm)
+        self.mix_pfsp = self.all_args.selfplay_algorithm == "mix_pfsp"
+        if self.mix_pfsp:
+            args = self.all_args
+            self.selfplay_algo = self.selfplay_algo(args.seed)
+            self.mix_version = 0
+            self.mix_next_id = 0
+            self.mix_eval_rng = np.random.default_rng(args.seed + 1)
+            from envs.JSBSim.utils.utils import parse_config
+            from envs.JSBSim.envs.singlecombat_env import SELFPLAY_SCORE_PRIOR_STEPS
+            scene = parse_config(args.scenario_name)
+            self.mix_protocol = {
+                "scenario": str(args.scenario_name),
+                "use_artillery": bool(getattr(scene, "use_artillery", False)),
+                "score_version": 2,
+                "prior_steps": float(SELFPLAY_SCORE_PRIOR_STEPS),
+            }
 
         assert self.num_opponents <= self.n_rollout_threads, \
             "Number of different opponents({}) must less than or equal to number of training threads({})!" \
@@ -66,9 +83,15 @@ class SelfplayJSBSimRunner(JSBSimRunner):
                         .format(self.all_args.selfplay_algorithm, self.num_opponents))
 
         if self.model_dir is not None:
-            self.restore()
+            if not self.mix_pfsp or not self.restore_mix_state():
+                self.restore()
 
     def warmup(self):
+        if getattr(self, "mix_pfsp", False):
+            if not self.policy_pool:
+                self.save(-1)
+            self.reset_opponent()
+            return
         # reset env
         obs = self.envs.reset()
         # [Selfplay] divide ego/opponent of initial obs
@@ -134,22 +157,31 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         logging.info("\nStart evaluation...")
         self.policy.prep_rollout()
         total_episodes = 0
+        mix_pfsp = getattr(self, "mix_pfsp", False)
 
         # [Selfplay] Choose opponent policy for evaluation
-        eval_choose_opponents = [self.selfplay_algo.choose(self.policy_pool) for _ in range(self.num_opponents)]
+        if mix_pfsp:
+            eval_choose_opponents = self.selfplay_algo.choose_eval_opponents(
+                self.policy_pool, self.num_opponents, self.mix_eval_rng
+            )
+        else:
+            eval_choose_opponents = [self.selfplay_algo.choose(self.policy_pool) for _ in range(self.num_opponents)]
         base_each_episodes, extra_episodes = divmod(self.eval_episodes, self.num_opponents)
         logging.info(f" Choose opponents {eval_choose_opponents} for evaluation")
 
         eval_average_episode_rewards = np.zeros(self.num_opponents, dtype=np.float32)
         opponent_average_episode_rewards = np.zeros(self.num_opponents, dtype=np.float32)
+        eval_average_scores = np.zeros(self.num_opponents, dtype=np.float64)
+        all_episode_scores = []
 
         # use for tacview's timestamp
         self.timestamp = 0
         for opponent_idx, policy_idx in enumerate(eval_choose_opponents):
             # 逐个对手精确收集对应局数，避免多线程异步结束时 np.split 报错或跨对手串账。
             target_episodes = base_each_episodes + (1 if opponent_idx < extra_episodes else 0)
+            load_kwargs = {"map_location": self.device, "weights_only": True} if mix_pfsp else {"weights_only": True}
             self.eval_opponent_policy.actor.load_state_dict(
-                torch.load(str(self.save_dir) + f'/actor_{policy_idx}.pt', weights_only=True)
+                torch.load(str(self.save_dir) + f'/actor_{policy_idx}.pt', **load_kwargs)
             )
             self.eval_opponent_policy.prep_rollout()
             logging.info(
@@ -169,6 +201,7 @@ class SelfplayJSBSimRunner(JSBSimRunner):
             opponent_cumulative_rewards = np.zeros_like(cumulative_rewards)
             opponent_ego_rewards = []
             opponent_enm_rewards = []
+            opponent_scores = []
             collected_episodes = 0
 
             while collected_episodes < target_episodes:
@@ -212,12 +245,17 @@ class SelfplayJSBSimRunner(JSBSimRunner):
 
                 if np.any(dones_env):
                     remaining = target_episodes - collected_episodes
-                    finished_ego = cumulative_rewards[dones_env == True][:remaining].copy()
-                    finished_enm = opponent_cumulative_rewards[dones_env == True][:remaining].copy()
+                    done_indices = np.flatnonzero(dones_env)[:remaining]
+                    finished_ego = cumulative_rewards[done_indices].copy()
+                    finished_enm = opponent_cumulative_rewards[done_indices].copy()
                     opponent_ego_rewards.append(finished_ego)
                     opponent_enm_rewards.append(finished_enm)
-                    collected_episodes += len(finished_ego)
-                    total_episodes += len(finished_ego)
+                    if mix_pfsp:
+                        batch_scores = [float(eval_infos[idx]["selfplay_result"]["score"]) for idx in done_indices]
+                        opponent_scores.extend(batch_scores)
+                        all_episode_scores.extend(batch_scores)
+                    collected_episodes += len(done_indices)
+                    total_episodes += len(done_indices)
                     cumulative_rewards[dones_env == True] = 0
                     opponent_cumulative_rewards[dones_env == True] = 0
 
@@ -238,6 +276,8 @@ class SelfplayJSBSimRunner(JSBSimRunner):
             enm_ep_rewards = np.concatenate(opponent_enm_rewards, axis=0).squeeze(-1).mean(axis=-1)
             eval_average_episode_rewards[opponent_idx] = float(ego_ep_rewards.mean())
             opponent_average_episode_rewards[opponent_idx] = float(enm_ep_rewards.mean())
+            if mix_pfsp:
+                eval_average_scores[opponent_idx] = float(np.mean(opponent_scores))
 
         # Update elo
         '''
@@ -261,18 +301,27 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         expected_score = 1 / (1 + 10 ** ((opponent_elo - ego_elo) / 400)) # 期望得分
 
         # 计算实际得分
-        actual_score = np.zeros_like(expected_score)
-        diff = eval_average_episode_rewards - opponent_average_episode_rewards
-        actual_score[diff > 100] = 1 # win
-        actual_score[abs(diff) < 100] = 0.5 # tie
-        actual_score[diff < -100] = 0 # lose
+        if mix_pfsp:
+            actual_score = eval_average_scores
+        else:
+            actual_score = np.zeros_like(expected_score)
+            diff = eval_average_episode_rewards - opponent_average_episode_rewards
+            actual_score[diff > 100] = 1 # win
+            actual_score[abs(diff) < 100] = 0.5 # tie
+            actual_score[diff < -100] = 0 # lose
 
         K = 32  # K 因子，决定 Elo 变化的幅度
-        update_opponent_elo = opponent_elo + K * (expected_score - actual_score) # 更新对手的 Elo
-        for i, key in enumerate(eval_choose_opponents):
-            self.policy_pool[key] = update_opponent_elo[i]
+        if mix_pfsp:
+            for key in dict.fromkeys(eval_choose_opponents):
+                mask = np.array([candidate == key for candidate in eval_choose_opponents], dtype=bool)
+                delta_elo = float((K * (expected_score[mask] - actual_score[mask])).mean())
+                self.policy_pool[key] = float(self.policy_pool[key]) + delta_elo
+        else:
+            update_opponent_elo = opponent_elo + K * (expected_score - actual_score) # 更新对手的 Elo
+            for i, key in enumerate(eval_choose_opponents):
+                self.policy_pool[key] = update_opponent_elo[i]
         update_ego_elo = ego_elo + K * (actual_score - expected_score) # 更新当前策略的 Elo
-        self.latest_elo = update_ego_elo.mean()
+        self.latest_elo = float(update_ego_elo.mean())
 
         # Logging
         eval_infos = {}
@@ -280,6 +329,9 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         eval_infos['eval_opponent_average_episode_rewards'] = opponent_average_episode_rewards.mean()
         eval_infos['eval_elo_gain'] = (K * (actual_score - expected_score)).mean()
         eval_infos['latest_elo'] = self.latest_elo
+        if mix_pfsp:
+            eval_infos["eval_selfplay_score"] = float(np.mean(all_episode_scores))
+            eval_infos["eval_episodes_completed"] = int(total_episodes)
         logging.info(f" eval ego elo: {ego_elo.mean()} | opponent average elo: {opponent_elo.mean()}\n"
                      f" ego average episode rewards: {eval_infos['eval_average_episode_rewards']}\n"
                      f" opponent average episode rewards: {eval_infos['eval_opponent_average_episode_rewards']}\n"
@@ -288,7 +340,8 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         logging.info("...End evaluation")
 
         # [Selfplay] Reset opponent for the following training
-        self.reset_opponent()
+        if not mix_pfsp:
+            self.reset_opponent()
         return float(eval_infos['eval_average_episode_rewards'])
 
     def update_eval_checkpoint(self, eval_reward, episode):
@@ -315,21 +368,99 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         self.convergence_recorded = True
         logging.info("记录首次收敛：训练轮次 %d，步数 %d", episode + 1, self.total_num_steps)
 
+    def record_mix_results(self, infos, dones):
+        """仅使用在线随机探索训练对局更新 Mix-PFSP 采样统计，与确定性评估解耦。"""
+        finished = np.all(dones.reshape(self.n_rollout_threads, -1), axis=1)
+        for opponent_id, env_indices in zip(self.training_opponent_ids, self.opponent_env_split):
+            for env_index in env_indices[finished[env_indices]]:
+                result = infos[env_index]["selfplay_result"]
+                self.selfplay_algo.update(opponent_id, result["score"], self.mix_version)
+
+    def restore_mix_state(self) -> bool:
+        path = Path(self.model_dir) / "mix_pfsp_state.pt"
+        if not path.exists():
+            logging.info("加载已有 actor/critic 开启新的 Mix-PFSP 阶段，对手统计从空池建立")
+            return False
+        state = torch.load(path, map_location=self.device, weights_only=True)
+        if state.get("format_version") != 1 or state.get("protocol") != self.mix_protocol:
+            raise ValueError("Mix-PFSP 恢复文件的场景或计分协议与当前配置不一致")
+        snapshot_ids = list(state["pool"])
+        for opponent_id in snapshot_ids:
+            if not str(opponent_id).isdecimal():
+                raise ValueError("Mix-PFSP 快照 ID 必须为非负整数")
+            source = Path(self.model_dir) / f"actor_{opponent_id}.pt"
+            if not source.is_file():
+                raise FileNotFoundError(f"恢复对手池缺少快照：{source}")
+        self.selfplay_algo.load_state_dict(state["sampler"])
+        for opponent_id in snapshot_ids:
+            source = Path(self.model_dir) / f"actor_{opponent_id}.pt"
+            target = Path(self.save_dir) / source.name
+            if source.resolve() != target.resolve():
+                if target.exists():
+                    raise FileExistsError(f"恢复目录已存在同名快照：{target}")
+                shutil.copy2(source, target)
+        self.policy.actor.load_state_dict(state["actor"])
+        self.policy.critic.load_state_dict(state["critic"])
+        self.policy_pool = {str(key): float(val) for key, val in state["pool"].items()}
+        self.latest_elo = float(state["latest_elo"])
+        self.mix_version = int(state["version"])
+        self.mix_next_id = int(state["next_id"])
+        self.mix_eval_rng.bit_generator.state = state["eval_rng"]
+        logging.info("恢复 Mix-PFSP 对手池 %d 项及第 %d 轮统计", len(self.policy_pool), self.mix_version)
+        return True
+
     def save(self, episode):
         super().save(episode)
+        if getattr(self, "mix_pfsp", False):
+            # 单调递增编号确保恢复训练后继续追加不可变历史对手快照。
+            snapshot = Path(self.save_dir) / f"actor_{self.mix_next_id}.pt"
+            while snapshot.exists():
+                self.mix_next_id += 1
+                snapshot = Path(self.save_dir) / f"actor_{self.mix_next_id}.pt"
+            temporary = snapshot.with_suffix(".tmp")
+            torch.save(self.policy.actor.state_dict(), temporary)
+            temporary.replace(snapshot)
+            self.policy_pool[str(self.mix_next_id)] = float(self.latest_elo)
+            self.mix_next_id += 1
+            state = {
+                "format_version": 1,
+                "protocol": self.mix_protocol,
+                "actor": self.policy.actor.state_dict(),
+                "critic": self.policy.critic.state_dict(),
+                "pool": {str(key): float(val) for key, val in self.policy_pool.items()},
+                "sampler": self.selfplay_algo.state_dict(),
+                "version": int(self.mix_version),
+                "next_id": int(self.mix_next_id),
+                "latest_elo": float(self.latest_elo),
+                "eval_rng": self.mix_eval_rng.bit_generator.state,
+            }
+            # 在同一原子文件中保存学习者权重与采样器状态，避免半写入导致恢复错配。
+            path = Path(self.save_dir) / "mix_pfsp_state.pt"
+            temporary = path.with_suffix(".tmp")
+            torch.save(state, temporary)
+            temporary.replace(path)
+            return
         policy_actor_state_dict = self.policy.actor.state_dict()
         # [Selfplay] save policy & performance
         torch.save(policy_actor_state_dict, str(self.save_dir) + f'/actor_{episode}.pt')
         self.policy_pool[str(episode)] = self.latest_elo
 
     def reset_opponent(self):
-        choose_opponents = []
-        for policy in self.opponent_policy:
-            choose_idx = self.selfplay_algo.choose(self.policy_pool)
-            choose_opponents.append(choose_idx)
-            policy.actor.load_state_dict(torch.load(str(self.save_dir) + f'/actor_{choose_idx}.pt', weights_only=True))
+        mix_pfsp = getattr(self, "mix_pfsp", False)
+        if mix_pfsp:
+            choose_opponents = self.selfplay_algo.choose_batch(
+                self.policy_pool, len(self.opponent_policy), self.mix_version
+            )
+        else:
+            choose_opponents = [self.selfplay_algo.choose(self.policy_pool) for _ in self.opponent_policy]
+        load_kwargs = {"map_location": self.device, "weights_only": True} if mix_pfsp else {"weights_only": True}
+        for policy, choose_idx in zip(self.opponent_policy, choose_opponents):
+            policy.actor.load_state_dict(
+                torch.load(str(self.save_dir) + f'/actor_{choose_idx}.pt', **load_kwargs)
+            )
             policy.prep_rollout()
         logging.info(f" Choose opponents {choose_opponents} for training")
+        self.training_opponent_ids = list(choose_opponents)
 
         # clear buffer
         self.buffer.clear()

@@ -129,17 +129,16 @@ CUSTOM_INITIAL_STATES = None
 INITIAL_STATE_MODE = "random"  # fixed / random
 
 # 随机初始态范围。单位保持 JSBSim 初始条件习惯：高度 ft、速度 ft/s、角度 deg、距离 m。
-# 不同任务族默认水平距离不同：NoWeapon / DodgeMissile 训练基准约 5576 m；ShootMissile 训练基准约 22300 m。
+# 各任务族默认初始水平距离统一为 [18000.0, 22000.0] m（保留按任务族映射，便于后续差异化配置）。
 DEFAULT_DISTANCE_BY_FAMILY: Dict[str, List[float]] = {
-    "NoWeapon": [4576.0, 6576.0],
-    "DodgeMissile": [4576.0, 6576.0],
+    "NoWeapon": [18000.0, 22000.0],
+    "DodgeMissile": [18000.0, 22000.0],
     "ShootMissile": [18000.0, 22000.0],
 }
 _DEFAULT_RANDOM_DISTANCE_M: List[float] = list(DEFAULT_DISTANCE_BY_FAMILY["NoWeapon"])
 
 RANDOM_INITIAL_STATE_CONFIG = {
-    # 默认对齐无武器 Selfplay 训练基准距离（约 5576 m）上下各 1000 m；
-    # 运行 ShootMissile 场景且未显式覆盖 distance_m 时会自动切换为 [18000.0, 22000.0]。
+    # 默认水平距离统一为 [18000.0, 22000.0] m；可通过 --random-initial-state-config-json 显式覆盖。
     "distance_m": list(_DEFAULT_RANDOM_DISTANCE_M),  # 初始水平距离
     "center_north_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的北向偏移
     "center_east_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的东向偏移

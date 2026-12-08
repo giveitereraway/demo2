@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 from .env_base import BaseEnv
 from ..core.catalog import Catalog as c
+from ..utils.utils import get_AO_TA_R
 from ..tasks import SingleCombatTask, SingleCombatDodgeMissileTask, HierarchicalSingleCombatDodgeMissileTask, \
     HierarchicalSingleCombatShootTask, SingleCombatShootMissileTask, HierarchicalSingleCombatTask, \
     TacticalHierarchicalSingleCombatTask, TacticalHierarchicalSingleCombatDodgeMissileTask, \
@@ -151,6 +152,10 @@ HIERARCHICAL_SINGLECOMBAT_TASKS = frozenset({
     "tactical_hierarchical_singlecombat_shoot",
 })
 
+SELFPLAY_ADVANTAGE_ANGLE_RAD = np.deg2rad(30.0)
+SELFPLAY_ADVANTAGE_RANGE_M = 3000.0
+SELFPLAY_SCORE_PRIOR_STEPS = 20.0
+
 
 class SingleCombatEnv(BaseEnv):
     """
@@ -162,6 +167,8 @@ class SingleCombatEnv(BaseEnv):
         # Env-Specific initialization here!
         assert len(self.agents.keys()) == 2, f"{self.__class__.__name__} only supports 1v1 scenarios!"
         self.init_states = None
+        self.advantage_steps = np.zeros(2, dtype=np.int64)
+        self.score_steps = 0
         # 会执行BaseEnv的__init__方法，包括load_task(),load_simulator(),seed()
 
     def load_task(self):
@@ -197,10 +204,51 @@ class SingleCombatEnv(BaseEnv):
 
     def reset(self) -> np.ndarray:
         self.current_step = 0
+        self.advantage_steps = np.zeros(2, dtype=np.int64)
+        self.score_steps = 0
         self.reset_simulators()
         self.task.reset(self)
         obs = self.get_obs()
         return self._pack(obs)
+
+    def step(self, action: np.ndarray):
+        obs, rewards, dones, info = super().step(action)
+        # 基于 JSBSim 物理真值统计双方稳定咬尾优势步数，并在自动 reset 前写入终局计分。
+        aircraft = [self.agents[uid] for uid in self.ego_ids + self.enm_ids]
+        features = [np.concatenate((sim.get_position(), sim.get_velocity())) for sim in aircraft]
+        for index in range(2):
+            ao, ta, distance = get_AO_TA_R(features[index], features[1 - index])
+            if (
+                ao <= SELFPLAY_ADVANTAGE_ANGLE_RAD
+                and ta <= SELFPLAY_ADVANTAGE_ANGLE_RAD
+                and distance <= SELFPLAY_ADVANTAGE_RANGE_M
+            ):
+                self.advantage_steps[index] += 1
+        self.score_steps += 1
+        if np.all(dones):
+            alive = [bool(sim.is_alive) for sim in aircraft]
+            occupancy = self.advantage_steps / max(self.score_steps, 1)
+            use_artillery = bool(getattr(self.task, "use_artillery", False))
+            if alive[0] != alive[1]:
+                score = float(alive[0])
+            elif use_artillery or not all(alive):
+                score = 0.5
+            else:
+                ego_adv = float(self.advantage_steps[0])
+                enm_adv = float(self.advantage_steps[1])
+                score = float(
+                    (ego_adv + 0.5 * SELFPLAY_SCORE_PRIOR_STEPS)
+                    / (ego_adv + enm_adv + SELFPLAY_SCORE_PRIOR_STEPS)
+                )
+            info["selfplay_result"] = {
+                "score": score,
+                "advantage_steps": [int(step_count) for step_count in self.advantage_steps],
+                "advantage_occupancy": [float(occ) for occ in occupancy],
+                "alive": alive,
+                "use_artillery": use_artillery,
+                "steps": int(self.score_steps),
+            }
+        return obs, rewards, dones, info
 
     def reset_simulators(self):
         # switch side 换边训练

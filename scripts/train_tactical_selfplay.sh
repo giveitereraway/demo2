@@ -18,11 +18,11 @@
 #
 # 说明：
 # - clean 无退化；mixed 退化高层本机观测；radar 退化雷达航迹；joint 对两者使用同一退化档位。
-# - 支持环境变量覆盖：SEED、LOWLEVEL_ACTOR_PATH、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、SELFPLAY_ALGO、
+# - 支持环境变量覆盖：SEED、LOWLEVEL_ACTOR_PATH、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、SELFPLAY_ALGO（sp|fsp|pfsp|mix_pfsp）、
 #   N_CHOOSE_OPPONENTS、N_EVAL_ROLLOUT_THREADS、EVAL_EPISODES、HISTORY_LENGTH、EXP_NAME。
 
 usage() {
-    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>]"
+    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>]"
 }
 
 caller_pwd="$(pwd)"
@@ -34,6 +34,7 @@ pos2=""
 pos3=""
 pos4=""
 cli_lowlevel_actor_path=""
+cli_selfplay_algo=""
 parse_options=1
 
 while [ $# -gt 0 ]; do
@@ -57,6 +58,26 @@ while [ $# -gt 0 ]; do
                 cli_lowlevel_actor_path="${1#--lowlevel-actor-path=}"
                 if [ -z "$cli_lowlevel_actor_path" ]; then
                     echo "错误：--lowlevel-actor-path 需要提供非空权重文件路径" >&2
+                    usage >&2
+                    exit 2
+                fi
+                shift
+                continue
+                ;;
+            --selfplay-algorithm)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "错误：--selfplay-algorithm 需要提供算法名称（sp|fsp|pfsp|mix_pfsp）" >&2
+                    usage >&2
+                    exit 2
+                fi
+                cli_selfplay_algo="$2"
+                shift 2
+                continue
+                ;;
+            --selfplay-algorithm=*)
+                cli_selfplay_algo="${1#--selfplay-algorithm=}"
+                if [ -z "$cli_selfplay_algo" ]; then
+                    echo "错误：--selfplay-algorithm 需要提供算法名称（sp|fsp|pfsp|mix_pfsp）" >&2
                     usage >&2
                     exit 2
                 fi
@@ -117,7 +138,7 @@ fi
 num_env_steps="${NUM_ENV_STEPS:-1e8}"
 ppo_epoch="${PPO_EPOCH:-4}"
 num_mini_batch="${NUM_MINI_BATCH:-5}"
-selfplay_algo="${SELFPLAY_ALGO:-fsp}"
+selfplay_algo="${cli_selfplay_algo:-${SELFPLAY_ALGO:-fsp}}"
 n_choose_opponents="${N_CHOOSE_OPPONENTS:-4}"
 n_eval_rollout_threads="${N_EVAL_ROLLOUT_THREADS:-8}"
 eval_episodes="${EVAL_EPISODES:-32}"
@@ -226,7 +247,7 @@ fi
 exp="${EXP_NAME:-1v1_tactical_${variant}_${obs_tag}_${num_env_steps}}"
 lowlevel_display="${lowlevel_actor_path:-envs/JSBSim/model/actor_heading.pt (default)}"
 
-echo "env=${env}, scenario=${scenario}, algo=${algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, exp=${exp}, seed=${seed}, lowlevel=${lowlevel_display}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, eval=${n_eval_rollout_threads}x${eval_episodes}"
+echo "env=${env}, scenario=${scenario}, algo=${algo}, selfplay=${selfplay_algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, exp=${exp}, seed=${seed}, lowlevel=${lowlevel_display}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, eval=${n_eval_rollout_threads}x${eval_episodes}"
 
 . ./train/device.sh || exit 1
 run_jsbsim_training \

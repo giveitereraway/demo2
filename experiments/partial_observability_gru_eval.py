@@ -1457,6 +1457,8 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="显式指定退化口径：ownship（仅前9维本机）、radar（后6维雷达，E0–E5）、joint（本机+雷达联合）")
     parser.add_argument("--quick", action="store_true",
                         help="仅运行 E0 与 E2 两档快验（适用于 ownship / radar / joint 模式）")
+    parser.add_argument("--e0-only", action="store_true",
+                        help="仅运行完整观测基线 E0（用于单独补跑干净基线，配合 --compare-result --baseline-result 使用）")
     parser.add_argument("--degrade-both", action="store_true",
                         help="红蓝双方同时施加同档观测退化，用于公平的跨实验 1v1 对抗评估")
     parser.add_argument("--reward-smooth", choices=REWARD_SMOOTH_METHODS, default=None,
@@ -1488,6 +1490,10 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--condition-index 不能为负数")
     if args.worker_child and args.condition_index is None:
         parser.error("--worker-child 需要搭配 --condition-index")
+    if args.e0_only and (args.quick or args.ownship_degradation):
+        parser.error("--e0-only 不能与 --quick 或 --ownship-degradation 同时使用")
+    if args.e0_only and args.model:
+        parser.error("--e0-only 仅用于单模型补跑，不可与 --model 同时使用")
     named_inputs = args.model or args.compare_result or []
     labels = [label for label, _ in named_inputs]
     if len(set(labels)) != len(labels) or any(not label.strip() for label in labels):
@@ -1585,6 +1591,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         validate_experiment_design()
         conditions = RELATIVE_CONDITIONS
         observation_mode = "relative_degradation"
+    if cli.e0_only:
+        conditions = conditions[:1]
 
     np.random.seed(ENV_SEED)
     base.torch.manual_seed(ENV_SEED)

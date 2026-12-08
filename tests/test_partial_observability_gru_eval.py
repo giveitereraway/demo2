@@ -438,11 +438,11 @@ def test_random_initial_state_altitude_margin_and_distance_in_both_scripts():
     base = po_eval.load_base_eval_module()
     assert base.RANDOM_INITIAL_STATE_CONFIG["altitude_ft"] == [18000.0, 26000.0]
     assert base.RANDOM_INITIAL_STATE_CONFIG["altitude_difference_ft"] == [-2000.0, 2000.0]
-    assert base.RANDOM_INITIAL_STATE_CONFIG["distance_m"] == [4576.0, 6576.0]
+    assert base.RANDOM_INITIAL_STATE_CONFIG["distance_m"] == [18000.0, 22000.0]
     assert base.RANDOM_INITIAL_STATE_CONFIG["heading_mode"] == "mixed"
     assert base.DEFAULT_DISTANCE_BY_FAMILY == {
-        "NoWeapon": [4576.0, 6576.0],
-        "DodgeMissile": [4576.0, 6576.0],
+        "NoWeapon": [18000.0, 22000.0],
+        "DodgeMissile": [18000.0, 22000.0],
         "ShootMissile": [18000.0, 22000.0],
     }
 
@@ -472,15 +472,15 @@ def test_1v1_distance_adapts_by_task_family_and_preserves_overrides(tmp_path):
 
     base = po_eval.load_base_eval_module()
 
-    # 1. 未显式覆盖 distance_m 时，按任务族自动适配默认距离。
+    # 1. 未显式覆盖 distance_m 时，各任务族统一返回默认距离 [18000.0, 22000.0]。
     no_weapon_cfg = base.resolve_random_initial_state_config("singlecombat")
     dodge_cfg = base.resolve_random_initial_state_config("singlecombat_dodge_missile")
     shoot_cfg = base.resolve_random_initial_state_config("singlecombat_shoot")
-    assert no_weapon_cfg["distance_m"] == [4576.0, 6576.0]
-    assert dodge_cfg["distance_m"] == [4576.0, 6576.0]
+    assert no_weapon_cfg["distance_m"] == [18000.0, 22000.0]
+    assert dodge_cfg["distance_m"] == [18000.0, 22000.0]
     assert shoot_cfg["distance_m"] == [18000.0, 22000.0]
 
-    # 2. 仅覆盖 heading_mode 时，ShootMissile 仍自动切换距离。
+    # 2. 仅覆盖 heading_mode 时，仍保留统一默认距离 [18000.0, 22000.0]。
     args = base.build_arg_parser().parse_args(
         ["--random-initial-state-config-json", '{"heading_mode": "head_on"}']
     )
@@ -493,7 +493,7 @@ def test_1v1_distance_adapts_by_task_family_and_preserves_overrides(tmp_path):
     assert resolved_shoot["heading_mode"] == "head_on"
     assert resolved_shoot["distance_m"] == [18000.0, 22000.0]
 
-    # 3. 显式传入 distance_m（即便值与默认近距一致）时，不被任务族默认覆盖。
+    # 3. 显式传入 distance_m 时，不被任务族默认覆盖。
     args = base.build_arg_parser().parse_args(
         ["--random-initial-state-config-json", '{"distance_m": [4576.0, 6576.0]}']
     )
@@ -611,8 +611,15 @@ def test_parallel_workers_matches_serial_and_uses_shell_false(tmp_path, monkeypa
         is_shotdown = False
         bloods = 100.0
 
+        def __init__(self, pos):
+            self._pos = np.asarray(pos, dtype=np.float64)
+            self.enemies = []
+
         def get_position(self):
-            return np.zeros(3, dtype=np.float64)
+            return self._pos.copy()
+
+        def get_property_values(self, props):
+            return [6000.0, 200.0, 0.0, 0.0, 200.0][: len(props)]
 
     class DummyTask:
         use_artillery = False
@@ -632,7 +639,11 @@ def test_parallel_workers_matches_serial_and_uses_shell_false(tmp_path, monkeypa
         def __init__(self, scenario_name):
             self.config = SimpleNamespace(task="singlecombat", use_artillery=False)
             self.task = DummyTask()
-            self.agents = {"A0100": DummySim(), "B0100": DummySim()}
+            sim_a = DummySim([0.0, 0.0, 6000.0])
+            sim_b = DummySim([5000.0, 0.0, 6000.0])
+            sim_a.enemies = [sim_b]
+            sim_b.enemies = [sim_a]
+            self.agents = {"A0100": sim_a, "B0100": sim_b}
             self.current_step = 0
 
         def seed(self, seed):
@@ -746,3 +757,160 @@ def test_parallel_workers_matches_serial_and_uses_shell_false(tmp_path, monkeypa
         None,
         tmp_path / "compare_out",
     )
+
+
+def test_e0_only_cli_validation_and_baseline_result_integration(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import experiments.partial_observability_gru_eval as module
+
+    assert module.parse_cli_args(["--e0-only"]).e0_only is True
+    with pytest.raises(SystemExit):
+        module.parse_cli_args(["--e0-only", "--quick"])
+    with pytest.raises(SystemExit):
+        module.parse_cli_args(["--e0-only", "--ownship-degradation"])
+    with pytest.raises(SystemExit):
+        module.parse_cli_args(
+            ["--e0-only", "--model", "A", "a.pt", "--baseline-actor-path", "b.pt"]
+        )
+
+    monkeypatch.setattr(module, "SAVE_ACMI", False)
+    monkeypatch.setattr(module, "SAVE_PLOTS", False)
+
+    actor_file = tmp_path / "actor_latest.pt"
+    actor_file.write_bytes(b"checkpoint")
+
+    class DummySim:
+        is_alive = True
+        is_crash = False
+        is_shotdown = False
+        bloods = 100.0
+
+        def __init__(self, pos):
+            self._pos = np.asarray(pos, dtype=np.float64)
+            self.enemies = []
+
+        def get_position(self):
+            return self._pos.copy()
+
+        def get_property_values(self, props):
+            return [6000.0, 200.0, 0.0, 0.0, 200.0][: len(props)]
+
+    class DummyTask:
+        use_artillery = False
+
+        def get_obs(self, env, agent_id):
+            return np.zeros(15, dtype=np.float32)
+
+        def normalize_action(self, env, agent_id, action):
+            return np.zeros(4, dtype=np.float32)
+
+    class DummyEnv:
+        ego_ids = ["A0100"]
+        enm_ids = ["B0100"]
+        num_agents = 2
+        time_interval = 0.2
+
+        def __init__(self, scenario_name):
+            self.config = SimpleNamespace(task="singlecombat", use_artillery=False)
+            self.task = DummyTask()
+            sim_a = DummySim([0.0, 0.0, 6000.0])
+            sim_b = DummySim([5000.0, 0.0, 6000.0])
+            sim_a.enemies = [sim_b]
+            sim_b.enemies = [sim_a]
+            self.agents = {"A0100": sim_a, "B0100": sim_b}
+            self.current_step = 0
+
+        def seed(self, seed):
+            pass
+
+        def step(self, actions):
+            self.current_step += 1
+            return (
+                np.zeros((2, 15), dtype=np.float32),
+                np.array([[10.0], [8.0]], dtype=np.float32),
+                np.ones((2, 1), dtype=bool),
+                {},
+            )
+
+        def close(self):
+            pass
+
+    class DummyController:
+        is_hierarchical = False
+        is_tactical = False
+
+        def __init__(self, name):
+            self.name = name
+
+        def reset(self):
+            pass
+
+        def act(self, obs, env=None, agent_id=None):
+            return np.array([20, 20, 20, 15], dtype=np.float32)
+
+    fake_base = SimpleNamespace(
+        torch=SimpleNamespace(manual_seed=lambda seed: None, set_num_threads=lambda n: None),
+        resolve_device=lambda name: SimpleNamespace(type="cpu", __str__=lambda self: "cpu"),
+        load_lowlevel_policy=lambda device: None,
+        load_controller=lambda name, *args: DummyController(name),
+        SingleCombatEnv=DummyEnv,
+        validate_setup=lambda env, controllers: None,
+        reset_eval_env=lambda env: np.zeros((2, 15), dtype=np.float32),
+        relative_state_metrics=lambda a, b: {
+            "distance_m": 2000.0,
+            "actor_a_ao_deg": 15.0,
+            "actor_a_ta_deg": 25.0,
+            "actor_b_ao_deg": 155.0,
+            "actor_b_ta_deg": 165.0,
+        },
+        append_metric_history=lambda history, metrics: [
+            history.setdefault(k, []).append(v) for k, v in metrics.items()
+        ],
+        status_name=lambda sim: "alive",
+        initial_state_row=lambda env, a, b: {"init_distance_m": 5000.0},
+        summarize_relative_history=lambda history: {"final_distance_m": 2000.0},
+        decide_winner=lambda *args: "tie",
+    )
+    monkeypatch.setattr(module, "load_base_eval_module", lambda: fake_base)
+
+    baseline_dir = tmp_path / "clean_baseline"
+    module.main(
+        [
+            "--actor-a-path", str(actor_file),
+            "--actor-b-path", str(actor_file),
+            "--degradation-mode", "radar",
+            "--e0-only",
+            "--episodes", "2",
+            "--use-artillery", "true",
+            "--device", "cpu",
+            "--output-dir", str(baseline_dir),
+        ]
+    )
+    baseline_summary = json.loads((baseline_dir / "summary.json").read_text(encoding="utf-8"))
+    baseline_config = json.loads((baseline_dir / "config.json").read_text(encoding="utf-8"))
+    assert [c["condition_id"] for c in baseline_summary["conditions"]] == ["E0"]
+    assert [c["condition_id"] for c in baseline_config["conditions"]] == ["E0"]
+
+    model_dir = tmp_path / "model_eval"
+    module.main(
+        [
+            "--actor-a-path", str(actor_file),
+            "--actor-b-path", str(actor_file),
+            "--degradation-mode", "radar",
+            "--quick",
+            "--episodes", "2",
+            "--use-artillery", "true",
+            "--device", "cpu",
+            "--output-dir", str(model_dir),
+        ]
+    )
+    # 校验 --e0-only 产出的目录可直接作为 --baseline-result 与多档位结果配对出图。
+    monkeypatch.setattr(module, "SAVE_PLOTS", True)
+    plot_path = module.plot_saved_model_rewards(
+        {"ModelA": model_dir},
+        baseline_dir,
+        tmp_path / "compare_with_baseline",
+    )
+    assert plot_path is not None and plot_path.is_file()
+    assert (tmp_path / "compare_with_baseline" / "plots" / "model_reward_curves_by_condition_smoothed.png").is_file()
