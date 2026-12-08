@@ -13,6 +13,7 @@ from runner.experiment_tracking import create_run_dir, track_swanlab
 from runner.share_jsbsim_runner import ShareJSBSimRunner
 from envs.JSBSim.envs import SingleCombatEnv, SingleControlEnv, MultipleCombatEnv
 from envs.JSBSim.envs.selfplay_observation import (
+    HIERARCHY_SELFPLAY_SCENARIO,
     JOINT_EVAL_LEVEL,
     JOINT_TRAIN_PROBABILITIES,
     OWN_SHIP_DEGRADATION_SPECS,
@@ -53,6 +54,14 @@ MIX_PFSP_SUPPORTED_TASKS = frozenset({
     "singlecombat",
     "hierarchical_singlecombat",
     "tactical_hierarchical_singlecombat",
+    "singlecombat_shoot",
+    "hierarchical_singlecombat_shoot",
+    "tactical_hierarchical_singlecombat_shoot",
+})
+SHARED_RADAR_LEVEL_SCENARIOS = frozenset({
+    TACTICAL_SELFPLAY_SCENARIO,
+    HIERARCHY_SELFPLAY_SCENARIO,
+    "1v1/ShootMissile/HierarchySelfplay",
 })
 
 
@@ -86,7 +95,7 @@ def make_train_env(all_args):
                 elif all_args.combat_radar_degradation:
                     env = SingleCombatRadarDegradationEnv(
                         all_args.scenario_name,
-                        shared_episode_level=all_args.scenario_name == TACTICAL_SELFPLAY_SCENARIO,
+                        shared_episode_level=all_args.scenario_name in SHARED_RADAR_LEVEL_SCENARIOS,
                         lowlevel_actor_path=lowlevel_actor_path,
                     )
                 else:
@@ -213,7 +222,7 @@ def parse_args(args, parser):
             or getattr(scenario_cfg, "use_baseline", False)
         ):
             parser.error(
-                "mix_pfsp 仅支持 SingleCombat / PPO 的无武器 1v1 自博弈场景"
+                "mix_pfsp 仅支持 SingleCombat / PPO 的无武器与带弹 1v1 自博弈场景"
                 "（Selfplay、HierarchySelfplay、TacticalHierarchySelfplay）"
             )
         if not 1 <= all_args.n_choose_opponents <= all_args.n_rollout_threads:
@@ -252,7 +261,9 @@ def parse_args(args, parser):
             or all_args.scenario_name not in UNARMED_SELFPLAY_TASKS
             or not all_args.use_selfplay
         ):
-            parser.error("本机与联合观测退化仅支持无武器 Selfplay 和 TacticalHierarchySelfplay 的 PPO 自博弈训练")
+            parser.error(
+                "本机与联合观测退化仅支持无武器 Selfplay、HierarchySelfplay 和 TacticalHierarchySelfplay 的 PPO 自博弈训练"
+            )
     if all_args.selfplay_ownship_degradation and all_args.combat_radar_degradation:
         parser.error("本机状态退化和雷达航迹退化互斥")
     if all_args.selfplay_joint_degradation:

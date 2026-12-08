@@ -144,8 +144,8 @@ class SingleCombatDodgeMissileTask(SingleCombatTask):
 
 class HierarchicalSingleCombatDodgeMissileTask(HierarchicalSingleCombatTask, SingleCombatDodgeMissileTask):
 
-    def __init__(self, config: str):
-        HierarchicalSingleCombatTask.__init__(self, config)
+    def __init__(self, config: str, lowlevel_actor_path=None):
+        HierarchicalSingleCombatTask.__init__(self, config, lowlevel_actor_path=lowlevel_actor_path)
 
         self.reward_functions = [
             PostureReward(self.config),
@@ -234,10 +234,14 @@ class TacticalMissileAwareMixin(TacticalActionTranslator):
             return left_crank
         return right_crank
 
-    def _missile_aware_action_to_delta_control(self, env, agent_id, action_id, missile_geometry):
+    def _missile_aware_action_to_delta_control(
+        self, env, agent_id, action_id, missile_geometry, apply_safety=True
+    ):
         # 强攻反击组：保持对敌追击几何，不强行偏出 45° 导弹发射窗口，由高层策略自主权衡抢射或规避。
         if action_id in (self.PURE_PURSUIT, self.LEAD_PURSUIT):
-            return TacticalActionTranslator._tactical_action_to_delta_control(self, env, agent_id, action_id)
+            return TacticalActionTranslator._tactical_action_to_delta_control(
+                self, env, agent_id, action_id, apply_safety=apply_safety
+            )
 
         geometry = self._combat_geometry(env, agent_id)
         relative_xy = geometry["relative_xy"]
@@ -246,81 +250,84 @@ class TacticalMissileAwareMixin(TacticalActionTranslator):
 
         delta_altitude = 0.0
         delta_velocity = 0.0
-        max_heading = np.pi / 2
+        max_heading = self.MAX_TURN_HEADING_RAD
 
         if action_id == self.LAG_PURSUIT:
             # 偏置 Crank 占位：保持在 45° 发射锥内向导弹切向偏转 32°，兼顾照射/反击条件与降低接近率。
             target_xy = self._crank_target_vector(relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0)
             max_heading = 11.0 * np.pi / 36.0
             delta_altitude = self._altitude_track(geometry["delta_alt"] + 120.0, 0.16)
-            delta_velocity = 0.04
+            delta_velocity = 0.08
         elif action_id == self.CLIMB_POSITION:
             # 偏置 Crank 爬升：32° 锥内偏置配合爬升占位。
             target_xy = self._crank_target_vector(relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0)
             max_heading = np.pi / 4
             delta_altitude = 0.22
-            delta_velocity = 0.04
+            delta_velocity = 0.08
         elif action_id == self.HIGH_YOYO:
             # 偏置 Crank 高悠悠：32° 锥内偏置拉起，避免威胁期收油失速。
             target_xy = self._crank_target_vector(relative_xy, ego_heading_xy, preferred_beam_xy, crank_deg=32.0)
             max_heading = 11.0 * np.pi / 36.0
             delta_altitude = 0.16
-            delta_velocity = 0.04
+            delta_velocity = 0.08
         elif action_id == self.DEFENSIVE_TURN_LEFT:
-            # 左横切规避（Left Beam / Notch）：相对来袭导弹视线逆时针 90° 横切并加速保能。
+            # 左横切规避（Left Beam / Notch）：相对来袭导弹视线逆时针横切并加速保能。
             target_xy = missile_geometry["left_beam_xy"]
-            delta_velocity = 0.08
+            delta_velocity = 0.12
         elif action_id == self.DEFENSIVE_TURN_RIGHT:
-            # 右横切规避（Right Beam / Notch）：相对来袭导弹视线顺时针 90° 横切并加速保能。
+            # 右横切规避（Right Beam / Notch）：相对来袭导弹视线顺时针横切并加速保能。
             target_xy = missile_geometry["right_beam_xy"]
-            delta_velocity = 0.08
+            delta_velocity = 0.12
         elif action_id == self.LEVEL_DECELERATE:
-            # 顺势横切：导弹威胁下不主动减速，转为顺势 90° Beam 消耗导弹过载。
+            # 顺势横切：导弹威胁下不主动减速，转为顺势 Beam 消耗导弹过载。
             target_xy = preferred_beam_xy
-            delta_velocity = 0.08
+            delta_velocity = 0.12
         elif action_id == self.DISENGAGE:
             # 置尾拖拽脱离（Pump / Drag）：背离来袭导弹微降减阻并全速拉开。
             target_xy = missile_geometry["away_xy"]
             delta_altitude = -0.08
-            delta_velocity = 0.12
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         elif action_id == self.DIVE_ACCELERATE:
             # 置尾下劈俯冲：向浓密低空置尾俯冲加速，利用大气阻力消耗导弹末段能量。
             target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.65)
             delta_altitude = -0.20
-            delta_velocity = 0.12
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         elif action_id == self.LEVEL_ACCELERATE:
-            # 置尾偏切冲刺：在远离与切向合成方向上平飞加速维持规避能量。
+            # 置尾偏切冲刺：在远离与切向合成方向上平飞全推力加速维持规避能量。
             target_xy = self._mix_tactical_vectors(missile_geometry["away_xy"], preferred_beam_xy, 0.70)
-            delta_velocity = 0.12
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         elif action_id == self.LOW_YOYO:
             # 切向下劈规避：侧重横切方向的俯冲加速机动。
             target_xy = self._mix_tactical_vectors(preferred_beam_xy, missile_geometry["away_xy"], 0.65)
             delta_altitude = -0.20
-            delta_velocity = 0.12
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         else:
             raise ValueError(f"Unknown tactical action id: {action_id}")
 
         delta_heading = self._heading_error_to_vector(env, agent_id, target_xy, max_heading=max_heading)
-        delta_altitude, delta_heading, delta_velocity = self._apply_tactical_safety(
-            env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
-        )
+        if apply_safety:
+            delta_altitude, delta_heading, delta_velocity = self._apply_tactical_safety(
+                env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
+            )
         return np.array([delta_altitude, delta_heading, delta_velocity], dtype=np.float32)
 
-    def _tactical_action_to_delta_control(self, env, agent_id, action_id):
+    def _tactical_action_to_delta_control(self, env, agent_id, action_id, apply_safety=True):
         missile_geometry = self._incoming_missile_geometry(env, agent_id)
         if missile_geometry is None or not missile_geometry["dangerous"]:
             return TacticalActionTranslator._tactical_action_to_delta_control(
-                self, env, agent_id, action_id
+                self, env, agent_id, action_id, apply_safety=apply_safety
             )
-        return self._missile_aware_action_to_delta_control(env, agent_id, action_id, missile_geometry)
+        return self._missile_aware_action_to_delta_control(
+            env, agent_id, action_id, missile_geometry, apply_safety=apply_safety
+        )
 
 
 class TacticalHierarchicalSingleCombatDodgeMissileTask(
     TacticalMissileAwareMixin, TacticalHierarchicalSingleCombatTask, SingleCombatDodgeMissileTask
 ):
 
-    def __init__(self, config: str):
-        TacticalHierarchicalSingleCombatTask.__init__(self, config)
+    def __init__(self, config: str, lowlevel_actor_path=None):
+        TacticalHierarchicalSingleCombatTask.__init__(self, config, lowlevel_actor_path=lowlevel_actor_path)
 
         self.reward_functions = [
             PostureReward(self.config),
@@ -410,8 +417,8 @@ class SingleCombatShootMissileTask(SingleCombatDodgeMissileTask):
 
 
 class HierarchicalSingleCombatShootTask(HierarchicalSingleCombatTask, SingleCombatShootMissileTask):
-    def __init__(self, config: str):
-        HierarchicalSingleCombatTask.__init__(self, config)
+    def __init__(self, config: str, lowlevel_actor_path=None):
+        HierarchicalSingleCombatTask.__init__(self, config, lowlevel_actor_path=lowlevel_actor_path)
         self.reward_functions = [
             PostureReward(self.config),
             AltitudeReward(self.config),
@@ -423,17 +430,28 @@ class HierarchicalSingleCombatShootTask(HierarchicalSingleCombatTask, SingleComb
         return SingleCombatShootMissileTask.load_observation_space(self)
 
     def load_action_space(self):
-        # altitude control + heading control + velocity control + shoot control
-        self.action_space = spaces.Tuple([spaces.MultiDiscrete([3, 5, 3]), spaces.Discrete(2)])
+        # 高度差 + 航向差 + 速度差 + 导弹发射控制，自动继承 YAML 配置的子目标网格。
+        self._init_subgoal_grid()
+        self.action_space = spaces.Tuple([
+            spaces.MultiDiscrete([
+                len(self.norm_delta_altitude),
+                len(self.norm_delta_heading),
+                len(self.norm_delta_velocity),
+            ]),
+            spaces.Discrete(2),
+        ])
 
     def get_obs(self, env, agent_id):
         return SingleCombatShootMissileTask.get_obs(self, env, agent_id)
 
     def normalize_action(self, env, agent_id, action):
-        """Convert high-level action into low-level action.
-        """
+        """Convert high-level action into low-level action."""
+        if self.use_baseline and agent_id in env.enm_ids:
+            self._shoot_action[agent_id] = 0
+            return self.baseline_agent.get_action(env.agents[agent_id])
+        action = np.asarray(action, dtype=np.int32).reshape(-1)
         self._shoot_action[agent_id] = action[-1]
-        return HierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action[:-1].astype(np.int32))
+        return HierarchicalSingleCombatTask.normalize_action(self, env, agent_id, action[:-1])
 
     def reset(self, env):
         self._inner_rnn_states = self._init_inner_rnn_states(env)
@@ -446,8 +464,8 @@ class HierarchicalSingleCombatShootTask(HierarchicalSingleCombatTask, SingleComb
 class TacticalHierarchicalSingleCombatShootTask(
     TacticalMissileAwareMixin, TacticalHierarchicalSingleCombatTask, SingleCombatShootMissileTask
 ):
-    def __init__(self, config: str):
-        TacticalHierarchicalSingleCombatTask.__init__(self, config)
+    def __init__(self, config: str, lowlevel_actor_path=None):
+        TacticalHierarchicalSingleCombatTask.__init__(self, config, lowlevel_actor_path=lowlevel_actor_path)
         self.reward_functions = [
             PostureReward(self.config),
             AltitudeReward(self.config),

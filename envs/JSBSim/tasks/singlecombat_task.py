@@ -18,6 +18,9 @@ from algorithms.ppo.ppo_actor import PPOActor
 DEFAULT_LOWLEVEL_ACTOR_PATH = (Path(get_root_dir()) / "model" / "actor_heading.pt").resolve()
 LOWLEVEL_OBS_SPACE = spaces.Box(low=-10, high=10.0, shape=(12,))
 LOWLEVEL_ACT_SPACE = spaces.MultiDiscrete([41, 41, 41, 30])
+DEFAULT_SUBGOAL_ALTITUDE_LEVELS = (0.1, 0.0, -0.1)
+DEFAULT_SUBGOAL_HEADING_LEVELS_DEG = (-30.0, -15.0, 0.0, 15.0, 30.0)
+DEFAULT_SUBGOAL_VELOCITY_LEVELS = (0.05, 0.0, -0.05)
 _REPO_ROOT = Path(get_root_dir()).resolve().parents[1]
 
 
@@ -336,9 +339,45 @@ class HierarchicalSingleCombatTask(SingleCombatTask):
         # 低层控制器会在每个 rollout 子进程中各加载一份，固定放在 CPU 可避免多进程抢占显存。
         device = torch.device("cpu")
         self.lowlevel_policy = load_lowlevel_policy(self.lowlevel_actor_path, device=device)
-        self.norm_delta_altitude = np.array([0.1, 0, -0.1])
-        self.norm_delta_heading = np.array([-np.pi / 6, -np.pi / 12, 0, np.pi / 12, np.pi / 6])
-        self.norm_delta_velocity = np.array([0.05, 0, -0.05])
+        if not hasattr(self, "norm_delta_altitude"):
+            self._init_subgoal_grid()
+
+    def _init_subgoal_grid(self):
+        """读取 YAML 可配置的三维子目标离散网格；未配置时保持历史 [3, 5, 3] 兼容刻度。"""
+        alt_levels = getattr(self.config, "subgoal_altitude_levels", None)
+        heading_levels_deg = getattr(self.config, "subgoal_heading_levels_deg", None)
+        vel_levels = getattr(self.config, "subgoal_velocity_levels", None)
+
+        self.norm_delta_altitude = np.asarray(
+            DEFAULT_SUBGOAL_ALTITUDE_LEVELS if alt_levels is None else alt_levels,
+            dtype=np.float64,
+        )
+        if heading_levels_deg is None:
+            self.norm_delta_heading = np.array(
+                [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6],
+                dtype=np.float64,
+            )
+        else:
+            self.norm_delta_heading = np.deg2rad(np.asarray(heading_levels_deg, dtype=np.float64))
+        self.norm_delta_velocity = np.asarray(
+            DEFAULT_SUBGOAL_VELOCITY_LEVELS if vel_levels is None else vel_levels,
+            dtype=np.float64,
+        )
+        if (
+            self.norm_delta_altitude.ndim != 1 or len(self.norm_delta_altitude) < 1
+            or self.norm_delta_heading.ndim != 1 or len(self.norm_delta_heading) < 1
+            or self.norm_delta_velocity.ndim != 1 or len(self.norm_delta_velocity) < 1
+        ):
+            raise ValueError("子目标离散网格配置必须为非空一维数组")
+
+    def decode_subgoal_action(self, action) -> np.ndarray:
+        """将高层离散子目标动作索引解码为 [delta_h, delta_heading, delta_v] 三维物理子目标。"""
+        action = np.asarray(action, dtype=np.int32).reshape(-1)
+        return np.array([
+            self.norm_delta_altitude[action[0]],
+            self.norm_delta_heading[action[1]],
+            self.norm_delta_velocity[action[2]],
+        ], dtype=np.float32)
 
     def _init_inner_rnn_states(self, env):
         # 按低层策略实际 state_shape 初始化记忆状态，兼容 GRU、IGRU、注意力及门控递归注意力。
@@ -346,7 +385,12 @@ class HierarchicalSingleCombatTask(SingleCombatTask):
         return {agent_id: np.zeros((1, *state_shape), dtype=np.float32) for agent_id in env.agents.keys()}
 
     def load_action_space(self):
-        self.action_space = spaces.MultiDiscrete([3, 5, 3])
+        self._init_subgoal_grid()
+        self.action_space = spaces.MultiDiscrete([
+            len(self.norm_delta_altitude),
+            len(self.norm_delta_heading),
+            len(self.norm_delta_velocity),
+        ])
 
     def _normalize_lowlevel_action(self, action):
         norm_act = np.zeros(4)
@@ -380,14 +424,10 @@ class HierarchicalSingleCombatTask(SingleCombatTask):
         return self._normalize_lowlevel_action(action)
 
     def normalize_action(self, env, agent_id, action):
-        """Convert high-level action into low-level action.
-        """
-        action = np.asarray(action, dtype=np.int32).reshape(-1)
-        delta_control = np.array([
-            self.norm_delta_altitude[action[0]],
-            self.norm_delta_heading[action[1]],
-            self.norm_delta_velocity[action[2]],
-        ], dtype=np.float32)
+        """Convert high-level action into low-level action."""
+        if self.use_baseline and agent_id in env.enm_ids:
+            return self.baseline_agent.get_action(env.agents[agent_id])
+        delta_control = self.decode_subgoal_action(action)
         return self._run_lowlevel_policy(env, agent_id, delta_control)
 
     def reset(self, env):
@@ -412,6 +452,10 @@ class TacticalActionTranslator:
     DEFENSIVE_TURN_RIGHT = 9
     HIGH_YOYO = 10
     LOW_YOYO = 11
+    # 实测底层 actor_heading.pt 在 ±90° 航向阶跃下会出现 >115° 过滚转倒扣，将最大急转上限收敛至 60°。
+    MAX_TURN_HEADING_RAD = np.pi / 3
+    # 实测 actor_heading.pt 在 +0.15 Mach 子目标下才能拉满推力实现正加速。
+    MAX_ACCEL_DELTA_V = 0.15
 
     def _get_tactical_config(self, env):
         config = getattr(self, "config", None)
@@ -498,8 +542,10 @@ class TacticalActionTranslator:
             "enm_heading_xy": self._safe_unit_vector(enm_vel[:2], fallback=relative_xy),
         }
 
-    def _heading_error_to_vector(self, env, agent_id, target_xy, max_heading=np.pi / 2):
+    def _heading_error_to_vector(self, env, agent_id, target_xy, max_heading=None):
         """解算当前水平速度方向到目标向量的连续航向误差（右转为正，左转为负），按 max_heading 连续限幅。"""
+        if max_heading is None:
+            max_heading = self.MAX_TURN_HEADING_RAD
         if max_heading <= 0.0:
             return 0.0
         target_xy = np.asarray(target_xy, dtype=np.float32)
@@ -519,9 +565,9 @@ class TacticalActionTranslator:
 
     def _pursue_velocity_delta(self, distance_xy, delta_u_mps):
         if distance_xy > 2500.0:
-            return 0.08
-        closure_bias = 0.02 * (distance_xy - 1200.0) / 1300.0
-        return float(np.clip(delta_u_mps / 340.0 + closure_bias, -0.06, 0.08))
+            return 0.12
+        closure_bias = 0.03 * (distance_xy - 1200.0) / 1300.0
+        return float(np.clip(delta_u_mps / 340.0 + 0.04 + closure_bias, -0.08, 0.12))
 
     def _compute_lead_time(self, geometry):
         rel_xy = geometry["relative_xy"]
@@ -604,7 +650,7 @@ class TacticalActionTranslator:
 
         # 3. 低速防失速补油：空速过低时禁止减速并主动加推力，非低空救命区限制大仰角爬升。
         if ego_u <= 155.0:
-            delta_velocity = max(delta_velocity, 0.08)
+            delta_velocity = max(delta_velocity, 0.12)
             if altitude > critical_altitude:
                 delta_altitude = min(delta_altitude, 0.05)
 
@@ -617,7 +663,7 @@ class TacticalActionTranslator:
 
         return float(delta_altitude), float(delta_heading), float(delta_velocity)
 
-    def _tactical_action_to_delta_control(self, env, agent_id, action_id):
+    def _tactical_action_to_delta_control(self, env, agent_id, action_id, apply_safety=True):
         geometry = self._combat_geometry(env, agent_id)
         relative_xy = geometry["relative_xy"]
         ego_heading_xy = geometry["ego_heading_xy"]
@@ -627,7 +673,7 @@ class TacticalActionTranslator:
 
         delta_altitude = 0.0
         delta_velocity = 0.0
-        max_heading = np.pi / 2
+        max_heading = self.MAX_TURN_HEADING_RAD
 
         if action_id == self.PURE_PURSUIT:
             # 纯追击：视线直接跟踪，连续高度与距离自适应速度控制。
@@ -639,57 +685,57 @@ class TacticalActionTranslator:
             # 提前量截击：按闭合速度外推截获点，切入敌机转弯内圈。
             lead_time = self._compute_lead_time(geometry)
             target_xy = self._lead_target_vector(geometry, lead_time=lead_time)
-            max_heading = np.pi / 3
+            max_heading = self.MAX_TURN_HEADING_RAD
             delta_altitude = self._altitude_track(delta_alt + float(geometry["enm_vel"][2]) * lead_time, 0.20)
-            delta_velocity = 0.08 if distance_xy > 1500.0 else self._pursue_velocity_delta(distance_xy, delta_u)
+            delta_velocity = 0.12 if distance_xy > 1500.0 else self._pursue_velocity_delta(distance_xy, delta_u)
         elif action_id == self.LAG_PURSUIT:
             # 滞后占位：瞄准敌尾后上方冷侧控制点并控速防止过冲。
             target_xy = self._lag_target_vector(geometry)
             max_heading = 5.0 * np.pi / 18.0
             delta_altitude = self._altitude_track(delta_alt + 120.0, 0.16)
-            delta_velocity = -0.06 if distance_xy < 2000.0 else float(np.clip(delta_u / 340.0, -0.05, 0.04))
+            delta_velocity = -0.06 if distance_xy < 2000.0 else float(np.clip(delta_u / 340.0, -0.05, 0.08))
         elif action_id == self.DISENGAGE:
-            # 脱离拉开：最大转率背离敌机置尾，微降高度减阻并加速拉开空间。
+            # 脱离拉开：最大稳定转率背离敌机置尾，微降高度减阻并全推力拉开空间。
             target_xy = -relative_xy
-            max_heading = np.pi / 2
+            max_heading = self.MAX_TURN_HEADING_RAD
             delta_altitude = -0.05
-            delta_velocity = 0.10
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         elif action_id == self.CLIMB_POSITION:
             # 卸荷爬升占位：限制小坡度减小诱导阻力，高效换取高度势能。
             target_xy = relative_xy
             max_heading = 5.0 * np.pi / 36.0
             delta_altitude = 0.22
-            delta_velocity = 0.04
+            delta_velocity = 0.08
         elif action_id == self.DIVE_ACCELERATE:
-            # 卸荷俯冲蓄能：限制小坡度卸除过载，低速失能时快速恢复速度。
+            # 卸荷俯冲蓄能：限制小坡度卸除过载，全推力快速恢复速度。
             target_xy = relative_xy
             max_heading = 5.0 * np.pi / 36.0
             delta_altitude = -0.22
-            delta_velocity = 0.12
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         elif action_id == self.LEVEL_ACCELERATE:
-            # 平飞直线加速：零转角最小阻力平飞冲刺。
+            # 平飞直线加速：零转角最小阻力全推力平飞冲刺。
             target_xy = ego_heading_xy
             max_heading = 0.0
             delta_altitude = 0.0
-            delta_velocity = 0.10
+            delta_velocity = self.MAX_ACCEL_DELTA_V
         elif action_id == self.LEVEL_DECELERATE:
             # 平飞减速控距：保持当前航迹收油减速。
             target_xy = ego_heading_xy
             max_heading = 0.0
             delta_altitude = 0.0
-            delta_velocity = -0.08
+            delta_velocity = -0.10
         elif action_id == self.DEFENSIVE_TURN_LEFT:
-            # 左防御急转：NEU 下逆时针左转 90° (-pi/2)，补油维持大过载盘旋速度。
+            # 左防御急转：NEU 下逆时针左转，收敛至 60° 上限避免过滚转并补油维持盘旋能量。
             target_xy = self._rotate_vector(ego_heading_xy, -np.pi / 2)
-            max_heading = np.pi / 2
+            max_heading = self.MAX_TURN_HEADING_RAD
             delta_altitude = 0.0
-            delta_velocity = 0.06
+            delta_velocity = 0.10
         elif action_id == self.DEFENSIVE_TURN_RIGHT:
-            # 右防御急转：NEU 下顺时针右转 90° (+pi/2)，补油维持大过载盘旋速度。
+            # 右防御急转：NEU 下顺时针右转，收敛至 60° 上限避免过滚转并补油维持盘旋能量。
             target_xy = self._rotate_vector(ego_heading_xy, np.pi / 2)
-            max_heading = np.pi / 2
+            max_heading = self.MAX_TURN_HEADING_RAD
             delta_altitude = 0.0
-            delta_velocity = 0.06
+            delta_velocity = 0.10
         elif action_id == self.HIGH_YOYO:
             # 高悠悠：带坡度向滞后点拉起并减速，将过剩接近率转化为高度与角度优势。
             target_xy = self._lag_target_vector(geometry)
@@ -699,16 +745,17 @@ class TacticalActionTranslator:
         elif action_id == self.LOW_YOYO:
             # 低悠悠：带大坡度向提前点俯冲加速，用势能换动能切入敌机转弯内圈。
             target_xy = self._lead_target_vector(geometry)
-            max_heading = 13.0 * np.pi / 36.0
+            max_heading = self.MAX_TURN_HEADING_RAD
             delta_altitude = -0.16
-            delta_velocity = 0.09
+            delta_velocity = 0.12
         else:
             raise ValueError(f"Unknown tactical action id: {action_id}")
 
         delta_heading = self._heading_error_to_vector(env, agent_id, target_xy, max_heading=max_heading)
-        delta_altitude, delta_heading, delta_velocity = self._apply_tactical_safety(
-            env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
-        )
+        if apply_safety:
+            delta_altitude, delta_heading, delta_velocity = self._apply_tactical_safety(
+                env, agent_id, action_id, delta_altitude, delta_heading, delta_velocity, geometry
+            )
         return np.array([delta_altitude, delta_heading, delta_velocity], dtype=np.float32)
 
 

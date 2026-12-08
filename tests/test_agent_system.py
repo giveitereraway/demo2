@@ -451,3 +451,270 @@ def test_rag_knowledge_base_discovery(tmp_path) -> None:
     assert len(options) == 1
     assert options[0].path == kb_dir.resolve()
     assert "3 chunks" in options[0].label
+
+
+def test_dual_channel_parser_maneuver_roe_and_fail_closed_defaults() -> None:
+    # 1. 纯机动：OVERRIDE + KEEP
+    m_only = keyword_parse_tactical_instruction("向左防御转弯")
+    assert m_only.valid is True
+    assert m_only.maneuver_mode == "OVERRIDE"
+    assert m_only.action_id == 8
+    assert m_only.tactical_action_name == "DEFENSIVE_TURN_LEFT"
+    assert m_only.weapon_roe == "KEEP"
+
+    # 2. 纯火控 ROE：KEEP_AUTO + HOLD / AUTO / FIRE_ONCE
+    roe_hold = keyword_parse_tactical_instruction("武器静默，先别打导弹")
+    assert roe_hold.valid is True
+    assert roe_hold.maneuver_mode == "KEEP_AUTO"
+    assert roe_hold.action_id is None
+    assert roe_hold.tactical_action_name == "KEEP_AUTO"
+    assert roe_hold.weapon_roe == "HOLD"
+
+    roe_auto = keyword_parse_tactical_instruction("解除静默，允许自由开火")
+    assert roe_auto.valid is True
+    assert roe_auto.maneuver_mode == "KEEP_AUTO"
+    assert roe_auto.action_id is None
+    assert roe_auto.weapon_roe == "AUTO"
+
+    roe_fire = keyword_parse_tactical_instruction("立即发射导弹")
+    assert roe_fire.valid is True
+    assert roe_fire.maneuver_mode == "KEEP_AUTO"
+    assert roe_fire.action_id is None
+    assert roe_fire.weapon_roe == "FIRE_ONCE"
+
+    # 3. 复合双通道：OVERRIDE + HOLD / FIRE_ONCE
+    combo_hold = keyword_parse_tactical_instruction("脱离并保持武器静默")
+    assert combo_hold.valid is True
+    assert combo_hold.maneuver_mode == "OVERRIDE"
+    assert combo_hold.action_id == 3
+    assert combo_hold.weapon_roe == "HOLD"
+
+    combo_fire = keyword_parse_tactical_instruction("提前量追击并立即开火")
+    assert combo_fire.valid is True
+    assert combo_fire.maneuver_mode == "OVERRIDE"
+    assert combo_fire.action_id == 1
+    assert combo_fire.weapon_roe == "FIRE_ONCE"
+
+    # 4. Fail-Closed 越界拒识（数值控制、多步链、闲聊、双通道全空 JSON）
+    for bad in [
+        "油门推到0.85，滚转角30度",
+        "先俯冲加速再高悠悠",
+        "帮我写一段论文摘要",
+    ]:
+        dec = keyword_parse_tactical_instruction(bad)
+        assert dec.valid is False
+        assert dec.maneuver_mode == "KEEP_AUTO"
+        assert dec.action_id is None
+        assert dec.tactical_action_name == "INVALID"
+        assert dec.weapon_roe == "KEEP"
+
+    # LLM JSON 纯火控 + 双通道全空拒识 + 冲突字段拒识
+    json_roe = parse_tactical_json(
+        '{"scene":"1v1","agent_id":"A0100","maneuver_mode":"KEEP_AUTO",'
+        '"tactical_action_id":-1,"tactical_action_name":"KEEP_AUTO","weapon_roe":"HOLD","reason":"留弹"}'
+    )
+    assert json_roe.valid is True
+    assert json_roe.maneuver_mode == "KEEP_AUTO"
+    assert json_roe.action_id is None
+    assert json_roe.weapon_roe == "HOLD"
+
+    json_empty = parse_tactical_json(
+        '{"scene":"1v1","agent_id":"A0100","maneuver_mode":"KEEP_AUTO",'
+        '"tactical_action_id":-1,"tactical_action_name":"KEEP_AUTO","weapon_roe":"KEEP","reason":"无意图"}'
+    )
+    assert json_empty.valid is False
+    assert json_empty.tactical_action_name == "INVALID"
+    assert json_empty.weapon_roe == "KEEP"
+
+    json_conflict = parse_tactical_json(
+        '{"scene":"1v1","agent_id":"A0100","maneuver_mode":"KEEP_AUTO",'
+        '"tactical_action_id":4,"tactical_action_name":"CLIMB_POSITION","weapon_roe":"KEEP","reason":"冲突"}'
+    )
+    assert json_conflict.valid is False
+
+
+def test_dual_channel_experiment_dataset_100_percent_keyword_accuracy() -> None:
+    cases = fusion_experiments.build_dual_channel_instruction_dataset()
+    assert len(cases) == 174
+    rows, summary = fusion_experiments.evaluate_instruction_cases(
+        cases, parser_mode="keyword", agent_id="A0100"
+    )
+    mismatches = [r for r in rows if not r["correct"]]
+    assert mismatches == []
+    assert summary["maneuver_accuracy"] == 1.0
+    assert summary["weapon_roe_accuracy"] == 1.0
+    assert summary["joint_accuracy"] == 1.0
+    assert summary["rejection_rate"] == 1.0
+
+
+def test_avionics_dual_layer_safety_guardrail() -> None:
+    import numpy as np
+    from agent_system.tactical_safety import AvionicsSafetyState, apply_avionics_safety_guardrail
+
+    # 1. 低空危险区 <= 3200m：强拉起 + 收窄滚转角
+    low_res = apply_avionics_safety_guardrail(
+        np.array([-0.20, np.pi / 3, 0.15], dtype=np.float32),
+        0,
+        AvionicsSafetyState(altitude_m=2900.0, vz_mps=-20.0, speed_mps=230.0),
+    )
+    assert low_res.flight_overridden is True
+    assert "LOW_ALT_CRITICAL_PULL_UP" in low_res.flight_reasons
+    assert low_res.delta_control[0] >= 0.18 - 1e-6
+    assert abs(float(low_res.delta_control[1])) <= np.pi / 4 + 1e-6
+
+    # 2. 低速失速 <= 155 m/s：强制补油 +0.15 且抑制大仰角爬升
+    slow_res = apply_avionics_safety_guardrail(
+        np.array([0.16, 0.0, -0.10], dtype=np.float32),
+        0,
+        AvionicsSafetyState(altitude_m=5000.0, speed_mps=145.0),
+    )
+    assert slow_res.flight_overridden is True
+    assert "LOW_SPEED_STALL_RECOVERY" in slow_res.flight_reasons
+    assert slow_res.delta_control[2] >= 0.15 - 1e-6
+    assert slow_res.delta_control[0] <= 0.05 + 1e-6
+
+    # 3. 火控包线护栏：无武器 / 超射程 / 超离轴角 / 冷却 / 余弹耗尽 / 合法发射
+    no_wpn = apply_avionics_safety_guardrail([0.0, 0.0, 0.0], 1, AvionicsSafetyState(has_weapon=False))
+    assert no_wpn.shoot_cmd == 0 and no_wpn.weapon_reason == "NO_WEAPON_CONFIG"
+
+    far_shot = apply_avionics_safety_guardrail(
+        [0.0, 0.0, 0.0], 1, AvionicsSafetyState(has_weapon=True, remaining_missiles=2, distance_3d_m=18000.0, ao_deg=5.0)
+    )
+    assert far_shot.shoot_cmd == 0 and far_shot.weapon_reason == "OUT_OF_RANGE"
+
+    off_cone = apply_avionics_safety_guardrail(
+        [0.0, 0.0, 0.0], 1, AvionicsSafetyState(has_weapon=True, remaining_missiles=2, distance_3d_m=8000.0, ao_deg=70.0)
+    )
+    assert off_cone.shoot_cmd == 0 and off_cone.weapon_reason == "OUT_OF_ATTACK_CONE"
+
+    cooldown = apply_avionics_safety_guardrail(
+        [0.0, 0.0, 0.0], 1, AvionicsSafetyState(has_weapon=True, remaining_missiles=2, distance_3d_m=8000.0, ao_deg=10.0, shoot_interval_steps=5)
+    )
+    assert cooldown.shoot_cmd == 0 and cooldown.weapon_reason == "COOLDOWN_ACTIVE"
+
+    legal_shot = apply_avionics_safety_guardrail(
+        [0.0, 0.0, 0.0], 1, AvionicsSafetyState(has_weapon=True, remaining_missiles=2, distance_3d_m=8000.0, ao_deg=10.0, shoot_interval_steps=30)
+    )
+    assert legal_shot.shoot_cmd == 1 and legal_shot.weapon_overridden is False
+
+
+def test_hierarchical_subgoal_policy_loader_warm_hidden_state_and_scheduler(tmp_path) -> None:
+    import numpy as np
+    import pytest
+    import torch
+    from gymnasium import spaces
+
+    pytest.importorskip("jsbsim")
+    from algorithms.ppo.ppo_policy import PPOPolicy
+    from agent_system.cockpit_loop import CockpitAgentController, apply_custom_initial_states, make_cockpit_env
+    from agent_system.tactical_policy import HierarchicalSubgoalPolicy
+
+    # 构造第四章 [3, 7, 5] + Discrete(2) 的 SPO-IGRU 带弹权重
+    obs_space = spaces.Box(low=-10.0, high=10.0, shape=(21,))
+    act_space = spaces.Tuple([spaces.MultiDiscrete([3, 7, 5]), spaces.Discrete(2)])
+    args = SimpleNamespace(
+        lr=3e-4, gain=0.01, hidden_size="32 32", act_hidden_size="32",
+        activation_id=1, use_feature_normalization=False, use_recurrent_policy=True,
+        memory_encoder="igru", recurrent_hidden_size=32, recurrent_hidden_layers=1,
+        use_prior=True, algorithm_name="ppo",
+    )
+    ppo = PPOPolicy(args, obs_space, act_space, device=torch.device("cpu"))
+    ckpt_dir = tmp_path / "ch4_shoot_igru"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / "actor_best.pt"
+    torch.save(ppo.actor.state_dict(), ckpt_path)
+    ppo.save_model_config(ckpt_dir)
+
+    loaded = HierarchicalSubgoalPolicy.load(ckpt_path, obs_dim=21, is_shoot=True, device_name="cpu")
+    assert loaded.policy_mode == "subgoal"
+    assert loaded.is_shoot is True
+    assert loaded.actor.memory_encoder == "igru"
+    assert len(loaded.norm_delta_heading) == 7
+    assert len(loaded.norm_delta_velocity) == 5
+
+    env, is_shoot = make_cockpit_env("1v1/ShootMissile/HierarchySelfplay", seed=7)
+    try:
+        assert is_shoot is True
+        obs = apply_custom_initial_states(env, distance_m=18000.0, ego_id="A0100")
+        cockpit = CockpitAgentController(policy=loaded, hold_steps=2, is_shoot=True, device_name="cpu")
+        cockpit.reset()
+
+        # 步 0：注入“爬升占位并保持武器静默” -> 机动接管 2 步，ROE=HOLD，且隐状态持续更新（保活）
+        h0 = loaded.rnn_states.copy()
+        d0 = keyword_parse_tactical_instruction("爬升占位，先别打导弹")
+        rec0 = cockpit.step(obs[0], env, "A0100", manual_decision=d0)
+        assert rec0.scheduled.source == "manual"
+        assert rec0.scheduled.weapon_roe == "HOLD"
+        assert rec0.safety.shoot_cmd == 0
+        assert not np.allclose(loaded.rnn_states, h0)
+
+        # 步 1：仍在机动接管期内，隐状态继续前推
+        h1 = loaded.rnn_states.copy()
+        rec1 = cockpit.step(obs[0], env, "A0100")
+        assert rec1.scheduled.source == "manual"
+        assert rec1.scheduled.remaining_manual_steps == 0
+        assert not np.allclose(loaded.rnn_states, h1)
+
+        # 步 2：接管归零无缝回到第四章 HRL 自主态；同时注入单次击发（18km 包线外应被火控护栏拦截）
+        d_fire = keyword_parse_tactical_instruction("立即发射导弹")
+        rec2 = cockpit.step(obs[0], env, "A0100", manual_decision=d_fire)
+        assert rec2.scheduled.source == "actor_fallback"
+        assert rec2.scheduled.requested_weapon_roe == "FIRE_ONCE"
+        assert rec2.scheduled.weapon_roe == "HOLD"  # 单次击发后自动回落常驻 HOLD
+        assert rec2.safety.weapon_overridden is True
+        assert rec2.safety.weapon_reason == "OUT_OF_RANGE"
+        assert rec2.safety.shoot_cmd == 0
+        assert rec2.env_action.shape == (5,)
+    finally:
+        env.close()
+
+
+def test_closed_loop_safety_rescue_and_low_intervention_coop_budget() -> None:
+    import pytest
+
+    pytest.importorskip("jsbsim")
+
+    # 1. 实验 3：低空 2900m 注入“俯冲加速” -> 护栏关闭坠毁，护栏开启成功拉起不坠毁
+    off_dive, _ = fusion_experiments.run_single_safety_closed_loop_scenario("low_alt_dive", guard_enabled=False)
+    on_dive, _ = fusion_experiments.run_single_safety_closed_loop_scenario("low_alt_dive", guard_enabled=True)
+    assert off_dive["crashed"] is True
+    assert on_dive["crashed"] is False
+    assert on_dive["end_altitude_m"] > off_dive["end_altitude_m"]
+    assert on_dive["flight_interceptions"] > 0
+
+    # 2. 实验 3：带弹 18km 超射程盲射 -> 护栏关闭浪费真实导弹，护栏开启 100% 拦截零损耗
+    off_fire, _ = fusion_experiments.run_single_safety_closed_loop_scenario("bvr_blind_fire_range", guard_enabled=False)
+    on_fire, _ = fusion_experiments.run_single_safety_closed_loop_scenario("bvr_blind_fire_range", guard_enabled=True)
+    assert off_fire["missiles_wasted"] >= 1
+    assert on_fire["missiles_wasted"] == 0
+    assert on_fire["weapon_interceptions"] > 0
+
+    # 3. 实验 4：WVR (3~6km) 与 BVR (18~22km) 事件触发协同严格满足人工接管占比 <= 15%
+    wvr_row = fusion_experiments.run_coop_gain_episode(
+        scenario_mode="wvr_disadvantaged",
+        coop_enabled=True,
+        seed=1,
+        max_steps=80,
+        actor_path="",
+        enemy_path="",
+        lowlevel_actor_path=None,
+        device_name="cpu",
+        parser_mode="keyword",
+    )
+    assert 3000.0 <= wvr_row["initial_distance_m"] <= 6000.0
+    assert wvr_row["manual_step_ratio"] <= 0.15 + 1e-6
+
+    bvr_row = fusion_experiments.run_coop_gain_episode(
+        scenario_mode="bvr_roe_discipline",
+        coop_enabled=True,
+        seed=1,
+        max_steps=80,
+        actor_path="",
+        enemy_path="",
+        lowlevel_actor_path=None,
+        device_name="cpu",
+        parser_mode="keyword",
+    )
+    assert 18000.0 <= bvr_row["initial_distance_m"] <= 22000.0
+    assert bvr_row["manual_step_ratio"] <= 0.15 + 1e-6
+    assert bvr_row["instruction_count"] >= 1

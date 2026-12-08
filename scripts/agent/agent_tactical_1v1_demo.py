@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """
-python scripts/agent/agent_tactical_1v1_demo.py --render-mode real_time
+第五章座舱级“人-LLM-HRL”实时共驾闭环演示脚本（支持无武器与带弹双场景、正交双通道指令与统一三维子目标总线）：
+    python scripts/agent/agent_tactical_1v1_demo.py --scenario-name 1v1/NoWeapon/HierarchySelfplay --actor-path <ckpt> --render-mode txt
+    python scripts/agent/agent_tactical_1v1_demo.py --scenario-name 1v1/ShootMissile/HierarchySelfplay --actor-path <ckpt> --render-mode real_time
 """
 from __future__ import annotations
 
@@ -20,31 +22,49 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agent_system.cockpit_loop import (
+    CockpitAgentController,
+    EnemyCockpitController,
+    apply_custom_initial_states,
+    make_cockpit_env,
+)
 from agent_system.llm import SiliconFlowClient
 from agent_system.settings import AgentSettings, DEFAULT_TACTICAL_ACTOR_PATH
-from agent_system.tactical_actions import ACTION_BY_ID, action_chinese_name, action_name, parse_action_reference
+from agent_system.tactical_actions import (
+    ACTION_BY_ID,
+    action_chinese_name,
+    action_name,
+    parse_action_reference,
+    weapon_roe_chinese_name,
+)
 from agent_system.tactical_parser import TacticalDecision, decision_to_log, parse_tactical_instruction
-from agent_system.tactical_policy import TacticalActorPolicy, resolve_actor_checkpoint_path
-from agent_system.tactical_safety import apply_tactical_safety, state_from_env
-from agent_system.tactical_scheduler import TacticalActionScheduler
+from agent_system.tactical_policy import HierarchicalSubgoalPolicy, resolve_actor_checkpoint_path
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="1v1 LLM-Agent tactical demo with actor fallback.")
+    parser = argparse.ArgumentParser(description="1v1 cockpit Human-LLM-HRL shared autonomy demo.")
     parser.add_argument(
         "--actor-path",
         default=str(DEFAULT_TACTICAL_ACTOR_PATH),
-        help="TacticalHierarchySelfplay actor_latest.pt 文件路径，或包含 actor_latest.pt 的 files 目录。",
+        help="第四章 HierarchySelfplay（[3,7,5] 无武器/带弹）或旧版 TacticalHierarchySelfplay 权重路径。",
     )
     parser.add_argument(
         "--enemy-path",
         default=None,
-        help="敌机 tactical actor 路径；不传时复用 --actor-path。显式传 --enemy-action 时该参数不参与敌机决策。",
+        help="敌机策略权重路径；不传时复用 --actor-path。显式传 --enemy-action 时优先使用固定战术动作。",
     )
-    parser.add_argument("--scenario-name", default="1v1/NoWeapon/TacticalHierarchySelfplay")
+    parser.add_argument(
+        "--lowlevel-actor-path",
+        default=None,
+        help="第三章低层姿态控制器权重路径；默认使用 envs/JSBSim/model/actor_heading.pt。",
+    )
+    parser.add_argument("--scenario-name", default="1v1/NoWeapon/HierarchySelfplay")
     parser.add_argument("--agent-id", default="A0100")
     parser.add_argument("--enemy-action", default=None, help="敌机固定战术动作；传入后优先于 --enemy-path。")
     parser.add_argument("--hold-steps", type=int, default=10)
+    parser.add_argument("--initial-roe", choices=["AUTO", "HOLD"], default="AUTO")
+    parser.add_argument("--initial-distance-m", type=float, default=None, help="可选初始间距（米）；无武器建议 4500，带弹建议 20000。")
+    parser.add_argument("--radar-level", type=int, default=0, help="可选机载雷达退化档位（0..5）。")
     parser.add_argument("--max-steps", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--device", default="auto", help="auto / cpu / cuda:0")
@@ -55,6 +75,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--status-interval", type=int, default=0, help="终端状态打印间隔；0 表示只在人工指令或安全覆盖时打印。")
     parser.add_argument("--verbose-steps", action="store_true", help="每个仿真步都打印状态，主要用于调试。")
     parser.add_argument("--disable-llm", action="store_true", help="只使用关键词解析，不调用 LLM。")
+    parser.add_argument("--disable-safety", action="store_true", help="关闭双层航电安全护栏（仅用于对照调试）。")
     return parser
 
 
@@ -83,27 +104,19 @@ def drain_latest_instruction(input_queue: queue.Queue[str]) -> str | None:
             return latest
 
 
-def resolve_agent_index(env: SingleCombatEnv, agent_id: str) -> int:
+def resolve_agent_index(env, agent_id: str) -> int:
     ordered_ids = (env.ego_ids + env.enm_ids)[: env.num_agents]
     if agent_id not in ordered_ids:
         raise ValueError(f"agent-id {agent_id} 不在当前 1v1 环境智能体列表中: {ordered_ids}")
     return ordered_ids.index(agent_id)
 
 
-def resolve_opponent_index(env: SingleCombatEnv, agent_id: str) -> int:
+def resolve_opponent_index(env, agent_id: str) -> int:
     ordered_ids = (env.ego_ids + env.enm_ids)[: env.num_agents]
     opponent_indices = [index for index, current_agent_id in enumerate(ordered_ids) if current_agent_id != agent_id]
     if len(opponent_indices) != 1:
         raise ValueError(f"当前 demo 只支持 1v1，无法为 {agent_id} 唯一确定敌机: {ordered_ids}")
     return opponent_indices[0]
-
-
-def build_action_array(env: SingleCombatEnv, *, agent_id: str, own_action_id: int, enemy_action_id: int) -> np.ndarray:
-    ordered_ids = (env.ego_ids + env.enm_ids)[: env.num_agents]
-    actions = []
-    for current_agent_id in ordered_ids:
-        actions.append(own_action_id if current_agent_id == agent_id else enemy_action_id)
-    return np.asarray(actions, dtype=np.int64)
 
 
 def make_client(disable_llm: bool) -> SiliconFlowClient | None:
@@ -148,47 +161,82 @@ def main(argv: list[str] | None = None) -> int:
         if fixed_enemy_action_id is None:
             raise ValueError(f"无法识别 enemy-action: {args.enemy_action}")
 
-    actor_path = resolve_actor_checkpoint_path(args.actor_path)
-    enemy_path = resolve_actor_checkpoint_path(args.enemy_path or args.actor_path)
+    actor_path = resolve_actor_checkpoint_path(args.actor_path) if args.actor_path else None
+    enemy_path = resolve_actor_checkpoint_path(args.enemy_path or args.actor_path) if (args.enemy_path or args.actor_path) else None
     log_path = resolve_repo_path(args.log_path)
     acmi_path = resolve_repo_path(args.acmi_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     acmi_path.parent.mkdir(parents=True, exist_ok=True)
 
-    from envs.JSBSim.envs import SingleCombatEnv
+    env, is_shoot = make_cockpit_env(args.scenario_name, seed=args.seed, radar_level=args.radar_level)
+    obs_dim = int(env.observation_space.shape[0])
 
-    env = SingleCombatEnv(args.scenario_name)
-    env.seed(args.seed)
-    policy = TacticalActorPolicy.load(actor_path, env, device_name=args.device)
-    enemy_policy = None if fixed_enemy_action_id is not None else TacticalActorPolicy.load(enemy_path, env, device_name=args.device)
-    scheduler = TacticalActionScheduler(hold_steps=args.hold_steps)
+    own_policy = (
+        HierarchicalSubgoalPolicy.load(
+            actor_path, obs_dim=obs_dim, is_shoot=is_shoot, device_name=args.device
+        )
+        if actor_path is not None and actor_path.exists()
+        else None
+    )
+    enemy_policy = (
+        HierarchicalSubgoalPolicy.load(
+            enemy_path, obs_dim=obs_dim, is_shoot=is_shoot, device_name=args.device
+        )
+        if fixed_enemy_action_id is None and enemy_path is not None and enemy_path.exists()
+        else None
+    )
+
+    cockpit = CockpitAgentController(
+        policy=own_policy,
+        lowlevel_actor_path=args.lowlevel_actor_path,
+        device_name="cpu",
+        hold_steps=args.hold_steps,
+        initial_weapon_roe=args.initial_roe,
+        is_shoot=is_shoot,
+        missile_aware=is_shoot,
+        enable_flight_guard=not args.disable_safety,
+        enable_weapon_guard=not args.disable_safety,
+    )
+    enemy = EnemyCockpitController(
+        policy=enemy_policy,
+        fixed_action_id=fixed_enemy_action_id,
+        lowlevel_actor_path=args.lowlevel_actor_path,
+        device_name="cpu",
+        is_shoot=is_shoot,
+        missile_aware=is_shoot,
+    )
+
     input_queue = start_input_thread()
     client = make_client(args.disable_llm)
     tacview = None
-
     if args.render_mode == "real_time":
         from runner.tacview import Tacview
 
         tacview = Tacview()
 
-    print("1v1 LLM-Agent tactical demo started.")
-    print("输入中文战术短句后回车可临时接管；直接不输入时使用 actor fallback。输入 quit/exit/退出 结束。")
-    print("终端默认低频打印状态，完整逐步记录写入 JSONL 日志；如需逐步刷屏可加 --verbose-steps。")
-    print(f"actor: {actor_path}")
-    if fixed_enemy_action_id is None:
-        print(f"enemy actor: {enemy_path}")
-    else:
-        print(f"enemy fixed action: {fixed_enemy_action_id}:{action_chinese_name(fixed_enemy_action_id)}")
-    print(f"log: {log_path}")
+    print("1v1 cockpit Human-LLM-HRL shared autonomy demo started.")
+    print("支持正交双通道指令：机动原语（如“向左防御转弯”“高悠悠”）与武器 ROE（“武器静默”“允许自由开火”“立即发射导弹”）。")
+    print("输入 quit/exit/退出 结束演示。")
+    print(f"scenario: {args.scenario_name} (shoot={is_shoot}), actor: {actor_path} (mode={own_policy.policy_mode if own_policy else 'rule_fallback'})")
+    print(f"enemy: {enemy.source_label}, log: {log_path}")
 
-    obs = env.reset()
-    policy.reset()
-    if enemy_policy is not None:
-        enemy_policy.reset()
+    default_distance = 20000.0 if is_shoot else 4500.0
+    if args.initial_distance_m is not None or not is_shoot:
+        obs = apply_custom_initial_states(
+            env,
+            distance_m=float(args.initial_distance_m if args.initial_distance_m is not None else default_distance),
+            ego_id=args.agent_id,
+        )
+    else:
+        obs = env.reset()
+    cockpit.reset()
+    enemy.reset()
+
     agent_index = resolve_agent_index(env, args.agent_id)
     enemy_index = resolve_opponent_index(env, args.agent_id)
+    ordered_ids = (env.ego_ids + env.enm_ids)[: env.num_agents]
+    enemy_id = ordered_ids[enemy_index]
     dones = np.zeros((env.num_agents, 1), dtype=bool)
-    last_safe_action_id = 0
 
     if args.render_mode == "txt":
         env.render(mode="txt", filepath=str(acmi_path))
@@ -203,15 +251,14 @@ def main(argv: list[str] | None = None) -> int:
                     "event": "start",
                     "time": datetime.now().isoformat(timespec="seconds"),
                     "scenario_name": args.scenario_name,
+                    "is_shoot": is_shoot,
                     "agent_id": args.agent_id,
-                    "actor_path": str(actor_path),
-                    "enemy_source": "fixed_action" if fixed_enemy_action_id is not None else "enemy_actor",
-                    "enemy_path": str(enemy_path) if fixed_enemy_action_id is None else "",
-                    "enemy_fixed_action_id": fixed_enemy_action_id,
-                    "enemy_fixed_action_name": action_name(fixed_enemy_action_id) if fixed_enemy_action_id is not None else "",
+                    "actor_path": str(actor_path) if actor_path else "",
+                    "policy_mode": own_policy.policy_mode if own_policy else "rule_fallback",
+                    "enemy_source": enemy.source_label,
                     "hold_steps": args.hold_steps,
-                    "status_interval": args.status_interval,
-                    "verbose_steps": args.verbose_steps,
+                    "initial_roe": args.initial_roe,
+                    "safety_enabled": not args.disable_safety,
                 },
             )
 
@@ -228,58 +275,53 @@ def main(argv: list[str] | None = None) -> int:
                         agent_id=args.agent_id,
                     )
                     if not manual_decision.valid:
-                        print(f"[manual ignored] {raw_instruction}: {manual_decision.reason}")
+                        print(f"[manual rejected] {raw_instruction}: {manual_decision.reason}")
 
-                actor_action_id = policy.act(obs[agent_index])
-                if fixed_enemy_action_id is None:
-                    if enemy_policy is None:
-                        raise RuntimeError("enemy_policy 未初始化")
-                    enemy_action_id = enemy_policy.act(obs[enemy_index])
-                    enemy_source = "enemy_actor"
-                else:
-                    enemy_action_id = fixed_enemy_action_id
-                    enemy_source = "fixed_action"
-                scheduled = scheduler.select(actor_action_id=actor_action_id, manual_decision=manual_decision)
-                state = state_from_env(env, args.agent_id)
-                safety = apply_tactical_safety(
-                    scheduled.action_id,
-                    state=state,
-                    fallback_action_id=last_safe_action_id,
-                )
-                last_safe_action_id = safety.action_id
+                step_record = cockpit.step(obs[agent_index], env, args.agent_id, manual_decision=manual_decision)
+                enemy_action, enemy_tactical_id = enemy.act(obs[enemy_index], env, enemy_id)
 
-                actions = build_action_array(
-                    env,
-                    agent_id=args.agent_id,
-                    own_action_id=safety.action_id,
-                    enemy_action_id=enemy_action_id,
-                )
-                obs, rewards, dones, info = env.step(actions)
+                actions = [None, None]
+                actions[agent_index] = step_record.env_action
+                actions[enemy_index] = enemy_action
+                obs, rewards, dones, info = env.step(np.asarray(actions, dtype=np.int64))
 
                 if args.render_mode == "txt":
                     env.render(mode="txt", filepath=str(acmi_path))
                 elif args.render_mode == "real_time":
                     env.render(mode="real_time", tacview=tacview)
 
+                g_raw = step_record.safety.original_delta_control
+                g_safe = step_record.safety.delta_control
                 log_payload = {
                     "event": "step",
                     "step": int(env.current_step),
-                    "source": scheduled.source,
+                    "source": step_record.scheduled.source,
                     "instruction": raw_instruction or "",
-                    "actor_action_id": actor_action_id,
-                    "actor_action_name": action_name(actor_action_id),
-                    "enemy_source": enemy_source,
-                    "enemy_action_id": enemy_action_id,
-                    "enemy_action_name": action_name(enemy_action_id),
-                    "enemy_action_cn": action_chinese_name(enemy_action_id),
-                    "scheduled_action_id": scheduled.action_id,
-                    "scheduled_action_name": action_name(scheduled.action_id),
-                    "final_action_id": safety.action_id,
-                    "final_action_name": action_name(safety.action_id),
-                    "final_action_cn": action_chinese_name(safety.action_id),
-                    "safety_overridden": safety.overridden,
-                    "safety_reason": safety.reason,
-                    "remaining_manual_steps": scheduled.remaining_manual_steps,
+                    "maneuver_action_id": step_record.scheduled.maneuver_action_id,
+                    "maneuver_action_name": (
+                        action_name(step_record.scheduled.maneuver_action_id)
+                        if step_record.scheduled.maneuver_action_id is not None
+                        else "SUBGOAL_RL"
+                    ),
+                    "weapon_roe": step_record.scheduled.weapon_roe,
+                    "requested_weapon_roe": step_record.scheduled.requested_weapon_roe,
+                    "subgoal_raw": [float(v) for v in g_raw],
+                    "subgoal_safe": [float(v) for v in g_safe],
+                    "shoot_raw": int(step_record.safety.original_shoot_cmd),
+                    "shoot_safe": int(step_record.safety.shoot_cmd),
+                    "safety_overridden": bool(step_record.safety.overridden),
+                    "flight_reasons": list(step_record.safety.flight_reasons),
+                    "weapon_reason": step_record.safety.weapon_reason,
+                    "safety_reason": step_record.safety.reason,
+                    "remaining_manual_steps": int(step_record.scheduled.remaining_manual_steps),
+                    "altitude_m": float(step_record.safety_state.altitude_m),
+                    "speed_mps": float(step_record.safety_state.speed_mps),
+                    "roll_deg": float(step_record.roll_deg),
+                    "nz_g": float(step_record.nz_g),
+                    "remaining_missiles": int(step_record.safety_state.remaining_missiles),
+                    "hidden_state_norm": float(step_record.hidden_state_norm),
+                    "enemy_source": enemy.source_label,
+                    "enemy_tactical_id": enemy_tactical_id,
                     "reward": np.asarray(rewards).reshape(-1).astype(float).tolist(),
                     "done": np.asarray(dones).reshape(-1).astype(bool).tolist(),
                 }
@@ -292,14 +334,19 @@ def main(argv: list[str] | None = None) -> int:
                     status_interval=args.status_interval,
                     verbose_steps=args.verbose_steps,
                     had_instruction=manual_decision is not None,
-                    safety_overridden=safety.overridden,
+                    safety_overridden=step_record.safety.overridden,
                 ):
+                    maneuver_label = (
+                        f"{step_record.scheduled.maneuver_action_id}:{ACTION_BY_ID[step_record.scheduled.maneuver_action_id].chinese_name}"
+                        if step_record.scheduled.maneuver_action_id is not None
+                        else "HRL子目标"
+                    )
                     print(
-                        f"[step {env.current_step:04d}] source={scheduled.source} "
-                        f"action={safety.action_id}:{ACTION_BY_ID[safety.action_id].chinese_name} "
-                        f"actor={actor_action_id}:{ACTION_BY_ID[actor_action_id].chinese_name} "
-                        f"enemy={enemy_action_id}:{ACTION_BY_ID[enemy_action_id].chinese_name}({enemy_source})"
-                        + (f" override={safety.reason}" if safety.overridden else "")
+                        f"[step {env.current_step:04d}] src={step_record.scheduled.source} "
+                        f"maneuver={maneuver_label} roe={step_record.scheduled.weapon_roe}({weapon_roe_chinese_name(step_record.scheduled.weapon_roe)}) "
+                        f"g_safe=[dh={g_safe[0]:+.2f}, dpsi={np.rad2deg(g_safe[1]):+.1f}°, dv={g_safe[2]:+.2f}] "
+                        f"shoot={step_record.safety.shoot_cmd} h={step_record.safety_state.altitude_m:.0f}m u={step_record.safety_state.speed_mps:.0f}m/s"
+                        + (f" [SAFE: {step_record.safety.reason}]" if step_record.safety.overridden else "")
                     )
 
                 if args.step_sleep > 0:

@@ -259,9 +259,12 @@ def test_training_decoupled_eval_and_resume(tmp_path, scenario, vector_type, joi
         ["--env-name", "SingleCombat", "--scenario-name", "1v1/NoWeapon/Selfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
         ["--env-name", "SingleCombat", "--scenario-name", "1v1/NoWeapon/HierarchySelfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
         ["--env-name", "SingleCombat", "--scenario-name", "1v1/NoWeapon/TacticalHierarchySelfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp", "--combat-radar-degradation"],
+        ["--env-name", "SingleCombat", "--scenario-name", "1v1/ShootMissile/Selfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
+        ["--env-name", "SingleCombat", "--scenario-name", "1v1/ShootMissile/HierarchySelfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp", "--combat-radar-degradation"],
+        ["--env-name", "SingleCombat", "--scenario-name", "1v1/ShootMissile/TacticalHierarchySelfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
     ],
 )
-def test_cli_accepts_supported_unarmed_selfplay_scenarios(valid_cli):
+def test_cli_accepts_supported_selfplay_scenarios(valid_cli):
     parsed = parse_args(valid_cli, get_config())
     assert parsed.selfplay_algorithm == "mix_pfsp"
 
@@ -271,7 +274,7 @@ def test_cli_accepts_supported_unarmed_selfplay_scenarios(valid_cli):
     [
         ["--selfplay-algorithm", "mix_pfsp"],
         ["--env-name", "SingleCombat", "--scenario-name", "1v1/NoWeapon/vsBaseline", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
-        ["--env-name", "SingleCombat", "--scenario-name", "1v1/ShootMissile/Selfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
+        ["--env-name", "SingleCombat", "--scenario-name", "1v1/DodgeMissile/HierarchySelfplay", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
         ["--env-name", "MultipleCombat", "--scenario-name", "2v2/NoWeapon/Selfplay", "--algorithm-name", "mappo", "--use-selfplay", "--selfplay-algorithm", "mix_pfsp"],
     ],
 )

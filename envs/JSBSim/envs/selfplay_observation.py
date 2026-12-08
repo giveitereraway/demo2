@@ -12,9 +12,11 @@ from .singlecombat_env import (
 
 
 SELFPLAY_SCENARIO = "1v1/NoWeapon/Selfplay"
+HIERARCHY_SELFPLAY_SCENARIO = "1v1/NoWeapon/HierarchySelfplay"
 TACTICAL_SELFPLAY_SCENARIO = "1v1/NoWeapon/TacticalHierarchySelfplay"
 UNARMED_SELFPLAY_TASKS = {
     SELFPLAY_SCENARIO: "singlecombat",
+    HIERARCHY_SELFPLAY_SCENARIO: "hierarchical_singlecombat",
     TACTICAL_SELFPLAY_SCENARIO: "tactical_hierarchical_singlecombat",
 }
 OWN_SHIP_STATE = slice(0, 9)
@@ -89,7 +91,7 @@ class SelfplayOwnshipDegradationEnv(SingleCombatEnv):
 
     def __init__(self, config_name: str, *, degradation_level: int | None = None, lowlevel_actor_path=None):
         if config_name not in UNARMED_SELFPLAY_TASKS:
-            raise ValueError("本机状态退化仅支持无武器 Selfplay 和 TacticalHierarchySelfplay")
+            raise ValueError("本机状态退化仅支持无武器 Selfplay、HierarchySelfplay 和 TacticalHierarchySelfplay")
         self._config_name = config_name
         self.degradation_level = degradation_level
         self._episode_level = 0
@@ -143,7 +145,7 @@ class SelfplayJointDegradationEnv(SingleCombatEnv):
 
     def __init__(self, config_name: str, *, degradation_level: int | None = None, lowlevel_actor_path=None):
         if config_name not in UNARMED_SELFPLAY_TASKS:
-            raise ValueError("联合观测退化仅支持无武器 Selfplay 和 TacticalHierarchySelfplay")
+            raise ValueError("联合观测退化仅支持无武器 Selfplay、HierarchySelfplay 和 TacticalHierarchySelfplay")
         if degradation_level is not None and not 0 <= degradation_level <= JOINT_DEGRADATION_MAX_LEVEL:
             raise ValueError(f"联合观测退化档位必须在 [0, {JOINT_DEGRADATION_MAX_LEVEL}] 范围内")
         self._config_name = config_name

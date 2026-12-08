@@ -9,7 +9,7 @@ import subprocess
 import sys
 import contextlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -488,6 +488,15 @@ class ActorController(TacticalMissileAwareMixin):
     actor: PPOActor
     lowlevel_policy: Optional[PPOActor]
     device: torch.device
+    norm_delta_altitude: np.ndarray = field(
+        default_factory=lambda: np.array([0.1, 0.0, -0.1], dtype=np.float32)
+    )
+    norm_delta_heading: np.ndarray = field(
+        default_factory=lambda: np.array([-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6], dtype=np.float32)
+    )
+    norm_delta_velocity: np.ndarray = field(
+        default_factory=lambda: np.array([0.05, 0.0, -0.05], dtype=np.float32)
+    )
 
     def reset(self) -> None:
         # 根据策略实际 state_shape 清空记忆状态，兼容 GRU、注意力与门控递归注意力。
@@ -543,20 +552,13 @@ class ActorController(TacticalMissileAwareMixin):
         if self.lowlevel_policy is None:
             raise RuntimeError(f"{self.name} 是分层 actor，但未加载低层控制器。")
 
-        delta_altitude = np.array([0.1, 0.0, -0.1], dtype=np.float32)
-        delta_heading = np.array(
-            [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6],
-            dtype=np.float32,
-        )
-        delta_velocity = np.array([0.05, 0.0, -0.05], dtype=np.float32)
-
-        # 分层高层动作含义：高度变化、航向变化、速度变化。
+        # 分层高层动作含义：高度变化、航向变化、速度变化（动态读取场景子目标网格，兼容 [3,5,3] 与 [3,7,5]）。
         high_action = high_action.astype(np.int64)
         delta_control = np.array(
             [
-                delta_altitude[high_action[0]],
-                delta_heading[high_action[1]],
-                delta_velocity[high_action[2]],
+                self.norm_delta_altitude[high_action[0]],
+                self.norm_delta_heading[high_action[1]],
+                self.norm_delta_velocity[high_action[2]],
             ],
             dtype=np.float32,
         )
@@ -656,26 +658,71 @@ def load_controller(
     if not actor_path.exists():
         raise FileNotFoundError(f"{name} actor 文件不存在: {actor_path}")
 
-    # 用 actor 自己的训练场景读取 observation/action space。
+    # 用 actor 自己的训练场景读取 observation/action space 与分层子目标网格。
     actor_env = SingleCombatEnv(scenario_name)
+    state_dict = torch.load(str(actor_path), map_location=device, weights_only=True)
     try:
         task_name = getattr(actor_env.config, "task", "")
         family = task_family(task_name)
         obs_dim = int(actor_env.observation_space.shape[0])
-        actor_action_dim = action_dim(actor_env.action_space)
+        effective_act_space = actor_env.action_space
+        norm_delta_altitude = np.asarray(
+            getattr(actor_env.task, "norm_delta_altitude", [0.1, 0.0, -0.1]),
+            dtype=np.float32,
+        )
+        norm_delta_heading = np.asarray(
+            getattr(
+                actor_env.task,
+                "norm_delta_heading",
+                [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6],
+            ),
+            dtype=np.float32,
+        )
+        norm_delta_velocity = np.asarray(
+            getattr(actor_env.task, "norm_delta_velocity", [0.05, 0.0, -0.05]),
+            dtype=np.float32,
+        )
+
+        # 自动兼容历史 [3, 5, 3] 分层子目标权重，便于与新版 [3, 7, 5] 权重跨代同场对战。
+        if task_name.startswith("hierarchical_") and all(
+            f"act.action_outs.{idx}.logits_net.weight" in state_dict for idx in range(3)
+        ):
+            ckpt_dims = tuple(
+                int(state_dict[f"act.action_outs.{idx}.logits_net.weight"].shape[0])
+                for idx in range(3)
+            )
+            env_dims = (
+                len(norm_delta_altitude),
+                len(norm_delta_heading),
+                len(norm_delta_velocity),
+            )
+            if ckpt_dims == (3, 5, 3) and env_dims != (3, 5, 3):
+                legacy_sub = spaces.MultiDiscrete([3, 5, 3])
+                effective_act_space = (
+                    spaces.Tuple([legacy_sub, spaces.Discrete(2)])
+                    if "shoot" in task_name
+                    else legacy_sub
+                )
+                norm_delta_altitude = np.array([0.1, 0.0, -0.1], dtype=np.float32)
+                norm_delta_heading = np.array(
+                    [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6], dtype=np.float32
+                )
+                norm_delta_velocity = np.array([0.05, 0.0, -0.05], dtype=np.float32)
+
+        actor_action_dim = action_dim(effective_act_space)
         actor_args = build_actor_args_from_checkpoint(
             actor_path,
             actor_env.observation_space,
-            actor_env.action_space,
+            effective_act_space,
             default_use_prior=True,
         )
         actor = PPOActor(
             actor_args,
             actor_env.observation_space,
-            actor_env.action_space,
+            effective_act_space,
             device=device,
         )
-        actor.load_state_dict(torch.load(str(actor_path), map_location=device))
+        actor.load_state_dict(state_dict)
         actor.eval()
     finally:
         actor_env.close()
@@ -695,6 +742,9 @@ def load_controller(
         actor=actor,
         lowlevel_policy=lowlevel_policy,
         device=device,
+        norm_delta_altitude=norm_delta_altitude,
+        norm_delta_heading=norm_delta_heading,
+        norm_delta_velocity=norm_delta_velocity,
     )
     controller.reset()
     return controller

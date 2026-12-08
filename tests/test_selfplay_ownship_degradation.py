@@ -5,6 +5,7 @@ import pytest
 
 from config import get_config
 from envs.JSBSim.envs.selfplay_observation import (
+    HIERARCHY_SELFPLAY_SCENARIO,
     JOINT_DEGRADATION_MAX_LEVEL,
     JOINT_TRAIN_PROBABILITIES,
     OWN_SHIP_TRAIN_PROBABILITIES,
@@ -111,12 +112,26 @@ def test_joint_degradation_cli_validation_and_mutual_exclusion():
         parse_train_args(base_cli + ["--selfplay-ownship-degradation"], get_config())
     with pytest.raises(SystemExit):
         parse_train_args(base_cli + ["--combat-radar-degradation"], get_config())
+    parsed_hier = parse_train_args(
+        [
+            "--env-name", "SingleCombat",
+            "--algorithm-name", "ppo",
+            "--scenario-name", HIERARCHY_SELFPLAY_SCENARIO,
+            "--use-selfplay",
+            "--policy-loss", "spo",
+            "--memory-encoder", "igru",
+            "--selfplay-joint-degradation",
+        ],
+        get_config(),
+    )
+    assert parsed_hier.selfplay_joint_degradation is True
+
     with pytest.raises(SystemExit):
         parse_train_args(
             [
                 "--env-name", "SingleCombat",
                 "--algorithm-name", "ppo",
-                "--scenario-name", "1v1/NoWeapon/HierarchySelfplay",
+                "--scenario-name", "1v1/ShootMissile/HierarchySelfplay",
                 "--use-selfplay",
                 "--selfplay-joint-degradation",
             ],
@@ -126,7 +141,7 @@ def test_joint_degradation_cli_validation_and_mutual_exclusion():
 
 def test_joint_degradation_env_rejects_invalid_scenario_or_level():
     with pytest.raises(ValueError):
-        SelfplayJointDegradationEnv("1v1/NoWeapon/HierarchySelfplay")
+        SelfplayJointDegradationEnv("1v1/ShootMissile/HierarchySelfplay")
     with pytest.raises(ValueError):
         SelfplayJointDegradationEnv("1v1/NoWeapon/Selfplay", degradation_level=JOINT_DEGRADATION_MAX_LEVEL + 1)
 
@@ -154,13 +169,17 @@ def test_joint_degradation_env_step_perturbs_both_ownship_and_radar_obs():
         env.close()
 
 
+@pytest.mark.parametrize(("scenario", "action"), [
+    (TACTICAL_SELFPLAY_SCENARIO, np.zeros((2, 1), dtype=np.int64)),
+    (HIERARCHY_SELFPLAY_SCENARIO, np.array([[1, 3, 2], [1, 3, 2]], dtype=np.int64)),
+])
 @pytest.mark.parametrize(("flag", "env_type", "has_radar"), [
     ("--selfplay-ownship-degradation", SelfplayOwnshipDegradationEnv, False),
     ("--selfplay-joint-degradation", SelfplayJointDegradationEnv, True),
 ])
-def test_tactical_selfplay_ownship_degradation_stays_in_high_level_obs(flag, env_type, has_radar):
+def test_tactical_selfplay_ownship_degradation_stays_in_high_level_obs(scenario, action, flag, env_type, has_radar):
     args = parse_train_args([
-        "--env-name", "SingleCombat", "--scenario-name", TACTICAL_SELFPLAY_SCENARIO,
+        "--env-name", "SingleCombat", "--scenario-name", scenario,
         "--use-selfplay", "--use-eval", "--n-rollout-threads", "1", "--n-eval-rollout-threads", "1",
         "--policy-loss", "spo", "--memory-encoder", "igru", flag,
     ], get_config())
@@ -182,7 +201,6 @@ def test_tactical_selfplay_ownship_degradation_stays_in_high_level_obs(flag, env
         assert isinstance(env, env_type)
         assert env.degradation_level == 2
         obs = env.reset()
-        action = np.zeros((2, 1), dtype=np.int64)
         ownship_changed = False
         for _ in range(6):
             task_obs = np.stack([env.task.get_obs(env, agent_id) for agent_id in env.agents])

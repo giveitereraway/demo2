@@ -1,6 +1,11 @@
 # task config
 task: hierarchical_singlecombat_shoot
 
+# 高层三维物理子目标离散网格（基于底层 actor_heading.pt 5秒阶跃辨识校准）
+subgoal_altitude_levels: [-0.10, 0.0, 0.10]
+subgoal_heading_levels_deg: [-45.0, -12.0, -5.0, 0.0, 5.0, 12.0, 45.0]
+subgoal_velocity_levels: [-0.15, -0.05, 0.0, 0.08, 0.15]
+
 # simulation config
 sim_freq: 60
 agent_interaction_steps: 12 # step 0.2s

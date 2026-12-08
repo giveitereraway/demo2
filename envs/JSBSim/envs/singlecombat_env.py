@@ -282,7 +282,11 @@ class SingleCombatRadarDegradationEnv(SingleCombatEnv):
         super().__init__(config_name, lowlevel_actor_path=lowlevel_actor_path)
         self._share_episode_level = (
             shared_episode_level
-            and self.config.task == "tactical_hierarchical_singlecombat"
+            and self.config.task in {
+                "tactical_hierarchical_singlecombat",
+                "hierarchical_singlecombat",
+                "hierarchical_singlecombat_shoot",
+            }
             and not self.task.use_artillery
         )
 

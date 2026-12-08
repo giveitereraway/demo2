@@ -259,15 +259,15 @@ class TestSingleCombatEnv:
             lag_delta = env.task._tactical_action_to_delta_control(env, agent_id, env.task.LAG_PURSUIT)
             assert np.deg2rad(20.0) <= abs(lag_delta[1]) <= np.deg2rad(44.9)
 
-            # 左右防御横切（Beam）在迎头来袭导弹下必须严格左负右正且互为反向。
+            # 左右防御横切（Beam）在迎头来袭导弹下必须严格左负右正且互为反向（收敛在 ±60° 防止过滚转）。
             left_beam_delta = env.task._tactical_action_to_delta_control(
                 env, agent_id, env.task.DEFENSIVE_TURN_LEFT
             )
             right_beam_delta = env.task._tactical_action_to_delta_control(
                 env, agent_id, env.task.DEFENSIVE_TURN_RIGHT
             )
-            assert np.isclose(left_beam_delta[1], -np.pi / 2, atol=1e-3)
-            assert np.isclose(right_beam_delta[1], np.pi / 2, atol=1e-3)
+            assert np.isclose(left_beam_delta[1], -TacticalActionTranslator.MAX_TURN_HEADING_RAD, atol=1e-3)
+            assert np.isclose(right_beam_delta[1], TacticalActionTranslator.MAX_TURN_HEADING_RAD, atol=1e-3)
         finally:
             env.close()
 
@@ -308,8 +308,8 @@ class TestSingleCombatEnv:
             right_delta = translator._tactical_action_to_delta_control(
                 fake_env, "A0100", translator.DEFENSIVE_TURN_RIGHT
             )
-            assert np.isclose(left_delta[1], -np.pi / 2, atol=1e-5)
-            assert np.isclose(right_delta[1], np.pi / 2, atol=1e-5)
+            assert np.isclose(left_delta[1], -TacticalActionTranslator.MAX_TURN_HEADING_RAD, atol=1e-5)
+            assert np.isclose(right_delta[1], TacticalActionTranslator.MAX_TURN_HEADING_RAD, atol=1e-5)
             assert left_delta[2] > 0.0 and right_delta[2] > 0.0
 
         # 2. 近轴无死区：敌机偏右 4° 时 PURE_PURSUIT 输出约 +4° 连续航向指令，不再归零。
@@ -394,6 +394,91 @@ class TestSingleCombatEnv:
         # 低速防失速（u=140 m/s <= 155 m/s）：平飞减速被覆盖为强制补油加速。
         slow_decel = eval_safety(6000.0, [140.0, 0.0, 0.0], 140.0, translator.LEVEL_DECELERATE)
         assert slow_decel[2] >= 0.08 - 1e-6
+
+    def test_hierarchy_selfplay_calibrated_subgoal_grid_and_spo_geo_heads(self, tmp_path):
+        """验证无武器/带弹 HierarchySelfplay 使用 [3, 7, 5] 校准子目标网格，并原生激活 D=3/D=4 的 SPO-Geo。"""
+        import torch
+        from algorithms.ppo.ppo_policy import PPOPolicy
+        from algorithms.ppo.ppo_trainer import get_num_action_heads
+        from experiments.partial_observability_gru_eval import load_base_eval_module
+
+        # 1. 无武器 HierarchySelfplay：[3, 7, 5]，D=3
+        env_nw = SingleCombatEnv("1v1/NoWeapon/HierarchySelfplay")
+        try:
+            assert isinstance(env_nw.action_space, gym.spaces.MultiDiscrete)
+            assert tuple(env_nw.action_space.nvec.tolist()) == (3, 7, 5)
+            assert get_num_action_heads(env_nw.action_space) == 3
+            np.testing.assert_allclose(env_nw.task.norm_delta_altitude, [-0.10, 0.0, 0.10], atol=1e-6)
+            np.testing.assert_allclose(
+                env_nw.task.norm_delta_heading,
+                np.deg2rad([-45.0, -12.0, -5.0, 0.0, 5.0, 12.0, 45.0]),
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(env_nw.task.norm_delta_velocity, [-0.15, -0.05, 0.0, 0.08, 0.15], atol=1e-6)
+            env_nw.seed(0)
+            obs = env_nw.reset()
+            assert obs.shape == (2, 15)
+            obs2, _, _, _ = env_nw.step(np.array([[2, 6, 4], [0, 0, 0]], dtype=np.int64))
+            assert np.isfinite(obs2).all()
+
+            # 同时验证 1v1.py 动态加载新版 [3, 7, 5] 与历史 [3, 5, 3] 权重。
+            eval_mod = load_base_eval_module()
+            lowlevel = eval_mod.load_lowlevel_policy(torch.device("cpu"))
+            for tag, act_space, expected_dims in [
+                ("new_375", env_nw.action_space, (3, 7, 5)),
+                ("legacy_353", gym.spaces.MultiDiscrete([3, 5, 3]), (3, 5, 3)),
+            ]:
+                args = SimpleNamespace(
+                    lr=3e-4, gain=0.01, hidden_size="32 32", act_hidden_size="32",
+                    activation_id=1, use_feature_normalization=False, use_recurrent_policy=True,
+                    memory_encoder="igru", recurrent_hidden_size=32, recurrent_hidden_layers=1,
+                    use_prior=False, algorithm_name="ppo",
+                )
+                policy = PPOPolicy(args, env_nw.observation_space, act_space, device=torch.device("cpu"))
+                ckpt_dir = tmp_path / tag
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                ckpt_path = ckpt_dir / "actor_best.pt"
+                torch.save(policy.actor.state_dict(), ckpt_path)
+                policy.save_model_config(ckpt_dir)
+                ctrl = eval_mod.load_controller(
+                    tag, ckpt_path, "1v1/NoWeapon/HierarchySelfplay", lowlevel, torch.device("cpu")
+                )
+                assert (
+                    len(ctrl.norm_delta_altitude),
+                    len(ctrl.norm_delta_heading),
+                    len(ctrl.norm_delta_velocity),
+                ) == expected_dims
+                act_out = ctrl.act(obs[0], env=env_nw, agent_id=env_nw.ego_ids[0])
+                assert act_out.shape == (4,)
+        finally:
+            env_nw.close()
+
+        # 2. 带弹 HierarchySelfplay：Tuple([MultiDiscrete([3, 7, 5]), Discrete(2)])，D=4
+        env_shoot = SingleCombatEnv("1v1/ShootMissile/HierarchySelfplay")
+        try:
+            assert isinstance(env_shoot.action_space, gym.spaces.Tuple)
+            assert tuple(env_shoot.action_space[0].nvec.tolist()) == (3, 7, 5)
+            assert env_shoot.action_space[1].n == 2
+            assert get_num_action_heads(env_shoot.action_space) == 4
+            env_shoot.seed(0)
+            obs_s = env_shoot.reset()
+            assert obs_s.shape == (2, 21)
+            obs_s2, _, _, _ = env_shoot.step(np.array([[1, 3, 4, 0], [1, 3, 2, 0]], dtype=np.int64))
+            assert np.isfinite(obs_s2).all()
+        finally:
+            env_shoot.close()
+
+        # 3. 未配置子目标网格的历史分层场景（如 HierarchyVsBaseline）保持 [3, 5, 3] 兼容且支持 use_baseline=True。
+        env_base = SingleCombatEnv("1v1/DodgeMissile/HierarchyVsBaseline")
+        try:
+            assert tuple(env_base.action_space.nvec.tolist()) == (3, 5, 3)
+            env_base.seed(0)
+            obs_b = env_base.reset()
+            assert obs_b.shape == (1, 21)
+            obs_b2, _, _, _ = env_base.step(np.array([[1, 2, 1]], dtype=np.int64))
+            assert np.isfinite(obs_b2).all()
+        finally:
+            env_base.close()
 
     def test_shoot_missile_respects_launch_window(self):
         env = SingleCombatEnv("1v1/ShootMissile/Selfplay")
