@@ -84,6 +84,30 @@ python renders/render_1v1.py --ego-actor "$EGO_ACTOR" --enemy-actor "$ENEMY_ACTO
 ```
 This will generate a `*.acmi` file. We can use [**TacView**](https://www.tacview.net/), a universal flight analysis tool, to open the file and watch the render videos.
 
+#### 用 Dogfight 2 回放 ACMI
+
+1. 双击 Dogfight 2 发行包里的 `start.bat`，在主菜单选中 `Network mode`，按空格进入。
+2. 在仓库根目录打开终端，激活 `jsbsim` 环境，运行下方命令。把示例文件名换成自己的 `.acmi` 文件路径。
+
+```shell
+conda activate jsbsim
+python dogfight2/replay_acmi_dogfight.py "hierarchy1_follow_hierarchy2.txt.acmi"
+```
+
+默认原速播放一遍。可加 `--speed 2` 以两倍速播放，或加 `--speed 0.5` 慢放。连接失败时，将 `--host` 和 `--port` 分别设为游戏窗口左上角显示的 IP 和端口。
+
+脚本支持本项目导出的单机及双机文本 ACMI 2.1。默认将红方和蓝方映射到现有的 `ally_2` 和 `ennemy_1`，实际对应关系会打印在终端。飞机外观由 Dogfight 2 的机位决定。进入回放后，按小键盘 `1` 切到对应机位，按小键盘 `9` 切换追踪镜头。按 `Ctrl+C` 可提前结束回放。
+
+双机回放会在画面中给两架飞机显示随位置移动的标签，示例中的红方为 `[RED] A0100`，蓝方为 `[BLUE] B0100`。要同时看到两枚标签，需要让两架飞机都进入镜头。
+
+需要稳定的后方和侧方镜头时，在 `.env` 中把 `DOGFIGHT2_DIR` 设为发行包目录，再用以下命令启动游戏。
+
+```shell
+python dogfight2/launch_dogfight2.py
+```
+
+进入 `Network mode` 并照常运行 ACMI 回放。小键盘 `1` 切换所跟随的飞机，`2` 从后方跟拍，`4` 和 `6` 从两侧跟拍。这三个镜头按所选飞机的水平航向定位，保持固定距离和水平地平线。小键盘 `7` 仍可用于战术视角。
+
 ### Real-time Telemetry Rendering during Training
 
 We have added support for real-time telemetry rendering using **Tacview Advanced**. This feature allows you to visualize the training process dynamically, providing a clearer understanding of the simulation data and agent behaviors.
