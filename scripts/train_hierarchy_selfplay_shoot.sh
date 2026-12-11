@@ -1,5 +1,5 @@
 #!/bin/sh
-# 1v1 带弹纯子目标分层自博弈训练脚本（Tuple([MultiDiscrete([3, 7, 5]), Discrete(2)])，原生激活 D=4 的 SPO-Geo）
+# 1v1 带弹纯子目标分层自博弈训练脚本（Tuple([MultiDiscrete([7, 9, 5]), Discrete(2)])，原生激活 D=4 的 SPO-Geo）
 # PPO + GRU：  sh scripts/train_hierarchy_selfplay_shoot.sh ppo-gru [clean|radar] [seed] [lowlevel_actor_path]
 # SPO + IGRU： sh scripts/train_hierarchy_selfplay_shoot.sh spo-igru [clean|radar] [seed] [lowlevel_actor_path]
 #
@@ -10,7 +10,7 @@
 # 说明：
 # - clean 无雷达退化；radar 开启机载火控雷达航迹退化（--combat-radar-degradation）。
 # - 默认启用导弹发射先验（--use-prior），可通过环境变量 USE_PRIOR=0 关闭。
-# - 支持环境变量覆盖：SEED、LOWLEVEL_ACTOR_PATH、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、SELFPLAY_ALGO、
+# - 支持环境变量覆盖：SEED、LOWLEVEL_ACTOR_PATH、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、ENTROPY_COEF、SELFPLAY_ALGO、
 #   N_CHOOSE_OPPONENTS、N_EVAL_ROLLOUT_THREADS、EVAL_EPISODES、HISTORY_LENGTH、USE_PRIOR、EXP_NAME。
 
 usage() {
@@ -131,6 +131,7 @@ fi
 num_env_steps="${NUM_ENV_STEPS:-1e8}"
 ppo_epoch="${PPO_EPOCH:-4}"
 num_mini_batch="${NUM_MINI_BATCH:-5}"
+entropy_coef="${ENTROPY_COEF:-2.5e-3}"
 selfplay_algo="${cli_selfplay_algo:-${SELFPLAY_ALGO:-fsp}}"
 n_choose_opponents="${N_CHOOSE_OPPONENTS:-4}"
 n_eval_rollout_threads="${N_EVAL_ROLLOUT_THREADS:-8}"
@@ -241,7 +242,7 @@ fi
 exp="${EXP_NAME:-$default_exp}"
 lowlevel_display="${lowlevel_actor_path:-envs/JSBSim/model/actor_heading.pt (default)}"
 
-echo "env=${env}, scenario=${scenario}, algo=${algo}, selfplay=${selfplay_algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, use_prior=${use_prior}, exp=${exp}, seed=${seed}, lowlevel=${lowlevel_display}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, eval=${n_eval_rollout_threads}x${eval_episodes}"
+echo "env=${env}, scenario=${scenario}, algo=${algo}, selfplay=${selfplay_algo}, policy_loss=${policy_loss}, encoder=${encoder}, obs=${observation}, use_prior=${use_prior}, exp=${exp}, seed=${seed}, lowlevel=${lowlevel_display}, opponents=${n_choose_opponents}, ppo_epoch=${ppo_epoch}, num_mini_batch=${num_mini_batch}, entropy_coef=${entropy_coef}, eval=${n_eval_rollout_threads}x${eval_episodes}"
 
 . ./train/device.sh || exit 1
 run_jsbsim_training \
@@ -252,7 +253,7 @@ run_jsbsim_training \
     --use-eval --n-eval-rollout-threads "$n_eval_rollout_threads" --eval-interval 10 --eval-episodes "$eval_episodes" \
     --num-mini-batch "$num_mini_batch" --buffer-size 3000 --num-env-steps "$num_env_steps" \
     --policy-loss "$policy_loss" \
-    --lr 3e-4 --gamma 0.99 --ppo-epoch "$ppo_epoch" --clip-param 0.2 --max-grad-norm 2 --entropy-coef 1e-3 \
+    --lr 3e-4 --gamma 0.99 --ppo-epoch "$ppo_epoch" --clip-param 0.2 --max-grad-norm 2 --entropy-coef "$entropy_coef" \
     "$@" \
     --act-hidden-size "128 128" \
     --user-name "sf"

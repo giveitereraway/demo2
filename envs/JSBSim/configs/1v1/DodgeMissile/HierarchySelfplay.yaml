@@ -1,10 +1,10 @@
 # task config
 task: hierarchical_singlecombat_dodge_missile
 
-# 高层三维物理子目标离散网格（基于底层 actor_heading.pt 5秒阶跃辨识校准）
-subgoal_altitude_levels: [-0.10, 0.0, 0.10]
-subgoal_heading_levels_deg: [-45.0, -12.0, -5.0, 0.0, 5.0, 12.0, 45.0]
-subgoal_velocity_levels: [-0.15, -0.05, 0.0, 0.08, 0.15]
+# 高层三维物理子目标离散网格（基于冻结 heading_spo_igru 三轴全包线阶跃辨识校准，[7, 9, 5]）
+subgoal_altitude_levels: [-1.20, -0.45, -0.15, 0.0, 0.15, 0.40, 0.90]
+subgoal_heading_levels_deg: [-45.0, -10.0, -7.0, -4.0, 0.0, 4.0, 7.0, 10.0, 45.0]
+subgoal_velocity_levels: [-0.25, -0.08, 0.0, 0.06, 0.20]
 
 # simulation config
 sim_freq: 60

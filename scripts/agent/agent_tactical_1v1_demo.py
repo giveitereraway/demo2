@@ -46,7 +46,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--actor-path",
         default=str(DEFAULT_TACTICAL_ACTOR_PATH),
-        help="第四章 HierarchySelfplay（[3,7,5] 无武器/带弹）或旧版 TacticalHierarchySelfplay 权重路径。",
+        help="第四章 HierarchySelfplay（[7,9,5] / [3,7,5] 无武器/带弹）或旧版 TacticalHierarchySelfplay 权重路径。",
     )
     parser.add_argument(
         "--enemy-path",

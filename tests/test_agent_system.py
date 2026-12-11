@@ -609,28 +609,33 @@ def test_hierarchical_subgoal_policy_loader_warm_hidden_state_and_scheduler(tmp_
     from agent_system.cockpit_loop import CockpitAgentController, apply_custom_initial_states, make_cockpit_env
     from agent_system.tactical_policy import HierarchicalSubgoalPolicy
 
-    # 构造第四章 [3, 7, 5] + Discrete(2) 的 SPO-IGRU 带弹权重
+    # 同时验证新版 [7, 9, 5] + Discrete(2) 与历史 [3, 7, 5] + Discrete(2) 的 SPO-IGRU 带弹权重均可加载
     obs_space = spaces.Box(low=-10.0, high=10.0, shape=(21,))
-    act_space = spaces.Tuple([spaces.MultiDiscrete([3, 7, 5]), spaces.Discrete(2)])
     args = SimpleNamespace(
         lr=3e-4, gain=0.01, hidden_size="32 32", act_hidden_size="32",
         activation_id=1, use_feature_normalization=False, use_recurrent_policy=True,
         memory_encoder="igru", recurrent_hidden_size=32, recurrent_hidden_layers=1,
         use_prior=True, algorithm_name="ppo",
     )
-    ppo = PPOPolicy(args, obs_space, act_space, device=torch.device("cpu"))
-    ckpt_dir = tmp_path / "ch4_shoot_igru"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_path = ckpt_dir / "actor_best.pt"
-    torch.save(ppo.actor.state_dict(), ckpt_path)
-    ppo.save_model_config(ckpt_dir)
+    loaded = None
+    for tag, sub_dims in [("ch4_shoot_igru_375", [3, 7, 5]), ("ch4_shoot_igru_795", [7, 9, 5])]:
+        act_space = spaces.Tuple([spaces.MultiDiscrete(sub_dims), spaces.Discrete(2)])
+        ppo = PPOPolicy(args, obs_space, act_space, device=torch.device("cpu"))
+        ckpt_dir = tmp_path / tag
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_path = ckpt_dir / "actor_best.pt"
+        torch.save(ppo.actor.state_dict(), ckpt_path)
+        ppo.save_model_config(ckpt_dir)
 
-    loaded = HierarchicalSubgoalPolicy.load(ckpt_path, obs_dim=21, is_shoot=True, device_name="cpu")
-    assert loaded.policy_mode == "subgoal"
-    assert loaded.is_shoot is True
-    assert loaded.actor.memory_encoder == "igru"
-    assert len(loaded.norm_delta_heading) == 7
-    assert len(loaded.norm_delta_velocity) == 5
+        loaded = HierarchicalSubgoalPolicy.load(ckpt_path, obs_dim=21, is_shoot=True, device_name="cpu")
+        assert loaded.policy_mode == "subgoal"
+        assert loaded.is_shoot is True
+        assert loaded.actor.memory_encoder == "igru"
+        assert (
+            len(loaded.norm_delta_altitude),
+            len(loaded.norm_delta_heading),
+            len(loaded.norm_delta_velocity),
+        ) == tuple(sub_dims)
 
     env, is_shoot = make_cockpit_env("1v1/ShootMissile/HierarchySelfplay", seed=7)
     try:

@@ -396,37 +396,46 @@ class TestSingleCombatEnv:
         assert slow_decel[2] >= 0.08 - 1e-6
 
     def test_hierarchy_selfplay_calibrated_subgoal_grid_and_spo_geo_heads(self, tmp_path):
-        """验证无武器/带弹 HierarchySelfplay 使用 [3, 7, 5] 校准子目标网格，并原生激活 D=3/D=4 的 SPO-Geo。"""
+        """验证无武器/带弹 HierarchySelfplay 使用 [7, 9, 5] 校准子目标网格，并原生激活 D=3/D=4 的 SPO-Geo。"""
         import torch
         from algorithms.ppo.ppo_policy import PPOPolicy
         from algorithms.ppo.ppo_trainer import get_num_action_heads
         from experiments.partial_observability_gru_eval import load_base_eval_module
 
-        # 1. 无武器 HierarchySelfplay：[3, 7, 5]，D=3
+        # 1. 无武器 HierarchySelfplay：[7, 9, 5]，D=3
         env_nw = SingleCombatEnv("1v1/NoWeapon/HierarchySelfplay")
         try:
             assert isinstance(env_nw.action_space, gym.spaces.MultiDiscrete)
-            assert tuple(env_nw.action_space.nvec.tolist()) == (3, 7, 5)
+            assert tuple(env_nw.action_space.nvec.tolist()) == (7, 9, 5)
             assert get_num_action_heads(env_nw.action_space) == 3
-            np.testing.assert_allclose(env_nw.task.norm_delta_altitude, [-0.10, 0.0, 0.10], atol=1e-6)
             np.testing.assert_allclose(
-                env_nw.task.norm_delta_heading,
-                np.deg2rad([-45.0, -12.0, -5.0, 0.0, 5.0, 12.0, 45.0]),
+                env_nw.task.norm_delta_altitude,
+                [-1.20, -0.45, -0.15, 0.0, 0.15, 0.40, 0.90],
                 atol=1e-6,
             )
-            np.testing.assert_allclose(env_nw.task.norm_delta_velocity, [-0.15, -0.05, 0.0, 0.08, 0.15], atol=1e-6)
+            np.testing.assert_allclose(
+                env_nw.task.norm_delta_heading,
+                np.deg2rad([-45.0, -10.0, -7.0, -4.0, 0.0, 4.0, 7.0, 10.0, 45.0]),
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(
+                env_nw.task.norm_delta_velocity,
+                [-0.25, -0.08, 0.0, 0.06, 0.20],
+                atol=1e-6,
+            )
             env_nw.seed(0)
             obs = env_nw.reset()
             assert obs.shape == (2, 15)
-            obs2, _, _, _ = env_nw.step(np.array([[2, 6, 4], [0, 0, 0]], dtype=np.int64))
+            obs2, _, _, _ = env_nw.step(np.array([[6, 8, 4], [0, 0, 0]], dtype=np.int64))
             assert np.isfinite(obs2).all()
 
-            # 同时验证 1v1.py 动态加载新版 [3, 7, 5] 与历史 [3, 5, 3] 权重。
+            # 同时验证 1v1.py 动态加载新版 [7, 9, 5] 与历史 [3, 7, 5]、[3, 5, 3] 权重。
             eval_mod = load_base_eval_module()
             lowlevel = eval_mod.load_lowlevel_policy(torch.device("cpu"))
-            for tag, act_space, expected_dims in [
-                ("new_375", env_nw.action_space, (3, 7, 5)),
-                ("legacy_353", gym.spaces.MultiDiscrete([3, 5, 3]), (3, 5, 3)),
+            for tag, act_space, expected_dims, expected_alt in [
+                ("new_795", env_nw.action_space, (7, 9, 5), [-1.20, -0.45, -0.15, 0.0, 0.15, 0.40, 0.90]),
+                ("legacy_375", gym.spaces.MultiDiscrete([3, 7, 5]), (3, 7, 5), [-0.10, 0.0, 0.10]),
+                ("legacy_353", gym.spaces.MultiDiscrete([3, 5, 3]), (3, 5, 3), [0.1, 0.0, -0.1]),
             ]:
                 args = SimpleNamespace(
                     lr=3e-4, gain=0.01, hidden_size="32 32", act_hidden_size="32",
@@ -448,22 +457,23 @@ class TestSingleCombatEnv:
                     len(ctrl.norm_delta_heading),
                     len(ctrl.norm_delta_velocity),
                 ) == expected_dims
+                np.testing.assert_allclose(ctrl.norm_delta_altitude, expected_alt, atol=1e-6)
                 act_out = ctrl.act(obs[0], env=env_nw, agent_id=env_nw.ego_ids[0])
                 assert act_out.shape == (4,)
         finally:
             env_nw.close()
 
-        # 2. 带弹 HierarchySelfplay：Tuple([MultiDiscrete([3, 7, 5]), Discrete(2)])，D=4
+        # 2. 带弹 HierarchySelfplay：Tuple([MultiDiscrete([7, 9, 5]), Discrete(2)])，D=4
         env_shoot = SingleCombatEnv("1v1/ShootMissile/HierarchySelfplay")
         try:
             assert isinstance(env_shoot.action_space, gym.spaces.Tuple)
-            assert tuple(env_shoot.action_space[0].nvec.tolist()) == (3, 7, 5)
+            assert tuple(env_shoot.action_space[0].nvec.tolist()) == (7, 9, 5)
             assert env_shoot.action_space[1].n == 2
             assert get_num_action_heads(env_shoot.action_space) == 4
             env_shoot.seed(0)
             obs_s = env_shoot.reset()
             assert obs_s.shape == (2, 21)
-            obs_s2, _, _, _ = env_shoot.step(np.array([[1, 3, 4, 0], [1, 3, 2, 0]], dtype=np.int64))
+            obs_s2, _, _, _ = env_shoot.step(np.array([[3, 4, 4, 0], [0, 8, 0, 0]], dtype=np.int64))
             assert np.isfinite(obs_s2).all()
         finally:
             env_shoot.close()

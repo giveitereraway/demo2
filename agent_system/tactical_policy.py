@@ -18,11 +18,17 @@ DEFAULT_LEGACY_HEADING_LEVELS = np.array(
 )
 DEFAULT_LEGACY_VELOCITY_LEVELS = np.array([0.05, 0.0, -0.05], dtype=np.float32)
 
-CALIBRATED_ALTITUDE_LEVELS = np.array([-0.10, 0.0, 0.10], dtype=np.float32)
-CALIBRATED_HEADING_LEVELS = np.deg2rad(
+LEGACY_375_ALTITUDE_LEVELS = np.array([-0.10, 0.0, 0.10], dtype=np.float32)
+LEGACY_375_HEADING_LEVELS = np.deg2rad(
     np.array([-45.0, -12.0, -5.0, 0.0, 5.0, 12.0, 45.0], dtype=np.float64)
 ).astype(np.float32)
-CALIBRATED_VELOCITY_LEVELS = np.array([-0.15, -0.05, 0.0, 0.08, 0.15], dtype=np.float32)
+LEGACY_375_VELOCITY_LEVELS = np.array([-0.15, -0.05, 0.0, 0.08, 0.15], dtype=np.float32)
+
+CALIBRATED_ALTITUDE_LEVELS = np.array([-1.20, -0.45, -0.15, 0.0, 0.15, 0.40, 0.90], dtype=np.float32)
+CALIBRATED_HEADING_LEVELS = np.deg2rad(
+    np.array([-45.0, -10.0, -7.0, -4.0, 0.0, 4.0, 7.0, 10.0, 45.0], dtype=np.float64)
+).astype(np.float32)
+CALIBRATED_VELOCITY_LEVELS = np.array([-0.25, -0.08, 0.0, 0.06, 0.20], dtype=np.float32)
 
 
 def make_actor_args(*, use_prior: bool = False) -> SimpleNamespace:
@@ -145,8 +151,10 @@ def _infer_policy_space_from_state_dict(
 
         if task_grid is not None and tuple(len(arr) for arr in task_grid) == dims:
             grid = tuple(np.asarray(arr, dtype=np.float32) for arr in task_grid)
-        elif dims == (3, 7, 5):
+        elif dims == (7, 9, 5):
             grid = (CALIBRATED_ALTITUDE_LEVELS.copy(), CALIBRATED_HEADING_LEVELS.copy(), CALIBRATED_VELOCITY_LEVELS.copy())
+        elif dims == (3, 7, 5):
+            grid = (LEGACY_375_ALTITUDE_LEVELS.copy(), LEGACY_375_HEADING_LEVELS.copy(), LEGACY_375_VELOCITY_LEVELS.copy())
         elif dims == (3, 5, 3):
             grid = (DEFAULT_LEGACY_ALTITUDE_LEVELS.copy(), DEFAULT_LEGACY_HEADING_LEVELS.copy(), DEFAULT_LEGACY_VELOCITY_LEVELS.copy())
         else:
@@ -187,7 +195,7 @@ def _infer_policy_space_from_state_dict(
 
 @dataclass
 class HierarchicalSubgoalPolicy:
-    """第五章统一子目标总线 HRL 策略加载器：支持第四章 [3,7,5] 无武器/带弹 SPO-IGRU 与历史权重。"""
+    """第五章统一子目标总线 HRL 策略加载器：支持第四章 [7,9,5] / [3,7,5] 无武器/带弹 SPO-IGRU 与历史权重。"""
 
     actor_path: Path
     actor: Any

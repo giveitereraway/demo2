@@ -552,7 +552,7 @@ class ActorController(TacticalMissileAwareMixin):
         if self.lowlevel_policy is None:
             raise RuntimeError(f"{self.name} 是分层 actor，但未加载低层控制器。")
 
-        # 分层高层动作含义：高度变化、航向变化、速度变化（动态读取场景子目标网格，兼容 [3,5,3] 与 [3,7,5]）。
+        # 分层高层动作含义：高度变化、航向变化、速度变化（动态读取场景子目标网格，兼容 [3,5,3]、[3,7,5] 与 [7,9,5]）。
         high_action = high_action.astype(np.int64)
         delta_control = np.array(
             [
@@ -683,7 +683,7 @@ def load_controller(
             dtype=np.float32,
         )
 
-        # 自动兼容历史 [3, 5, 3] 分层子目标权重，便于与新版 [3, 7, 5] 权重跨代同场对战。
+        # 自动兼容历史 [3, 5, 3] 与 [3, 7, 5] 分层子目标权重，便于与新版 [7, 9, 5] 权重跨代同场对战。
         if task_name.startswith("hierarchical_") and all(
             f"act.action_outs.{idx}.logits_net.weight" in state_dict for idx in range(3)
         ):
@@ -696,18 +696,37 @@ def load_controller(
                 len(norm_delta_heading),
                 len(norm_delta_velocity),
             )
-            if ckpt_dims == (3, 5, 3) and env_dims != (3, 5, 3):
-                legacy_sub = spaces.MultiDiscrete([3, 5, 3])
+            known_subgoal_grids = {
+                (3, 5, 3): (
+                    np.array([0.1, 0.0, -0.1], dtype=np.float32),
+                    np.array(
+                        [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6], dtype=np.float32
+                    ),
+                    np.array([0.05, 0.0, -0.05], dtype=np.float32),
+                ),
+                (3, 7, 5): (
+                    np.array([-0.10, 0.0, 0.10], dtype=np.float32),
+                    np.deg2rad(
+                        np.array([-45.0, -12.0, -5.0, 0.0, 5.0, 12.0, 45.0], dtype=np.float64)
+                    ).astype(np.float32),
+                    np.array([-0.15, -0.05, 0.0, 0.08, 0.15], dtype=np.float32),
+                ),
+                (7, 9, 5): (
+                    np.array([-1.20, -0.45, -0.15, 0.0, 0.15, 0.40, 0.90], dtype=np.float32),
+                    np.deg2rad(
+                        np.array([-45.0, -10.0, -7.0, -4.0, 0.0, 4.0, 7.0, 10.0, 45.0], dtype=np.float64)
+                    ).astype(np.float32),
+                    np.array([-0.25, -0.08, 0.0, 0.06, 0.20], dtype=np.float32),
+                ),
+            }
+            if ckpt_dims != env_dims and ckpt_dims in known_subgoal_grids:
+                compat_sub = spaces.MultiDiscrete(list(ckpt_dims))
                 effective_act_space = (
-                    spaces.Tuple([legacy_sub, spaces.Discrete(2)])
+                    spaces.Tuple([compat_sub, spaces.Discrete(2)])
                     if "shoot" in task_name
-                    else legacy_sub
+                    else compat_sub
                 )
-                norm_delta_altitude = np.array([0.1, 0.0, -0.1], dtype=np.float32)
-                norm_delta_heading = np.array(
-                    [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6], dtype=np.float32
-                )
-                norm_delta_velocity = np.array([0.05, 0.0, -0.05], dtype=np.float32)
+                norm_delta_altitude, norm_delta_heading, norm_delta_velocity = known_subgoal_grids[ckpt_dims]
 
         actor_action_dim = action_dim(effective_act_space)
         actor_args = build_actor_args_from_checkpoint(
