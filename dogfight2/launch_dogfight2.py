@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
 从 demo2 启动带稳镜头的 Dogfight 2。
-在仓库根目录运行 python dogfight2/launch_dogfight2.py
+在仓库根目录运行 python dogfight2/launch_dogfight2.py --precise-timing
 """
 
 import argparse
@@ -74,17 +74,21 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
 
-    if sys.argv[1:] == ["--game-process"]:
-        launch_game()
+    sys.path.insert(0, str(SCRIPT_PATH.parents[1]))
+    if sys.argv[1:2] == ["--game-process"]:
+        from dogfight2.timing import precise_timer
+
+        with precise_timer(enabled="--precise-timing" in sys.argv[2:]):
+            launch_game()
         return 0
 
-    sys.path.insert(0, str(SCRIPT_PATH.parents[1]))
     from project_env import load_dotenv
 
     load_dotenv(prefix="DOGFIGHT2_DIR")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dogfight-dir", type=Path, default=os.environ.get("DOGFIGHT2_DIR") or None,
                         help="Dogfight 2 发行包目录，默认读取 .env 中的 DOGFIGHT2_DIR")
+    parser.add_argument("--precise-timing", action="store_true", help="为 Windows 游戏进程启用高精度定时")
     args = parser.parse_args()
     if args.dogfight_dir is None:
         parser.error("请设置 .env 中的 DOGFIGHT2_DIR，或传入 --dogfight-dir")
@@ -95,7 +99,10 @@ def main() -> int:
     if not game_python.is_file() or not (source / "main.py").is_file():
         parser.error("所选目录需要包含 bin/python/python.exe 和 source/main.py")
 
-    return subprocess.run([str(game_python), "-B", str(SCRIPT_PATH), "--game-process"], cwd=source).returncode
+    command = [str(game_python), "-B", str(SCRIPT_PATH), "--game-process"]
+    if args.precise_timing:
+        command.append("--precise-timing")
+    return subprocess.run(command, cwd=source).returncode
 
 
 if __name__ == "__main__":

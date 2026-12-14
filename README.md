@@ -108,6 +108,27 @@ python dogfight2/launch_dogfight2.py
 
 进入 `Network mode` 并照常运行 ACMI 回放。小键盘 `1` 切换所跟随的飞机，`2` 从后方跟拍，`4` 和 `6` 从两侧跟拍。这三个镜头按所选飞机的水平航向定位，保持固定距离和水平地平线。小键盘 `7` 仍可用于战术视角。
 
+#### 实时标准跟飞演示
+
+在仓库根目录激活 `jsbsim` 环境，启动 Dogfight 2 并进入 `Network mode`。`.env` 中的 `DOGFIGHT2_DIR` 指向已解压的发行包目录。
+
+```powershell
+conda activate jsbsim
+python dogfight2/launch_dogfight2.py --precise-timing
+```
+
+在另一个已激活 `jsbsim` 的终端运行。将 `--model-path` 后面的值换成实际的无武器 1v1 PPO actor 权重路径。
+
+```powershell
+python dogfight2/run_follow_dogfight.py --model-path "<权重文件路径>"
+```
+
+脚本按动作头识别端到端和分层权重。需要明确训练场景时加 `--model-scenario`，可选 `1v1/NoWeapon/Selfplay`、`1v1/NoWeapon/HierarchySelfplay` 和 `1v1/NoWeapon/TacticalHierarchySelfplay`。分层模型默认使用项目的 `actor_heading.pt`。训练时若使用其他低层权重，加 `--lowlevel-actor-path` 指定原配权重。连接和机位可以通过 `--host`、`--port`、`--leader-plane-id`、`--follower-plane-id` 调整。默认领机为 `ennemy_1`，跟随机为 `ally_2`。
+
+演示默认 120 秒。领机先由海拔约 6,100 米爬升至 7,200 米，在高处向右调头 180°，再下降至约 5,000 米并平飞。跟随机从后方约 3.8 公里且有横向偏差的位置开始，目标为保持领机正后方约 3 公里。仿真按训练频率运行，显示端默认以 60 Hz 发送同一时刻的双机位姿。可加 `--render-hz 45` 对照显示节奏，也可用 `--offline` 先生成轨迹和指标。
+
+结果默认保存到 `experiments/results/dogfight_follow/` 下的单次运行目录，其中有 `follow_demo.txt.acmi`、`follow_metrics.csv`、`follow_summary.json`，实时模式另外输出 `display_timing.json`。建立队形按纵向误差不超过 500 米、横向偏差不超过 400 米、高度差不超过 200 米并连续保持 5 秒统计。发送频率和游戏实际绘制频率分别计量。已有的 ACMI 回放脚本可以直接播放生成的双机轨迹。
+
 ### Real-time Telemetry Rendering during Training
 
 We have added support for real-time telemetry rendering using **Tacview Advanced**. This feature allows you to visualize the training process dynamically, providing a clearer understanding of the simulation data and agent behaviors.

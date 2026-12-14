@@ -438,10 +438,10 @@ def test_random_initial_state_altitude_margin_and_distance_in_both_scripts():
     base = po_eval.load_base_eval_module()
     assert base.RANDOM_INITIAL_STATE_CONFIG["altitude_ft"] == [18000.0, 26000.0]
     assert base.RANDOM_INITIAL_STATE_CONFIG["altitude_difference_ft"] == [-2000.0, 2000.0]
-    assert base.RANDOM_INITIAL_STATE_CONFIG["distance_m"] == [18000.0, 22000.0]
+    assert base.RANDOM_INITIAL_STATE_CONFIG["distance_m"] == [4576.0, 6576.0]
     assert base.RANDOM_INITIAL_STATE_CONFIG["heading_mode"] == "mixed"
     assert base.DEFAULT_DISTANCE_BY_FAMILY == {
-        "NoWeapon": [18000.0, 22000.0],
+        "NoWeapon": [4576.0, 6576.0],
         "DodgeMissile": [18000.0, 22000.0],
         "ShootMissile": [18000.0, 22000.0],
     }
@@ -472,15 +472,15 @@ def test_1v1_distance_adapts_by_task_family_and_preserves_overrides(tmp_path):
 
     base = po_eval.load_base_eval_module()
 
-    # 1. 未显式覆盖 distance_m 时，各任务族统一返回默认距离 [18000.0, 22000.0]。
+    # 1. 未显式覆盖 distance_m 时，NoWeapon 自动用近距 [4576, 6576]，带导弹族用中距 [18000, 22000]。
     no_weapon_cfg = base.resolve_random_initial_state_config("singlecombat")
     dodge_cfg = base.resolve_random_initial_state_config("singlecombat_dodge_missile")
     shoot_cfg = base.resolve_random_initial_state_config("singlecombat_shoot")
-    assert no_weapon_cfg["distance_m"] == [18000.0, 22000.0]
+    assert no_weapon_cfg["distance_m"] == [4576.0, 6576.0]
     assert dodge_cfg["distance_m"] == [18000.0, 22000.0]
     assert shoot_cfg["distance_m"] == [18000.0, 22000.0]
 
-    # 2. 仅覆盖 heading_mode 时，仍保留统一默认距离 [18000.0, 22000.0]。
+    # 2. 仅覆盖 heading_mode 时，仍按任务族自动适配对应默认距离。
     args = base.build_arg_parser().parse_args(
         ["--random-initial-state-config-json", '{"heading_mode": "head_on"}']
     )
@@ -490,8 +490,14 @@ def test_1v1_distance_adapts_by_task_family_and_preserves_overrides(tmp_path):
         base.RANDOM_INITIAL_STATE_CONFIG,
         explicit_distance=base._RANDOM_DISTANCE_EXPLICITLY_SET,
     )
+    resolved_noweapon = base.resolve_random_initial_state_config(
+        "singlecombat",
+        base.RANDOM_INITIAL_STATE_CONFIG,
+        explicit_distance=base._RANDOM_DISTANCE_EXPLICITLY_SET,
+    )
     assert resolved_shoot["heading_mode"] == "head_on"
     assert resolved_shoot["distance_m"] == [18000.0, 22000.0]
+    assert resolved_noweapon["distance_m"] == [4576.0, 6576.0]
 
     # 3. 显式传入 distance_m 时，不被任务族默认覆盖。
     args = base.build_arg_parser().parse_args(

@@ -305,3 +305,273 @@ def test_independent_igru_and_gru_lowlevel_policies_and_radar_summary_plots(
     assert "--radar-worker-child" in cmd
     assert "--actor-a-lowlevel-actor-path" in cmd
     assert "--actor-b-lowlevel-actor-path" in cmd
+    assert "--strict-winner" in cmd
+
+
+def test_strict_winner_outcome_breakdown_and_artillery_defaults(evaluation, tmp_path):
+    """验证严格判胜默认启用、胜负原因拆解、任务族火炮默认策略及 CLI 透传。"""
+    parser = evaluation.build_arg_parser()
+    assert parser.parse_args([]).strict_winner is True
+    assert parser.parse_args(["--strict-winner", "false"]).strict_winner is False
+    assert parser.parse_args(["--strict-winner", "true"]).strict_winner is True
+
+    # 严格判胜：双活/双亡一律平局；非严格时按奖励差判胜。
+    assert evaluation.resolve_winner(500.0, -500.0, "alive", "alive", strict=True) == "tie"
+    assert evaluation.resolve_winner(500.0, -500.0, "alive", "alive", strict=False) == "actor_a"
+    assert evaluation.resolve_winner(-500.0, 500.0, "crash", "crash", strict=True) == "tie"
+    assert evaluation.resolve_winner(-500.0, 500.0, "alive", "shotdown", strict=True) == "actor_a"
+    assert evaluation.resolve_winner(500.0, -500.0, "crash", "alive", strict=True) == "actor_b"
+
+    # 胜负原因拆解覆盖击落、敌机坠毁、奖励差与两类平局。
+    assert evaluation.classify_outcome("actor_a", "alive", "shotdown") == "actor_a_kill"
+    assert evaluation.classify_outcome("actor_a", "alive", "crash") == "actor_a_opponent_crash"
+    assert evaluation.classify_outcome("actor_a", "alive", "alive") == "actor_a_reward"
+    assert evaluation.classify_outcome("actor_b", "shotdown", "alive") == "actor_b_kill"
+    assert evaluation.classify_outcome("actor_b", "crash", "alive") == "actor_b_opponent_crash"
+    assert evaluation.classify_outcome("actor_b", "alive", "alive") == "actor_b_reward"
+    assert evaluation.classify_outcome("tie", "alive", "alive") == "tie_both_alive"
+    assert evaluation.classify_outcome("tie", "crash", "shotdown") == "tie_both_dead"
+
+    # 未显式指定火炮时：NoWeapon 自动开启，带导弹族沿用 YAML 默认（关闭）；显式 CLI 始终优先。
+    assert evaluation.resolve_effective_use_artillery("singlecombat", None, False) is True
+    assert evaluation.resolve_effective_use_artillery("singlecombat", False, False) is False
+    assert evaluation.resolve_effective_use_artillery("singlecombat_shoot", None, False) is False
+    assert evaluation.resolve_effective_use_artillery("singlecombat_shoot", True, False) is True
+    assert evaluation.resolve_effective_use_artillery("singlecombat_dodge_missile", None, False) is False
+
+    evaluation.STRICT_WINNER = False
+    cmd = evaluation.build_radar_worker_command(1, tmp_path)
+    assert cmd[cmd.index("--strict-winner") + 1] == "false"
+
+
+def test_action_smoothness_advantage_reset_summary_csv_and_new_plots(evaluation, monkeypatch, tmp_path):
+    """验证动作连续性计算、reset_eval_env 状态清空、summary.csv 与新增图表生成。"""
+    # 4 维（无武器）与 5 维（发导弹）原始离散动作均无副作用映射为 4 维归一化舵面控制量。
+    act4 = evaluation.normalized_flight_control_action(np.array([20, 20, 20, 0]))
+    act5 = evaluation.normalized_flight_control_action(np.array([40, 0, 20, 29, 1]))
+    np.testing.assert_allclose(act4, [0.0, 0.0, 0.0, 0.4], atol=1e-6)
+    np.testing.assert_allclose(act5, [1.0, -1.0, 0.0, 0.9], atol=1e-6)
+
+    continuity = evaluation.action_continuity_metrics([act4, act5, act4], "actor_a")
+    assert continuity["actor_a_action_total_variation"] == pytest.approx(2.5, abs=1e-6)
+    assert continuity["actor_a_large_action_jump_rate"] == pytest.approx(1.0, abs=1e-6)
+    assert continuity["actor_a_action_second_difference"] == pytest.approx(5.0, abs=1e-6)
+
+    # reset_eval_env 必须同步重置 SingleCombatEnv 的 advantage_steps 与 score_steps。
+    env = evaluation.SingleCombatEnv("1v1/NoWeapon/Selfplay")
+    try:
+        env.seed(3)
+        evaluation.reset_eval_env(env)
+        env.advantage_steps[:] = [12, 7]
+        env.score_steps = 25
+        evaluation.reset_eval_env(env)
+        assert env.advantage_steps.tolist() == [0, 0]
+        assert env.score_steps == 0
+    finally:
+        env.close()
+
+    # 验证单组与雷达汇总均生成新增指标、summary.csv 和 3 张雷达汇总图。
+    monkeypatch.setattr(evaluation, "SAVE_PLOTS", True)
+    sample_rows = [
+        {
+            "episode": 0,
+            "winner": "actor_a",
+            "outcome": "actor_a_kill",
+            "strict_winner": True,
+            "actor_a_win_score": 1.0,
+            "actor_b_win_score": 0.0,
+            "steps": 120,
+            "duration_sec": 24.0,
+            "actor_a_agent_id": "A0100",
+            "actor_b_agent_id": "B0100",
+            "actor_a_reward": 180.0,
+            "actor_b_reward": -90.0,
+            "reward_margin": 270.0,
+            "actor_a_advantage_window_occupancy": 0.35,
+            "actor_b_advantage_window_occupancy": 0.05,
+            "actor_a_action_total_variation": 0.18,
+            "actor_a_action_second_difference": 0.25,
+            "actor_a_large_action_jump_rate": 0.12,
+            "actor_b_action_total_variation": 0.52,
+            "actor_b_action_second_difference": 0.88,
+            "actor_b_large_action_jump_rate": 0.55,
+            "final_distance_m": 1500.0,
+            "actor_a_episode_mean_ao_deg": 28.0,
+            "actor_a_episode_mean_ta_deg": 40.0,
+            "actor_b_episode_mean_ao_deg": 72.0,
+            "actor_b_episode_mean_ta_deg": 85.0,
+            "use_artillery": True,
+            "actor_a_bloods": 100.0,
+            "actor_b_bloods": 0.0,
+            "actor_a_status": "alive",
+            "actor_b_status": "shotdown",
+            "actor_a_missiles_launched": 0,
+            "actor_b_missiles_launched": 0,
+            "actor_a_missile_hits": 0,
+            "actor_b_missile_hits": 0,
+            "actor_a_missiles_remaining": 0,
+            "actor_b_missiles_remaining": 0,
+            "condition_id": "E0",
+            "radar_level": 0,
+            "radar_seed": 31001,
+            "seed": 1,
+            "actor_a_radar_dropout_rate": 0.0,
+            "actor_b_radar_dropout_rate": 0.0,
+        },
+        {
+            "episode": 1,
+            "winner": "tie",
+            "outcome": "tie_both_alive",
+            "strict_winner": True,
+            "actor_a_win_score": 0.5,
+            "actor_b_win_score": 0.5,
+            "steps": 1000,
+            "duration_sec": 200.0,
+            "actor_a_agent_id": "B0100",
+            "actor_b_agent_id": "A0100",
+            "actor_a_reward": 60.0,
+            "actor_b_reward": 20.0,
+            "reward_margin": 40.0,
+            "actor_a_advantage_window_occupancy": 0.25,
+            "actor_b_advantage_window_occupancy": 0.15,
+            "actor_a_action_total_variation": 0.22,
+            "actor_a_action_second_difference": 0.31,
+            "actor_a_large_action_jump_rate": 0.18,
+            "actor_b_action_total_variation": 0.48,
+            "actor_b_action_second_difference": 0.76,
+            "actor_b_large_action_jump_rate": 0.49,
+            "final_distance_m": 2800.0,
+            "actor_a_episode_mean_ao_deg": 35.0,
+            "actor_a_episode_mean_ta_deg": 50.0,
+            "actor_b_episode_mean_ao_deg": 65.0,
+            "actor_b_episode_mean_ta_deg": 70.0,
+            "use_artillery": True,
+            "actor_a_bloods": 80.0,
+            "actor_b_bloods": 55.0,
+            "actor_a_status": "alive",
+            "actor_b_status": "alive",
+            "actor_a_missiles_launched": 0,
+            "actor_b_missiles_launched": 0,
+            "actor_a_missile_hits": 0,
+            "actor_b_missile_hits": 0,
+            "actor_a_missiles_remaining": 0,
+            "actor_b_missiles_remaining": 0,
+            "condition_id": "E0",
+            "radar_level": 0,
+            "radar_seed": 31001,
+            "seed": 1,
+            "actor_a_radar_dropout_rate": 0.0,
+            "actor_b_radar_dropout_rate": 0.0,
+        },
+    ]
+    cond_dir = tmp_path / "E0"
+    cond_dir.mkdir(parents=True)
+    cond_summary = evaluation.save_results(sample_rows, cond_dir, radar_conditions(quick=False)[0])
+    assert cond_summary["actor_a_win_score"] == pytest.approx(0.75)
+    assert cond_summary["actor_b_win_score"] == pytest.approx(0.25)
+    assert cond_summary["actor_a_kill_win_rate"] == pytest.approx(0.5)
+    assert cond_summary["tie_both_alive_rate"] == pytest.approx(0.5)
+    assert cond_summary["actor_a_advantage_window_occupancy"] == pytest.approx(0.30)
+    assert cond_summary["actor_b_advantage_window_occupancy"] == pytest.approx(0.10)
+    assert cond_summary["actor_a_action_total_variation"] == pytest.approx(0.20)
+    assert cond_summary["actor_b_action_total_variation"] == pytest.approx(0.50)
+    assert (cond_dir / "plots" / "advantage_and_smoothness.png").is_file()
+
+    radar_summary = evaluation.build_radar_summary([cond_summary], sample_rows, tmp_path)
+    assert len(radar_summary["radar_summary_plot_files"]) == 3
+    assert (tmp_path / "plots" / "radar_advantage_and_smoothness.png").is_file()
+    summary_csv_path = tmp_path / "summary.csv"
+    assert summary_csv_path.is_file()
+    csv_rows = read_rows(summary_csv_path)
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["condition_id"] == "E0"
+    assert float(csv_rows[0]["actor_a_win_score"]) == pytest.approx(0.75)
+    assert float(csv_rows[0]["actor_a_action_total_variation"]) == pytest.approx(0.20)
+
+
+def test_ondemand_lowlevel_loading_and_fallback_warning(evaluation, monkeypatch, tmp_path, capsys):
+    """验证端到端对战不加载低层，分层回退默认低层时发出醒目警告，显式指定低层时不警告并记录元数据。"""
+    env_type = evaluation.SingleCombatEnv
+
+    def short_env(scenario):
+        env = env_type(scenario)
+        env.task.termination_conditions = [Timeout(SimpleNamespace(max_steps=4))]
+        return env
+
+    load_lowlevel_calls = []
+
+    def fake_load_lowlevel(device, actor_path=None):
+        resolved = evaluation.LOWLEVEL_ACTOR_PATH if actor_path is None else actor_path
+        load_lowlevel_calls.append(resolved)
+        return SimpleNamespace(memory_encoder="igru" if actor_path is not None else "gru", _actor_path=resolved)
+
+    def make_fake_controller(name, actor_path, scenario_name, lowlevel_policy, device):
+        ctrl = RecordingController(name, evaluation)
+        ctrl.is_hierarchical = evaluation.scenario_is_hierarchical(scenario_name)
+        ctrl.actor = SimpleNamespace(memory_encoder="igru")
+        ctrl.lowlevel_policy = lowlevel_policy if ctrl.is_hierarchical else None
+        ctrl.lowlevel_actor_path = (
+            getattr(lowlevel_policy, "_actor_path", None) if ctrl.is_hierarchical else None
+        )
+        ctrl.lowlevel_encoder = (
+            getattr(lowlevel_policy, "memory_encoder", None) if ctrl.is_hierarchical else None
+        )
+        return ctrl
+
+    monkeypatch.setattr(evaluation, "SingleCombatEnv", short_env)
+    monkeypatch.setattr(evaluation, "load_lowlevel_policy", fake_load_lowlevel)
+    monkeypatch.setattr(evaluation, "load_controller", make_fake_controller)
+
+    # 1. 端到端 vs 端到端：不应调用 load_lowlevel_policy，且不输出警告。
+    out_e2e = tmp_path / "e2e_vs_e2e"
+    evaluation.main([
+        "--actor-a-path", "a.pt", "--actor-a-scenario-name", "1v1/NoWeapon/Selfplay",
+        "--actor-b-path", "b.pt", "--actor-b-scenario-name", "1v1/NoWeapon/Selfplay",
+        "--num-episodes", "1", "--device", "cpu", "--save-acmi", "false", "--save-plots", "false",
+        "--output-dir", str(out_e2e),
+    ])
+    captured = capsys.readouterr().out
+    assert load_lowlevel_calls == []
+    assert "[警告]" not in captured
+    e2e_summary = json.loads((out_e2e / "summary.json").read_text(encoding="utf-8"))
+    assert e2e_summary["use_artillery"] is True
+    assert e2e_summary["actor_a_is_hierarchical"] is False
+    assert e2e_summary["actor_a_lowlevel_actor_path"] is None
+    assert e2e_summary["actor_b_lowlevel_actor_path"] is None
+
+    # 2. 分层 vs 端到端（未显式指定低层）：仅加载一次低层并发出回退默认警告。
+    out_hier_default = tmp_path / "hier_default"
+    evaluation.main([
+        "--actor-a-path", "a.pt", "--actor-a-scenario-name", "1v1/NoWeapon/TacticalHierarchySelfplay",
+        "--actor-b-path", "b.pt", "--actor-b-scenario-name", "1v1/NoWeapon/Selfplay",
+        "--num-episodes", "1", "--device", "cpu", "--save-acmi", "false", "--save-plots", "false",
+        "--output-dir", str(out_hier_default),
+    ])
+    captured = capsys.readouterr().out
+    assert len(load_lowlevel_calls) == 1
+    assert "[警告]" in captured and "actor_a 为分层策略" in captured
+    hier_summary = json.loads((out_hier_default / "summary.json").read_text(encoding="utf-8"))
+    assert hier_summary["actor_a_is_hierarchical"] is True
+    assert hier_summary["actor_a_lowlevel_encoder"] == "gru"
+    assert hier_summary["actor_b_is_hierarchical"] is False
+    assert hier_summary["actor_b_lowlevel_actor_path"] is None
+
+    # 3. 分层 vs 端到端（显式指定自定义低层）：不发出警告，记录自定义低层路径与编码器。
+    custom_low = tmp_path / "custom_igru_heading.pt"
+    custom_low.write_bytes(b"stub")
+    load_lowlevel_calls.clear()
+    out_hier_custom = tmp_path / "hier_custom"
+    evaluation.main([
+        "--actor-a-path", "a.pt", "--actor-a-scenario-name", "1v1/NoWeapon/TacticalHierarchySelfplay",
+        "--actor-a-lowlevel-actor-path", str(custom_low),
+        "--actor-b-path", "b.pt", "--actor-b-scenario-name", "1v1/NoWeapon/Selfplay",
+        "--num-episodes", "1", "--device", "cpu", "--save-acmi", "false", "--save-plots", "false",
+        "--output-dir", str(out_hier_custom),
+    ])
+    captured = capsys.readouterr().out
+    assert len(load_lowlevel_calls) == 1
+    assert "[警告]" not in captured
+    custom_summary = json.loads((out_hier_custom / "summary.json").read_text(encoding="utf-8"))
+    assert custom_summary["actor_a_lowlevel_actor_path"] == str(custom_low.resolve())
+    assert custom_summary["actor_a_lowlevel_encoder"] == "igru"
+    assert custom_summary["actor_b_lowlevel_actor_path"] is None

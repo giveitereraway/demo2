@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:
     from experiments.partial_observability_gru_eval import ExperimentCondition
@@ -63,7 +63,7 @@ try:
     from envs.JSBSim.envs.singlecombat_env import RadarTrackDegrader, extract_true_enemy_track
     from envs.JSBSim.tasks.singlecombat_task import TacticalActionTranslator, _get_enemy_radar_track
     from envs.JSBSim.tasks.singlecombat_with_missle_task import TacticalMissileAwareMixin
-    from envs.JSBSim.utils.utils import NEU2LLA, get_AO_TA_R
+    from envs.JSBSim.utils.utils import NEU2LLA, get_AO_TA_R, parse_config
 except Exception as exc:
     if not HELP_REQUESTED:
         raise
@@ -75,6 +75,7 @@ except Exception as exc:
     TacticalMissileAwareMixin = object
     NEU2LLA = None
     get_AO_TA_R = None
+    parse_config = None
 
 
 # =========================
@@ -93,8 +94,9 @@ ACTOR_A_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 ACTOR_B_PATH = None
 ACTOR_B_SCENARIO_NAME = "1v1/NoWeapon/Selfplay"
 
-# 分层 actor 的低层控制器；若 A/B 需要各自独立低层，可分别覆盖。
-LOWLEVEL_ACTOR_PATH = REPO_ROOT / "envs/JSBSim/model/actor_heading.pt"
+# 分层 actor 的默认低层控制器；若 A/B 需要各自独立低层，可分别覆盖。
+DEFAULT_LOWLEVEL_ACTOR_PATH = (REPO_ROOT / "envs/JSBSim/model/actor_heading.pt").resolve()
+LOWLEVEL_ACTOR_PATH = DEFAULT_LOWLEVEL_ACTOR_PATH
 ACTOR_A_LOWLEVEL_ACTOR_PATH = None
 ACTOR_B_LOWLEVEL_ACTOR_PATH = None
 
@@ -102,7 +104,14 @@ NUM_EPISODES = 100
 SEED = 1
 DEVICE = "cuda:0"  # auto / cpu / cuda:0
 DETERMINISTIC = True
+STRICT_WINNER = True  # True: 仅单方存活判胜，超时双活/双亡记平局；False: 回退奖励差判胜
 WIN_REWARD_MARGIN = 100.0
+
+# 咬尾优势窗口与舵面动作连续性判据（与 partial_observability_gru_eval.py 对齐）。
+ADVANTAGE_AO_MAX_DEG = 30.0
+ADVANTAGE_TA_MAX_DEG = 30.0
+ADVANTAGE_DISTANCE_MAX_M = 3000.0
+LARGE_ACTION_JUMP_THRESHOLD = 0.20
 
 # 开启后逐档运行参考评估脚本的 radar E0–E5，NUM_EPISODES 为每档局数。
 RADAR_DEGRADATION = False
@@ -129,16 +138,16 @@ CUSTOM_INITIAL_STATES = None
 INITIAL_STATE_MODE = "random"  # fixed / random
 
 # 随机初始态范围。单位保持 JSBSim 初始条件习惯：高度 ft、速度 ft/s、角度 deg、距离 m。
-# 各任务族默认初始水平距离统一为 [18000.0, 22000.0] m（保留按任务族映射，便于后续差异化配置）。
+# 按任务族对齐训练分布：NoWeapon 为近距 [4576, 6576] m，带导弹任务族为中距 [18000, 22000] m。
 DEFAULT_DISTANCE_BY_FAMILY: Dict[str, List[float]] = {
-    "NoWeapon": [18000.0, 22000.0],
+    "NoWeapon": [4576.0, 6576.0],
     "DodgeMissile": [18000.0, 22000.0],
     "ShootMissile": [18000.0, 22000.0],
 }
 _DEFAULT_RANDOM_DISTANCE_M: List[float] = list(DEFAULT_DISTANCE_BY_FAMILY["NoWeapon"])
 
 RANDOM_INITIAL_STATE_CONFIG = {
-    # 默认水平距离统一为 [18000.0, 22000.0] m；可通过 --random-initial-state-config-json 显式覆盖。
+    # 默认随评估场景任务族自动适配（NoWeapon 近距，带导弹中距）；可通过 --random-initial-state-config-json 显式覆盖。
     "distance_m": list(_DEFAULT_RANDOM_DISTANCE_M),  # 初始水平距离
     "center_north_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的北向偏移
     "center_east_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的东向偏移
@@ -269,6 +278,9 @@ def parse_random_initial_state_config(value: str | Dict[str, object] | None) -> 
 
 
 _RANDOM_DISTANCE_EXPLICITLY_SET = False
+_LOWLEVEL_PATH_EXPLICITLY_SET = False
+_ACTOR_A_LOWLEVEL_EXPLICITLY_SET = False
+_ACTOR_B_LOWLEVEL_EXPLICITLY_SET = False
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -276,12 +288,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--experiment-name", default=EXPERIMENT_NAME)
     parser.add_argument("--eval-scenario-name", default=EVAL_SCENARIO_NAME)
     parser.add_argument("--use-artillery", type=str_to_bool, nargs="?", const=True,
-                        help="评估环境的火炮扣血开关，支持 true/false，省略时沿用场景 YAML")
+                        help="评估环境的火炮扣血开关，支持 true/false；省略时 NoWeapon 默认开启、带导弹场景沿用 YAML")
     parser.add_argument("--actor-a-path", default=ACTOR_A_PATH, help="Actor A 的权重文件路径")
     parser.add_argument("--actor-a-scenario-name", default=ACTOR_A_SCENARIO_NAME)
     parser.add_argument("--actor-b-path", default=ACTOR_B_PATH, help="Actor B 的权重文件路径")
     parser.add_argument("--actor-b-scenario-name", default=ACTOR_B_SCENARIO_NAME)
-    parser.add_argument("--lowlevel-actor-path", default=str(LOWLEVEL_ACTOR_PATH))
+    parser.add_argument("--lowlevel-actor-path", default=None,
+                        help="分层模型默认低层控制器路径；未指定时回退 envs/JSBSim/model/actor_heading.pt 并发出警告")
     parser.add_argument(
         "--actor-a-lowlevel-actor-path",
         default=ACTOR_A_LOWLEVEL_ACTOR_PATH,
@@ -307,6 +320,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=WORKERS,
                         help="雷达退化多档评估的并行进程数，默认 1（串行）")
     parser.add_argument("--radar-worker-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--strict-winner", type=str_to_bool, nargs="?", const=True,
+                        default=STRICT_WINNER,
+                        help="严格生死判胜（超时双活/双亡记平局）；false 时回退奖励差判胜，默认 true")
     parser.add_argument("--win-reward-margin", type=float, default=WIN_REWARD_MARGIN)
     parser.add_argument("--swap-actor-order", type=str_to_bool, default=SWAP_ACTOR_ORDER)
     parser.add_argument("--random-side-swap", type=str_to_bool, default=RANDOM_SIDE_SWAP)
@@ -330,8 +346,9 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     global EXPERIMENT_NAME, EVAL_SCENARIO_NAME
     global ACTOR_A_PATH, ACTOR_A_SCENARIO_NAME, ACTOR_B_PATH, ACTOR_B_SCENARIO_NAME
     global LOWLEVEL_ACTOR_PATH, ACTOR_A_LOWLEVEL_ACTOR_PATH, ACTOR_B_LOWLEVEL_ACTOR_PATH
+    global _LOWLEVEL_PATH_EXPLICITLY_SET, _ACTOR_A_LOWLEVEL_EXPLICITLY_SET, _ACTOR_B_LOWLEVEL_EXPLICITLY_SET
     global NUM_EPISODES, SEED, DEVICE, DETERMINISTIC
-    global WIN_REWARD_MARGIN, SWAP_ACTOR_ORDER, RANDOM_SIDE_SWAP, CUSTOM_INITIAL_STATES
+    global STRICT_WINNER, WIN_REWARD_MARGIN, SWAP_ACTOR_ORDER, RANDOM_SIDE_SWAP, CUSTOM_INITIAL_STATES
     global RADAR_DEGRADATION, RADAR_SENSOR_SEED, RADAR_LEVELS, WORKERS
     global INITIAL_STATE_MODE, RANDOM_INITIAL_STATE_CONFIG, _RANDOM_DISTANCE_EXPLICITLY_SET
     global SAVE_ACMI, ACMI_EPISODES, OUTPUT_ROOT, OUTPUT_DIR, SAVE_PLOTS
@@ -343,9 +360,16 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     ACTOR_A_SCENARIO_NAME = args.actor_a_scenario_name
     ACTOR_B_PATH = cli_path(args.actor_b_path)
     ACTOR_B_SCENARIO_NAME = args.actor_b_scenario_name
-    LOWLEVEL_ACTOR_PATH = cli_path(args.lowlevel_actor_path)
+    if args.lowlevel_actor_path is not None:
+        LOWLEVEL_ACTOR_PATH = cli_path(args.lowlevel_actor_path)
+        _LOWLEVEL_PATH_EXPLICITLY_SET = True
+    else:
+        LOWLEVEL_ACTOR_PATH = cli_path(LOWLEVEL_ACTOR_PATH) or DEFAULT_LOWLEVEL_ACTOR_PATH
+        _LOWLEVEL_PATH_EXPLICITLY_SET = LOWLEVEL_ACTOR_PATH != DEFAULT_LOWLEVEL_ACTOR_PATH
     ACTOR_A_LOWLEVEL_ACTOR_PATH = cli_path(args.actor_a_lowlevel_actor_path)
     ACTOR_B_LOWLEVEL_ACTOR_PATH = cli_path(args.actor_b_lowlevel_actor_path)
+    _ACTOR_A_LOWLEVEL_EXPLICITLY_SET = ACTOR_A_LOWLEVEL_ACTOR_PATH is not None
+    _ACTOR_B_LOWLEVEL_EXPLICITLY_SET = ACTOR_B_LOWLEVEL_ACTOR_PATH is not None
     NUM_EPISODES = int(args.num_episodes)
     SEED = int(args.seed)
     DEVICE = args.device
@@ -354,6 +378,7 @@ def apply_cli_args(args: argparse.Namespace) -> None:
     RADAR_SENSOR_SEED = int(args.radar_seed)
     RADAR_LEVELS = parse_radar_levels(args.radar_levels)
     WORKERS = int(args.workers)
+    STRICT_WINNER = bool(args.strict_winner)
     WIN_REWARD_MARGIN = float(args.win_reward_margin)
     SWAP_ACTOR_ORDER = bool(args.swap_actor_order)
     RANDOM_SIDE_SWAP = bool(args.random_side_swap)
@@ -488,6 +513,8 @@ class ActorController(TacticalMissileAwareMixin):
     actor: PPOActor
     lowlevel_policy: Optional[PPOActor]
     device: torch.device
+    lowlevel_actor_path: Optional[Path] = None
+    lowlevel_encoder: Optional[str] = None
     norm_delta_altitude: np.ndarray = field(
         default_factory=lambda: np.array([0.1, 0.0, -0.1], dtype=np.float32)
     )
@@ -627,6 +654,31 @@ class ActorController(TacticalMissileAwareMixin):
         return self._delta_control_to_lowlevel(obs, delta_control, env=env, agent_id=agent_id)
 
 
+def scenario_is_hierarchical(scenario_name: str) -> bool:
+    """判断指定训练场景是否属于分层任务（需要加载低层 Heading 控制器）。"""
+    if parse_config is not None:
+        try:
+            task_name = str(getattr(parse_config(scenario_name), "task", ""))
+            if task_name:
+                return task_name.startswith("hierarchical_") or task_name.startswith("tactical_hierarchical_")
+        except Exception:
+            pass
+    return "hierarchy" in str(scenario_name).lower()
+
+
+def resolve_effective_use_artillery(
+    eval_task: str,
+    cli_override: Optional[bool],
+    env_default: bool,
+) -> bool:
+    """确定评估环境最终生效的火炮开关：显式 CLI 优先；省略时 NoWeapon 默认开启，带导弹场景沿用 YAML。"""
+    if cli_override is not None:
+        return bool(cli_override)
+    if eval_task in TASK_FAMILY and TASK_FAMILY[eval_task] == "NoWeapon":
+        return True
+    return bool(env_default)
+
+
 def resolve_actor_lowlevel_path(actor_override: Optional[Path]) -> Path:
     """返回指定 actor 实际使用的低层控制器路径；未单独覆写时沿用全局低层路径。"""
     return Path(actor_override) if actor_override is not None else Path(LOWLEVEL_ACTOR_PATH)
@@ -643,8 +695,9 @@ def load_lowlevel_policy(device: torch.device, actor_path: Optional[Path] = None
         resolved_path, obs_space, act_space, default_use_prior=False
     )
     policy = PPOActor(lowlevel_args, obs_space, act_space, device=device)
-    policy.load_state_dict(torch.load(str(resolved_path), map_location=device))
+    policy.load_state_dict(torch.load(str(resolved_path), map_location=device, weights_only=True))
     policy.eval()
+    policy._actor_path = resolved_path.resolve()
     return policy
 
 
@@ -652,7 +705,7 @@ def load_controller(
     name: str,
     actor_path: Path,
     scenario_name: str,
-    lowlevel_policy: PPOActor,
+    lowlevel_policy: Optional[PPOActor],
     device: torch.device,
 ) -> ActorController:
     if not actor_path.exists():
@@ -747,20 +800,28 @@ def load_controller(
         actor_env.close()
 
     is_tactical = task_name.startswith("tactical_hierarchical_")
+    is_hierarchical = task_name.startswith("hierarchical_") or is_tactical
+    effective_lowlevel = lowlevel_policy if is_hierarchical else None
     controller = ActorController(
         name=name,
         path=actor_path,
         scenario_name=scenario_name,
         task_name=task_name,
         family=family,
-        is_hierarchical=task_name.startswith("hierarchical_") or is_tactical,
+        is_hierarchical=is_hierarchical,
         is_tactical=is_tactical,
         is_shoot="shoot" in task_name,
         obs_dim=obs_dim,
         actor_action_dim=actor_action_dim,
         actor=actor,
-        lowlevel_policy=lowlevel_policy,
+        lowlevel_policy=effective_lowlevel,
         device=device,
+        lowlevel_actor_path=(
+            getattr(effective_lowlevel, "_actor_path", None) if effective_lowlevel is not None else None
+        ),
+        lowlevel_encoder=(
+            getattr(effective_lowlevel, "memory_encoder", None) if effective_lowlevel is not None else None
+        ),
         norm_delta_altitude=norm_delta_altitude,
         norm_delta_heading=norm_delta_heading,
         norm_delta_velocity=norm_delta_velocity,
@@ -824,10 +885,14 @@ def resolve_random_initial_state_config(
     """按评估场景任务族适配默认初始水平距离；若用户显式指定或手动改过距离则保留用户设置。"""
     resolved = dict(RANDOM_INITIAL_STATE_CONFIG if config is None else config)
     current_distance = resolved.get("distance_m")
+    default_distances = {
+        (float(pair[0]), float(pair[1])) for pair in DEFAULT_DISTANCE_BY_FAMILY.values()
+    }
+    default_distances.add((float(_DEFAULT_RANDOM_DISTANCE_M[0]), float(_DEFAULT_RANDOM_DISTANCE_M[1])))
     is_default_distance = current_distance is None or (
         isinstance(current_distance, (list, tuple))
         and len(current_distance) == 2
-        and [float(current_distance[0]), float(current_distance[1])] == _DEFAULT_RANDOM_DISTANCE_M
+        and (float(current_distance[0]), float(current_distance[1])) in default_distances
     )
     if not explicit_distance and is_default_distance:
         resolved["distance_m"] = list(default_distance_for_task(eval_task))
@@ -1000,6 +1065,10 @@ def build_initial_state_info(
 def reset_eval_env(env: SingleCombatEnv) -> np.ndarray:
     """按脚本配置重置 1v1 环境，支持固定或随机初始态。"""
     env.current_step = 0
+    if hasattr(env, "advantage_steps"):
+        env.advantage_steps = np.zeros(2, dtype=np.int64)
+    if hasattr(env, "score_steps"):
+        env.score_steps = 0
 
     # 保存一份不随 sim.reload() 改变的基准初始状态，避免随机换边后下一局状态漂移。
     if not hasattr(env, "_experiment_base_init_states"):
@@ -1057,6 +1126,17 @@ def missile_stats(env: SingleCombatEnv, agent_id: str) -> Dict[str, int]:
     }
 
 
+def strict_winner(actor_a_status: str, actor_b_status: str) -> str:
+    """严格生死判胜：仅单方存活计胜，超时双活或双亡一律计平局。"""
+    actor_a_alive = actor_a_status == "alive"
+    actor_b_alive = actor_b_status == "alive"
+    if actor_a_alive and not actor_b_alive:
+        return "actor_a"
+    if actor_b_alive and not actor_a_alive:
+        return "actor_b"
+    return "tie"
+
+
 def decide_winner(
     actor_a_reward: float,
     actor_b_reward: float,
@@ -1076,6 +1156,82 @@ def decide_winner(
     if reward_margin < -WIN_REWARD_MARGIN:
         return "actor_b"
     return "tie"
+
+
+def resolve_winner(
+    actor_a_reward: float,
+    actor_b_reward: float,
+    actor_a_status: str,
+    actor_b_status: str,
+    *,
+    strict: Optional[bool] = None,
+) -> str:
+    """按严格生死判胜或历史奖励差口径裁定单局胜负。"""
+    use_strict = STRICT_WINNER if strict is None else bool(strict)
+    if use_strict:
+        return strict_winner(actor_a_status, actor_b_status)
+    return decide_winner(actor_a_reward, actor_b_reward, actor_a_status, actor_b_status)
+
+
+def classify_outcome(winner: str, actor_a_status: str, actor_b_status: str) -> str:
+    """拆解单局胜负原因：击落胜、敌机坠毁胜、奖励差判胜、超时双活平局与同归于尽平局。"""
+    if winner == "actor_a":
+        if actor_b_status == "shotdown":
+            return "actor_a_kill"
+        if actor_b_status == "crash":
+            return "actor_a_opponent_crash"
+        return "actor_a_reward"
+    if winner == "actor_b":
+        if actor_a_status == "shotdown":
+            return "actor_b_kill"
+        if actor_a_status == "crash":
+            return "actor_b_opponent_crash"
+        return "actor_b_reward"
+    if actor_a_status == "alive" and actor_b_status == "alive":
+        return "tie_both_alive"
+    if actor_a_status != "alive" and actor_b_status != "alive":
+        return "tie_both_dead"
+    return "tie_other"
+
+
+def normalized_flight_control_action(raw_action: np.ndarray) -> np.ndarray:
+    """无副作用地将直接飞控离散索引（前 4 维舵面/油门）映射为写入 JSBSim 的归一化控制量。"""
+    arr = np.asarray(raw_action, dtype=np.float64).reshape(-1)
+    if arr.size < 4:
+        raise ValueError(f"直接飞控动作维度不足 4，当前形状={arr.shape}")
+    return np.array(
+        [
+            arr[0] / 20.0 - 1.0,
+            arr[1] / 20.0 - 1.0,
+            arr[2] / 20.0 - 1.0,
+            arr[3] / 58.0 + 0.4,
+        ],
+        dtype=np.float32,
+    )
+
+
+def action_continuity_metrics(actions: Sequence[np.ndarray], prefix: str) -> Dict[str, float]:
+    """计算单方归一化舵面动作的一阶总变差、二阶差分与大动作跳变率。"""
+    if len(actions) < 2:
+        return {
+            f"{prefix}_action_total_variation": 0.0,
+            f"{prefix}_action_second_difference": 0.0,
+            f"{prefix}_large_action_jump_rate": 0.0,
+        }
+    action_array = np.asarray(actions, dtype=np.float64)
+    first_difference = np.diff(action_array, axis=0)
+    total_variation = np.abs(first_difference).sum(axis=1)
+    large_jump_rate = np.max(np.abs(first_difference), axis=1) >= LARGE_ACTION_JUMP_THRESHOLD
+    second_difference = np.diff(action_array, n=2, axis=0)
+    return {
+        f"{prefix}_action_total_variation": float(np.mean(total_variation)),
+        f"{prefix}_action_second_difference": (
+            float(np.mean(np.abs(second_difference).sum(axis=1)))
+            if len(second_difference)
+            else 0.0
+        ),
+        f"{prefix}_large_action_jump_rate": float(np.mean(large_jump_rate)),
+    }
 
 
 def make_output_dir(output_dir: Optional[Path] = None) -> Path:
@@ -1151,21 +1307,69 @@ def has_metric(rows: List[Dict[str, object]], key: str) -> bool:
     return bool(metric_values(rows, key))
 
 
+def _actor_metadata_fields(
+    controllers: Optional[Dict[str, ActorController]] = None,
+) -> Dict[str, object]:
+    """汇总双方的网络编码器、是否分层及实际加载的低层飞控元数据。"""
+    metadata: Dict[str, object] = {}
+    configs = (
+        ("actor_a", ACTOR_A_SCENARIO_NAME, ACTOR_A_LOWLEVEL_ACTOR_PATH),
+        ("actor_b", ACTOR_B_SCENARIO_NAME, ACTOR_B_LOWLEVEL_ACTOR_PATH),
+    )
+    for name, scenario_name, override_path in configs:
+        controller = controllers.get(name) if controllers else None
+        is_hier = bool(
+            getattr(controller, "is_hierarchical", scenario_is_hierarchical(scenario_name))
+        )
+        actor_encoder = getattr(getattr(controller, "actor", None), "memory_encoder", None)
+        lowlevel_path: Optional[str] = None
+        lowlevel_encoder: Optional[str] = None
+        if is_hier:
+            resolved = getattr(controller, "lowlevel_actor_path", None)
+            if resolved is None:
+                resolved = resolve_actor_lowlevel_path(override_path)
+            lowlevel_path = str(resolved)
+            lowlevel_encoder = getattr(controller, "lowlevel_encoder", None)
+            if lowlevel_encoder is None:
+                lowlevel_encoder = getattr(getattr(controller, "lowlevel_policy", None), "memory_encoder", None)
+        metadata[f"{name}_is_hierarchical"] = is_hier
+        metadata[f"{name}_encoder"] = actor_encoder
+        metadata[f"{name}_lowlevel_actor_path"] = lowlevel_path
+        metadata[f"{name}_lowlevel_encoder"] = lowlevel_encoder
+    return metadata
+
+
 def build_summary(
     rows: List[Dict[str, object]],
     output_dir: Path,
     radar_condition: Optional[ExperimentCondition] = None,
+    *,
+    controllers: Optional[Dict[str, ActorController]] = None,
 ) -> Dict[str, object]:
     total = len(rows)
     actor_a_wins = sum(row["winner"] == "actor_a" for row in rows)
     actor_b_wins = sum(row["winner"] == "actor_b" for row in rows)
     ties = sum(row["winner"] == "tie" for row in rows)
+    outcomes = [
+        str(row.get("outcome"))
+        if row.get("outcome")
+        else classify_outcome(str(row["winner"]), str(row["actor_a_status"]), str(row["actor_b_status"]))
+        for row in rows
+    ]
 
     actor_a_launched = sum(int(row["actor_a_missiles_launched"]) for row in rows)
     actor_b_launched = sum(int(row["actor_b_missiles_launched"]) for row in rows)
     actor_a_hits = sum(int(row["actor_a_missile_hits"]) for row in rows)
     actor_b_hits = sum(int(row["actor_b_missile_hits"]) for row in rows)
     radar_record = rows[0] if rows and "radar_level" in rows[0] else None
+    strict_flag = (
+        str_to_bool(rows[0]["strict_winner"])
+        if rows and "strict_winner" in rows[0] and rows[0]["strict_winner"] not in ("", None)
+        else STRICT_WINNER
+    )
+    actor_a_win_score = (actor_a_wins + 0.5 * ties) / total if total else 0.0
+    actor_b_win_score = (actor_b_wins + 0.5 * ties) / total if total else 0.0
+    actor_meta = _actor_metadata_fields(controllers)
 
     summary = {
         "experiment_name": EXPERIMENT_NAME,
@@ -1173,11 +1377,18 @@ def build_summary(
         "eval_scenario_name": EVAL_SCENARIO_NAME,
         "actor_a_path": str(ACTOR_A_PATH),
         "actor_a_scenario_name": ACTOR_A_SCENARIO_NAME,
-        "actor_a_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)),
+        "actor_a_is_hierarchical": actor_meta["actor_a_is_hierarchical"],
+        "actor_a_encoder": actor_meta["actor_a_encoder"],
+        "actor_a_lowlevel_actor_path": actor_meta["actor_a_lowlevel_actor_path"],
+        "actor_a_lowlevel_encoder": actor_meta["actor_a_lowlevel_encoder"],
         "actor_b_path": str(ACTOR_B_PATH),
         "actor_b_scenario_name": ACTOR_B_SCENARIO_NAME,
-        "actor_b_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)),
+        "actor_b_is_hierarchical": actor_meta["actor_b_is_hierarchical"],
+        "actor_b_encoder": actor_meta["actor_b_encoder"],
+        "actor_b_lowlevel_actor_path": actor_meta["actor_b_lowlevel_actor_path"],
+        "actor_b_lowlevel_encoder": actor_meta["actor_b_lowlevel_encoder"],
         "num_episodes": total,
+        "strict_winner": strict_flag,
         "radar_degradation": radar_condition is not None or radar_record is not None,
         "initial_state_mode": INITIAL_STATE_MODE,
         "random_side_swap": RANDOM_SIDE_SWAP,
@@ -1185,6 +1396,20 @@ def build_summary(
         "actor_a_win_rate": actor_a_wins / total if total else 0.0,
         "actor_b_win_rate": actor_b_wins / total if total else 0.0,
         "tie_rate": ties / total if total else 0.0,
+        "actor_a_win_score": actor_a_win_score,
+        "actor_b_win_score": actor_b_win_score,
+        "actor_a_kill_win_rate": sum(item == "actor_a_kill" for item in outcomes) / total if total else 0.0,
+        "actor_a_opponent_crash_win_rate": (
+            sum(item == "actor_a_opponent_crash" for item in outcomes) / total if total else 0.0
+        ),
+        "actor_a_reward_win_rate": sum(item == "actor_a_reward" for item in outcomes) / total if total else 0.0,
+        "actor_b_kill_win_rate": sum(item == "actor_b_kill" for item in outcomes) / total if total else 0.0,
+        "actor_b_opponent_crash_win_rate": (
+            sum(item == "actor_b_opponent_crash" for item in outcomes) / total if total else 0.0
+        ),
+        "actor_b_reward_win_rate": sum(item == "actor_b_reward" for item in outcomes) / total if total else 0.0,
+        "tie_both_alive_rate": sum(item == "tie_both_alive" for item in outcomes) / total if total else 0.0,
+        "tie_both_dead_rate": sum(item == "tie_both_dead" for item in outcomes) / total if total else 0.0,
         "actor_a_avg_reward": average(rows, "actor_a_reward"),
         "actor_b_avg_reward": average(rows, "actor_b_reward"),
         "actor_a_reward_std": metric_std(rows, "actor_a_reward"),
@@ -1231,6 +1456,28 @@ def build_summary(
         )
 
     for prefix in ("actor_a", "actor_b"):
+        if has_metric(rows, f"{prefix}_advantage_window_occupancy"):
+            summary.update(
+                {
+                    f"{prefix}_advantage_window_occupancy": metric_mean(
+                        rows, f"{prefix}_advantage_window_occupancy"
+                    ),
+                    f"{prefix}_advantage_window_occupancy_std": metric_std(
+                        rows, f"{prefix}_advantage_window_occupancy"
+                    ),
+                }
+            )
+        if has_metric(rows, f"{prefix}_action_total_variation"):
+            summary.update(
+                {
+                    f"{prefix}_action_total_variation": metric_mean(rows, f"{prefix}_action_total_variation"),
+                    f"{prefix}_action_second_difference": metric_mean(
+                        rows, f"{prefix}_action_second_difference"
+                    ),
+                    f"{prefix}_large_action_jump_rate": metric_mean(rows, f"{prefix}_large_action_jump_rate"),
+                }
+            )
+
         metric_prefix = f"{prefix}_final"
         if has_metric(rows, f"{metric_prefix}_ao_deg"):
             summary.update(
@@ -1441,20 +1688,26 @@ def plot_reward_curve(rows: List[Dict[str, object]], plot_dir: Path) -> Path:
 def plot_reward_margin(rows: List[Dict[str, object]], plot_dir: Path) -> Path:
     episode_ids = numeric_series(rows, "episode")
     reward_margin = numeric_series(rows, "reward_margin")
+    is_strict = (
+        str_to_bool(rows[0]["strict_winner"])
+        if rows and "strict_winner" in rows[0] and rows[0]["strict_winner"] not in ("", None)
+        else STRICT_WINNER
+    )
 
     fig, ax = plt.subplots(figsize=(10, 5))
     add_line_with_average(ax, episode_ids, reward_margin, "A-B 奖励差", "#2ca02c")
     ax.axhline(0.0, color="#333333", linewidth=1.0)
-    ax.axhline(WIN_REWARD_MARGIN, color="#999999", linestyle=":", linewidth=1.2)
-    ax.axhline(-WIN_REWARD_MARGIN, color="#999999", linestyle=":", linewidth=1.2)
-    ax.fill_between(
-        episode_ids,
-        -WIN_REWARD_MARGIN,
-        WIN_REWARD_MARGIN,
-        color="#999999",
-        alpha=0.08,
-        label="平局奖励差区间",
-    )
+    if not is_strict:
+        ax.axhline(WIN_REWARD_MARGIN, color="#999999", linestyle=":", linewidth=1.2)
+        ax.axhline(-WIN_REWARD_MARGIN, color="#999999", linestyle=":", linewidth=1.2)
+        ax.fill_between(
+            episode_ids,
+            -WIN_REWARD_MARGIN,
+            WIN_REWARD_MARGIN,
+            color="#999999",
+            alpha=0.08,
+            label="平局奖励差区间",
+        )
     ax.set_title("各回合奖励差曲线")
     ax.set_xlabel("Episode")
     ax.set_ylabel("Actor A 奖励 - Actor B 奖励")
@@ -1625,6 +1878,58 @@ def plot_missile_stats(rows: List[Dict[str, object]], plot_dir: Path) -> Optiona
     return save_plot(fig, plot_dir, "missile_stats.png")
 
 
+def plot_advantage_and_smoothness(rows: List[Dict[str, object]], plot_dir: Path) -> Optional[Path]:
+    has_adv = has_metric(rows, "actor_a_advantage_window_occupancy") and has_metric(
+        rows, "actor_b_advantage_window_occupancy"
+    )
+    has_smooth = has_metric(rows, "actor_a_action_total_variation") and has_metric(
+        rows, "actor_b_action_total_variation"
+    )
+    if not has_adv and not has_smooth:
+        return None
+
+    episode_ids = numeric_series(rows, "episode")
+    panels = []
+    if has_adv:
+        panels.append("adv")
+    if has_smooth:
+        panels.extend(["tv", "jump"])
+
+    fig, axes = plt.subplots(len(panels), 1, figsize=(10, 3.6 * len(panels)), sharex=True)
+    if len(panels) == 1:
+        axes = [axes]
+
+    for ax, panel in zip(axes, panels):
+        if panel == "adv":
+            a_adv = numeric_series(rows, "actor_a_advantage_window_occupancy") * 100.0
+            b_adv = numeric_series(rows, "actor_b_advantage_window_occupancy") * 100.0
+            add_line_with_average(ax, episode_ids, a_adv, "Actor A 优势窗口占用率", ACTOR_A_COLOR)
+            add_line_with_average(ax, episode_ids, b_adv, "Actor B 优势窗口占用率", ACTOR_B_COLOR)
+            ax.set_title("各回合咬尾优势窗口占用率（AO≤30°, TA≤30°, R≤3km）")
+            ax.set_ylabel("占用率 (%)")
+            ax.set_ylim(-2.0, 105.0)
+        elif panel == "tv":
+            a_tv = numeric_series(rows, "actor_a_action_total_variation")
+            b_tv = numeric_series(rows, "actor_b_action_total_variation")
+            add_line_with_average(ax, episode_ids, a_tv, "Actor A 动作总变差 TV", ACTOR_A_COLOR)
+            add_line_with_average(ax, episode_ids, b_tv, "Actor B 动作总变差 TV", ACTOR_B_COLOR)
+            ax.set_title("各回合舵面动作总变差（TV，越低越平稳）")
+            ax.set_ylabel("TV")
+        elif panel == "jump":
+            a_jump = numeric_series(rows, "actor_a_large_action_jump_rate") * 100.0
+            b_jump = numeric_series(rows, "actor_b_large_action_jump_rate") * 100.0
+            add_line_with_average(ax, episode_ids, a_jump, "Actor A 大动作跳变率", ACTOR_A_COLOR)
+            add_line_with_average(ax, episode_ids, b_jump, "Actor B 大动作跳变率", ACTOR_B_COLOR)
+            ax.set_title(f"各回合大动作跳变率（相邻步变化≥{LARGE_ACTION_JUMP_THRESHOLD:.2f}）")
+            ax.set_ylabel("比例 (%)")
+            ax.set_ylim(-2.0, 105.0)
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+
+    axes[-1].set_xlabel("Episode")
+    return save_plot(fig, plot_dir, "advantage_and_smoothness.png")
+
+
 def plot_results(rows: List[Dict[str, object]], output_dir: Path) -> List[Path]:
     if not SAVE_PLOTS:
         return []
@@ -1648,6 +1953,10 @@ def plot_results(rows: List[Dict[str, object]], output_dir: Path) -> List[Path]:
     tactical_plot = plot_tactical_metrics(rows, plot_dir)
     if tactical_plot is not None:
         plot_paths.append(tactical_plot)
+
+    adv_smooth_plot = plot_advantage_and_smoothness(rows, plot_dir)
+    if adv_smooth_plot is not None:
+        plot_paths.append(adv_smooth_plot)
 
     missile_plot = plot_missile_stats(rows, plot_dir)
     if missile_plot is not None:
@@ -1691,6 +2000,12 @@ def plot_radar_summary(
     a_win = np.asarray([float(item.get("actor_a_win_rate", 0.0)) * 100.0 for item in summaries])
     b_win = np.asarray([float(item.get("actor_b_win_rate", 0.0)) * 100.0 for item in summaries])
     tie_rate = np.asarray([float(item.get("tie_rate", 0.0)) * 100.0 for item in summaries])
+    has_win_score = all("actor_a_win_score" in item for item in summaries)
+    a_win_score = (
+        np.asarray([float(item["actor_a_win_score"]) * 100.0 for item in summaries])
+        if has_win_score
+        else None
+    )
     a_reward = np.asarray([float(item.get("actor_a_avg_reward", 0.0)) for item in summaries])
     b_reward = np.asarray([float(item.get("actor_b_avg_reward", 0.0)) for item in summaries])
     reward_margin = np.asarray([float(item.get("avg_reward_margin", 0.0)) for item in summaries])
@@ -1699,10 +2014,21 @@ def plot_radar_summary(
     axes1[0].plot(x, a_win, marker="o", linewidth=2.0, label="Actor A 胜率", color=ACTOR_A_COLOR)
     axes1[0].plot(x, b_win, marker="s", linewidth=2.0, label="Actor B 胜率", color=ACTOR_B_COLOR)
     axes1[0].plot(x, tie_rate, marker="^", linewidth=1.8, linestyle="--", label="平局率", color=TIE_COLOR)
+    if a_win_score is not None:
+        axes1[0].plot(
+            x,
+            a_win_score,
+            marker="D",
+            linewidth=1.8,
+            linestyle="-.",
+            label="Actor A 胜负得分(×100)",
+            color="#9467bd",
+        )
+        axes1[0].axhline(50.0, color="#9467bd", linewidth=0.9, linestyle=":", alpha=0.5)
     for idx in range(len(condition_ids)):
         axes1[0].annotate(f"{a_win[idx]:.0f}%", (x[idx], a_win[idx]), textcoords="offset points", xytext=(0, 6), ha="center", fontsize=8, color=ACTOR_A_COLOR)
         axes1[0].annotate(f"{b_win[idx]:.0f}%", (x[idx], b_win[idx]), textcoords="offset points", xytext=(0, -12), ha="center", fontsize=8, color=ACTOR_B_COLOR)
-    axes1[0].set_title("各雷达退化档位胜率与平局率")
+    axes1[0].set_title("各雷达退化档位胜率、胜负得分与平局率" if has_win_score else "各雷达退化档位胜率与平局率")
     axes1[0].set_xticks(x)
     axes1[0].set_xticklabels(condition_ids)
     axes1[0].set_xlabel("雷达退化档位")
@@ -1759,6 +2085,57 @@ def plot_radar_summary(
     tactical_safety_path = save_plot(fig2, plot_dir, "radar_tactical_and_safety.png")
 
     plot_paths = [winrate_reward_path, tactical_safety_path]
+
+    has_adv_summary = any(
+        "actor_a_advantage_window_occupancy" in item and "actor_b_advantage_window_occupancy" in item
+        for item in summaries
+    )
+    has_smooth_summary = any(
+        "actor_a_action_total_variation" in item and "actor_b_action_total_variation" in item
+        for item in summaries
+    )
+    if has_adv_summary or has_smooth_summary:
+        fig3, axes3 = plt.subplots(1, 3, figsize=(16.5, 4.8))
+        a_adv = np.asarray([float(item.get("actor_a_advantage_window_occupancy", 0.0)) * 100.0 for item in summaries])
+        b_adv = np.asarray([float(item.get("actor_b_advantage_window_occupancy", 0.0)) * 100.0 for item in summaries])
+        axes3[0].plot(x, a_adv, marker="o", linewidth=2.0, label="Actor A 优势窗口占用率", color=ACTOR_A_COLOR)
+        axes3[0].plot(x, b_adv, marker="s", linewidth=2.0, label="Actor B 优势窗口占用率", color=ACTOR_B_COLOR)
+        axes3[0].set_title("各档位咬尾优势窗口占用率")
+        axes3[0].set_xticks(x)
+        axes3[0].set_xticklabels(condition_ids)
+        axes3[0].set_xlabel("雷达退化档位")
+        axes3[0].set_ylabel("占用率 (%)")
+        axes3[0].set_ylim(-2.0, max(30.0, float(np.max([a_adv.max(), b_adv.max()])) + 8.0))
+        axes3[0].grid(True, alpha=0.3)
+        axes3[0].legend()
+
+        a_tv = np.asarray([float(item.get("actor_a_action_total_variation", 0.0)) for item in summaries])
+        b_tv = np.asarray([float(item.get("actor_b_action_total_variation", 0.0)) for item in summaries])
+        axes3[1].plot(x, a_tv, marker="o", linewidth=2.0, label="Actor A 动作总变差 TV", color=ACTOR_A_COLOR)
+        axes3[1].plot(x, b_tv, marker="s", linewidth=2.0, label="Actor B 动作总变差 TV", color=ACTOR_B_COLOR)
+        axes3[1].set_title("各档位舵面动作总变差（TV）")
+        axes3[1].set_xticks(x)
+        axes3[1].set_xticklabels(condition_ids)
+        axes3[1].set_xlabel("雷达退化档位")
+        axes3[1].set_ylabel("TV（越低越平稳）")
+        axes3[1].grid(True, alpha=0.3)
+        axes3[1].legend()
+
+        a_jump = np.asarray([float(item.get("actor_a_large_action_jump_rate", 0.0)) * 100.0 for item in summaries])
+        b_jump = np.asarray([float(item.get("actor_b_large_action_jump_rate", 0.0)) * 100.0 for item in summaries])
+        axes3[2].plot(x, a_jump, marker="o", linewidth=2.0, label="Actor A 大动作跳变率", color=ACTOR_A_COLOR)
+        axes3[2].plot(x, b_jump, marker="s", linewidth=2.0, label="Actor B 大动作跳变率", color=ACTOR_B_COLOR)
+        axes3[2].set_title(f"各档位大动作跳变率（≥{LARGE_ACTION_JUMP_THRESHOLD:.2f}）")
+        axes3[2].set_xticks(x)
+        axes3[2].set_xticklabels(condition_ids)
+        axes3[2].set_xlabel("雷达退化档位")
+        axes3[2].set_ylabel("比例 (%)")
+        axes3[2].set_ylim(-2.0, max(30.0, float(np.max([a_jump.max(), b_jump.max()])) + 8.0))
+        axes3[2].grid(True, alpha=0.3)
+        axes3[2].legend()
+
+        plot_paths.append(save_plot(fig3, plot_dir, "radar_advantage_and_smoothness.png"))
+
     with (plot_dir / "plot_index.json").open("w", encoding="utf-8") as f:
         json.dump(
             {
@@ -1833,6 +2210,8 @@ def run_episode(
             radar_degraders[actor_name] = degrader
 
     actor_rewards = {"actor_a": 0.0, "actor_b": 0.0}
+    advantage_steps = {"actor_a": 0, "actor_b": 0}
+    normalized_actions: Dict[str, List[np.ndarray]] = {"actor_a": [], "actor_b": []}
     relative_history: Dict[str, List[float]] = {}
     acmi_path = None
     if SAVE_ACMI and episode in ACMI_EPISODES:
@@ -1848,6 +2227,10 @@ def run_episode(
             )
             for idx, controller in enumerate(slot_controllers)
         ]
+        for actor_name in ("actor_a", "actor_b"):
+            normalized_actions[actor_name].append(
+                normalized_flight_control_action(actions[actor_to_slot[actor_name]])
+            )
         obs, rewards, dones, info = env.step(np.stack(actions, axis=0))
 
         for controller in slot_controllers:
@@ -1856,10 +2239,19 @@ def run_episode(
 
         actor_a_sim = env.agents[actor_to_agent_id["actor_a"]]
         actor_b_sim = env.agents[actor_to_agent_id["actor_b"]]
-        append_metric_history(
-            relative_history,
-            relative_state_metrics(actor_a_sim, actor_b_sim),
-        )
+        step_relative = relative_state_metrics(actor_a_sim, actor_b_sim)
+        append_metric_history(relative_history, step_relative)
+        if step_relative["distance_m"] <= ADVANTAGE_DISTANCE_MAX_M:
+            if (
+                step_relative["actor_a_ao_deg"] <= ADVANTAGE_AO_MAX_DEG
+                and step_relative["actor_a_ta_deg"] <= ADVANTAGE_TA_MAX_DEG
+            ):
+                advantage_steps["actor_a"] += 1
+            if (
+                step_relative["actor_b_ao_deg"] <= ADVANTAGE_AO_MAX_DEG
+                and step_relative["actor_b_ta_deg"] <= ADVANTAGE_TA_MAX_DEG
+            ):
+                advantage_steps["actor_b"] += 1
 
         if acmi_path is not None:
             env.render(mode="txt", filepath=str(acmi_path))
@@ -1874,21 +2266,31 @@ def run_episode(
 
     actor_a_status = status_name(actor_a_sim)
     actor_b_status = status_name(actor_b_sim)
-    winner = decide_winner(
+    winner = resolve_winner(
         actor_rewards["actor_a"],
         actor_rewards["actor_b"],
         actor_a_status,
         actor_b_status,
     )
+    outcome = classify_outcome(winner, actor_a_status, actor_b_status)
+    actor_a_win_score = 1.0 if winner == "actor_a" else 0.5 if winner == "tie" else 0.0
+    actor_b_win_score = 1.0 - actor_a_win_score
 
     actor_a_missiles = missile_stats(env, actor_a_agent_id)
     actor_b_missiles = missile_stats(env, actor_b_agent_id)
     relative_summary = summarize_relative_history(relative_history)
     initial_summary = initial_state_row(env, actor_a_agent_id, actor_b_agent_id)
+    total_metric_steps = max(len(relative_history.get("distance_m", [])), 1)
+    actor_a_continuity = action_continuity_metrics(normalized_actions["actor_a"], "actor_a")
+    actor_b_continuity = action_continuity_metrics(normalized_actions["actor_b"], "actor_b")
 
     row = {
         "episode": episode,
         "winner": winner,
+        "outcome": outcome,
+        "strict_winner": STRICT_WINNER,
+        "actor_a_win_score": actor_a_win_score,
+        "actor_b_win_score": actor_b_win_score,
         "steps": int(env.current_step),
         "duration_sec": float(env.current_step * env.time_interval),
         "actor_a_agent_id": actor_a_agent_id,
@@ -1896,6 +2298,10 @@ def run_episode(
         "actor_a_reward": actor_rewards["actor_a"],
         "actor_b_reward": actor_rewards["actor_b"],
         "reward_margin": actor_rewards["actor_a"] - actor_rewards["actor_b"],
+        "actor_a_advantage_window_occupancy": advantage_steps["actor_a"] / total_metric_steps,
+        "actor_b_advantage_window_occupancy": advantage_steps["actor_b"] / total_metric_steps,
+        **actor_a_continuity,
+        **actor_b_continuity,
         **initial_summary,
         **relative_summary,
         "use_artillery": env.task.use_artillery,
@@ -1926,8 +2332,10 @@ def run_episode(
                 degrader.actual_dropout_rate if degrader is not None else 0.0
             )
     print(
-        f"[{episode + 1}/{NUM_EPISODES}] winner={winner} "
+        f"[{episode + 1}/{NUM_EPISODES}] winner={winner}({outcome}) "
         f"A_reward={row['actor_a_reward']:.2f} B_reward={row['actor_b_reward']:.2f} "
+        f"adv=({row['actor_a_advantage_window_occupancy']:.2f}/{row['actor_b_advantage_window_occupancy']:.2f}) "
+        f"TV=({row['actor_a_action_total_variation']:.3f}/{row['actor_b_action_total_variation']:.3f}) "
         f"final_dist={row['final_distance_m'] / 1000.0:.2f}km steps={row['steps']}"
     )
     return row
@@ -1937,10 +2345,12 @@ def save_results(
     rows: List[Dict[str, object]],
     output_dir: Path,
     radar_condition: Optional[ExperimentCondition] = None,
+    *,
+    controllers: Optional[Dict[str, ActorController]] = None,
 ) -> Dict[str, object]:
     """保存一组对战的逐局记录、汇总与图表。"""
     save_csv(rows, output_dir / "episodes.csv")
-    summary = build_summary(rows, output_dir, radar_condition)
+    summary = build_summary(rows, output_dir, radar_condition, controllers=controllers)
     summary["plot_files"] = [str(path) for path in plot_results(rows, output_dir)]
     save_summary(summary, output_dir / "summary.json")
     return summary
@@ -1962,23 +2372,74 @@ def select_radar_conditions() -> List[ExperimentCondition]:
     return selected
 
 
+def save_radar_summary_csv(summaries: List[Dict[str, object]], path: Path) -> None:
+    """将多档雷达评估的标量汇总指标平铺保存为 summary.csv，便于直接制表。"""
+    if not summaries:
+        return
+    flat_rows: List[Dict[str, object]] = []
+    fieldnames: List[str] = []
+    skip_keys = {"plot_files", "random_initial_state_config", "radar_parameters"}
+    for item in summaries:
+        flat: Dict[str, object] = {}
+        for key, value in item.items():
+            if key in skip_keys or isinstance(value, (list, dict)):
+                continue
+            flat[key] = value
+        radar_params = item.get("radar_parameters")
+        if isinstance(radar_params, dict):
+            for p_key, p_val in radar_params.items():
+                flat[f"radar_param_{p_key}"] = p_val
+        for key in flat:
+            if key not in fieldnames:
+                fieldnames.append(key)
+        flat_rows.append(flat)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(flat_rows)
+
+
 def build_radar_summary(
     summaries: List[Dict[str, object]],
     all_rows: List[Dict[str, object]],
     output_dir: Path,
+    *,
+    controllers: Optional[Dict[str, ActorController]] = None,
 ) -> Dict[str, object]:
-    """汇总雷达多档评估结果、跨档位图表并写盘。"""
+    """汇总雷达多档评估结果、跨档位图表与 summary.csv 并写盘。"""
     radar_summary_plots = [str(path) for path in plot_radar_summary(summaries, output_dir)]
+    actor_meta = _actor_metadata_fields(controllers)
+    first_summary = summaries[0] if summaries else {}
+    for key in (
+        "actor_a_is_hierarchical",
+        "actor_a_encoder",
+        "actor_a_lowlevel_actor_path",
+        "actor_a_lowlevel_encoder",
+        "actor_b_is_hierarchical",
+        "actor_b_encoder",
+        "actor_b_lowlevel_actor_path",
+        "actor_b_lowlevel_encoder",
+    ):
+        if actor_meta.get(key) is None and first_summary.get(key) is not None:
+            actor_meta[key] = first_summary[key]
     summary = {
         "experiment_name": EXPERIMENT_NAME,
         "output_dir": str(output_dir),
         "eval_scenario_name": EVAL_SCENARIO_NAME,
         "actor_a_path": str(ACTOR_A_PATH),
         "actor_a_scenario_name": ACTOR_A_SCENARIO_NAME,
-        "actor_a_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)),
+        "actor_a_is_hierarchical": actor_meta["actor_a_is_hierarchical"],
+        "actor_a_encoder": actor_meta["actor_a_encoder"],
+        "actor_a_lowlevel_actor_path": actor_meta["actor_a_lowlevel_actor_path"],
+        "actor_a_lowlevel_encoder": actor_meta["actor_a_lowlevel_encoder"],
         "actor_b_path": str(ACTOR_B_PATH),
         "actor_b_scenario_name": ACTOR_B_SCENARIO_NAME,
-        "actor_b_lowlevel_actor_path": str(resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)),
+        "actor_b_is_hierarchical": actor_meta["actor_b_is_hierarchical"],
+        "actor_b_encoder": actor_meta["actor_b_encoder"],
+        "actor_b_lowlevel_actor_path": actor_meta["actor_b_lowlevel_actor_path"],
+        "actor_b_lowlevel_encoder": actor_meta["actor_b_lowlevel_encoder"],
+        "strict_winner": first_summary.get("strict_winner", STRICT_WINNER),
         "radar_degradation": True,
         "radar_seed": RADAR_SENSOR_SEED,
         "seed": SEED,
@@ -1991,6 +2452,7 @@ def build_radar_summary(
     if summaries and "use_artillery" in summaries[0]:
         summary["use_artillery"] = summaries[0]["use_artillery"]
     save_csv(all_rows, output_dir / "all_episodes.csv")
+    save_radar_summary_csv(summaries, output_dir / "summary.csv")
     save_summary(summary, output_dir / "summary.json")
     return summary
 
@@ -2004,6 +2466,7 @@ def run_radar_evaluation(
     worker_child: bool = False,
 ) -> Dict[str, object]:
     """双方同档退化，按参考脚本的 E0–E5 逐档评估并保存。"""
+    controllers = {"actor_a": actor_a, "actor_b": actor_b}
     all_rows = []
     summaries = []
     for condition in select_radar_conditions():
@@ -2017,12 +2480,12 @@ def run_radar_evaluation(
             run_episode(episode, env, actor_a, actor_b, condition_dir, condition)
             for episode in range(NUM_EPISODES)
         ]
-        summaries.append(save_results(rows, condition_dir, condition))
+        summaries.append(save_results(rows, condition_dir, condition, controllers=controllers))
         all_rows.extend(rows)
 
     if worker_child:
         return summaries[0] if len(summaries) == 1 else {"conditions": summaries}
-    return build_radar_summary(summaries, all_rows, output_dir)
+    return build_radar_summary(summaries, all_rows, output_dir, controllers=controllers)
 
 
 def build_radar_worker_command(
@@ -2068,6 +2531,8 @@ def build_radar_worker_command(
         "--workers",
         "1",
         "--radar-worker-child",
+        "--strict-winner",
+        "true" if STRICT_WINNER else "false",
         "--win-reward-margin",
         str(WIN_REWARD_MARGIN),
         "--swap-actor-order",
@@ -2103,7 +2568,10 @@ def build_radar_worker_command(
 
 
 def run_radar_evaluation_parallel(
-    output_dir: Path, *, use_artillery: Optional[bool] = None
+    output_dir: Path,
+    *,
+    use_artillery: Optional[bool] = None,
+    controllers: Optional[Dict[str, ActorController]] = None,
 ) -> Dict[str, object]:
     """使用多个独立子进程按雷达退化档位并行运行，完成后按档位顺序汇总结果。"""
     conditions = select_radar_conditions()
@@ -2139,7 +2607,8 @@ def run_radar_evaluation_parallel(
             level, cid = future.result()
             cond_summary = load_summary(output_dir / cid / "summary.json")
             print(
-                f"[完成 {cid}] A胜率={float(cond_summary.get('actor_a_win_rate', 0.0)) * 100:.1f}% "
+                f"[完成 {cid}] A胜分={float(cond_summary.get('actor_a_win_score', 0.0)):.3f} "
+                f"A胜率={float(cond_summary.get('actor_a_win_rate', 0.0)) * 100:.1f}% "
                 f"B胜率={float(cond_summary.get('actor_b_win_rate', 0.0)) * 100:.1f}% "
                 f"平局={float(cond_summary.get('tie_rate', 0.0)) * 100:.1f}% "
                 f"A均奖={float(cond_summary.get('actor_a_avg_reward', 0.0)):.2f} "
@@ -2153,7 +2622,7 @@ def run_radar_evaluation_parallel(
         condition_dir = output_dir / condition.condition_id
         summaries.append(load_summary(condition_dir / "summary.json"))
         all_rows.extend(load_csv(condition_dir / "episodes.csv"))
-    return build_radar_summary(summaries, all_rows, output_dir)
+    return build_radar_summary(summaries, all_rows, output_dir, controllers=controllers)
 
 
 def plot_existing_results(result_dir: Path) -> Dict[str, object]:
@@ -2173,6 +2642,7 @@ def plot_existing_results(result_dir: Path) -> Dict[str, object]:
         summary["plot_files"] = radar_summary_plots + [
             path for item in summary["conditions"] for path in item["plot_files"]
         ]
+        save_radar_summary_csv(summary["conditions"], result_dir / "summary.csv")
         save_summary(summary, summary_path)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return summary
@@ -2228,11 +2698,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     env = SingleCombatEnv(EVAL_SCENARIO_NAME)
     env.seed(SEED)
     run_parallel_radar = False
+    controllers: Dict[str, ActorController] = {}
 
     try:
-        if args.use_artillery is not None:
-            env.config.use_artillery = args.use_artillery
-            env.task.use_artillery = args.use_artillery
+        eval_task = getattr(env.config, "task", "")
+        effective_artillery = resolve_effective_use_artillery(
+            eval_task,
+            args.use_artillery,
+            bool(getattr(env.task, "use_artillery", False)),
+        )
+        env.config.use_artillery = effective_artillery
+        env.task.use_artillery = effective_artillery
+
+        actor_a_is_hier = scenario_is_hierarchical(ACTOR_A_SCENARIO_NAME)
+        actor_b_is_hier = scenario_is_hierarchical(ACTOR_B_SCENARIO_NAME)
         actor_a_lowlevel_path = resolve_actor_lowlevel_path(ACTOR_A_LOWLEVEL_ACTOR_PATH)
         actor_b_lowlevel_path = resolve_actor_lowlevel_path(ACTOR_B_LOWLEVEL_ACTOR_PATH)
         lowlevel_cache: Dict[Path, PPOActor] = {}
@@ -2245,8 +2724,36 @@ def main(argv: Optional[List[str]] = None) -> None:
                     lowlevel_cache[path] = load_lowlevel_policy(device, actor_path=path)
             return lowlevel_cache[path]
 
-        actor_a_lowlevel_policy = get_lowlevel_policy(actor_a_lowlevel_path)
-        actor_b_lowlevel_policy = get_lowlevel_policy(actor_b_lowlevel_path)
+        actor_a_lowlevel_policy = get_lowlevel_policy(actor_a_lowlevel_path) if actor_a_is_hier else None
+        actor_b_lowlevel_policy = get_lowlevel_policy(actor_b_lowlevel_path) if actor_b_is_hier else None
+
+        if not args.radar_worker_child:
+            for actor_name, scenario_name, is_hier, explicit_override, resolved_path, lowlevel_pol in (
+                (
+                    "actor_a",
+                    ACTOR_A_SCENARIO_NAME,
+                    actor_a_is_hier,
+                    _ACTOR_A_LOWLEVEL_EXPLICITLY_SET or _LOWLEVEL_PATH_EXPLICITLY_SET,
+                    actor_a_lowlevel_path,
+                    actor_a_lowlevel_policy,
+                ),
+                (
+                    "actor_b",
+                    ACTOR_B_SCENARIO_NAME,
+                    actor_b_is_hier,
+                    _ACTOR_B_LOWLEVEL_EXPLICITLY_SET or _LOWLEVEL_PATH_EXPLICITLY_SET,
+                    actor_b_lowlevel_path,
+                    actor_b_lowlevel_policy,
+                ),
+            ):
+                if is_hier and not explicit_override and resolved_path.resolve() == DEFAULT_LOWLEVEL_ACTOR_PATH:
+                    lowlevel_enc = getattr(lowlevel_pol, "memory_encoder", "unknown")
+                    print(
+                        f"[警告] {actor_name} 为分层策略（{scenario_name}），但未显式指定低层控制器路径，"
+                        f"当前回退使用默认权重: {resolved_path}（低层编码器={lowlevel_enc}）。"
+                        f"若训练时使用了自定义低层飞控，请传入 --{actor_name.replace('_', '-')}-lowlevel-actor-path！"
+                    )
+
         actor_a = load_controller(
             "actor_a",
             Path(ACTOR_A_PATH),
@@ -2261,12 +2768,33 @@ def main(argv: Optional[List[str]] = None) -> None:
             actor_b_lowlevel_policy,
             device,
         )
+        controllers = {"actor_a": actor_a, "actor_b": actor_b}
         validate_setup(env, [actor_a, actor_b])
         RANDOM_INITIAL_STATE_CONFIG = resolve_random_initial_state_config(
-            getattr(env.config, "task", ""),
+            eval_task,
             RANDOM_INITIAL_STATE_CONFIG,
             explicit_distance=_RANDOM_DISTANCE_EXPLICITLY_SET,
         )
+        if not args.radar_worker_child:
+            meta = _actor_metadata_fields(controllers)
+            print(
+                f"评估口径: eval={EVAL_SCENARIO_NAME} | 初始距离={RANDOM_INITIAL_STATE_CONFIG.get('distance_m')}m | "
+                f"火炮={effective_artillery} | 严格判胜={STRICT_WINNER}"
+            )
+            for actor_name, scenario_name in (
+                ("actor_a", ACTOR_A_SCENARIO_NAME),
+                ("actor_b", ACTOR_B_SCENARIO_NAME),
+            ):
+                enc = meta.get(f"{actor_name}_encoder") or "unknown"
+                if meta.get(f"{actor_name}_is_hierarchical"):
+                    print(
+                        f"  {actor_name}: scenario={scenario_name} | encoder={enc} | "
+                        f"lowlevel={meta.get(f'{actor_name}_lowlevel_actor_path')} "
+                        f"(encoder={meta.get(f'{actor_name}_lowlevel_encoder')})"
+                    )
+                else:
+                    print(f"  {actor_name}: scenario={scenario_name} | encoder={enc} | 端到端直控")
+
         if RADAR_DEGRADATION and WORKERS > 1 and not args.radar_worker_child and len(select_radar_conditions()) > 1:
             run_parallel_radar = True
         elif RADAR_DEGRADATION:
@@ -2286,9 +2814,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         env.close()
 
     if run_parallel_radar:
-        summary = run_radar_evaluation_parallel(output_dir, use_artillery=args.use_artillery)
+        summary = run_radar_evaluation_parallel(
+            output_dir, use_artillery=args.use_artillery, controllers=controllers
+        )
     elif not RADAR_DEGRADATION:
-        summary = save_results(rows, output_dir)
+        summary = save_results(rows, output_dir, controllers=controllers)
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
