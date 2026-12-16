@@ -13,6 +13,7 @@ from ..reward_functions import AltitudeReward, PostureReward, EventDrivenReward
 from ..utils.utils import get_AO_TA_R, get2d_AO_TA_R, in_range_rad, LLA2NEU, get_root_dir
 from ..model.baseline_actor import BaselineActor
 from algorithms.ppo.ppo_actor import PPOActor
+from . import keep_targets
 
 
 DEFAULT_LOWLEVEL_ACTOR_PATH = (Path(get_root_dir()) / "model" / "actor_heading.pt").resolve()
@@ -47,7 +48,7 @@ def resolve_lowlevel_actor_path(actor_path=None) -> Path:
     return resolved
 
 
-def build_lowlevel_actor_args(actor_path: Path) -> SimpleNamespace:
+def build_lowlevel_actor_args(actor_path: Path, obs_space=LOWLEVEL_OBS_SPACE) -> SimpleNamespace:
     """读取低层权重同目录的 model_config.json；缺省时回退原版 128 维 GRU 结构。"""
     heading_args = SimpleNamespace(
         gain=0.01,
@@ -66,8 +67,8 @@ def build_lowlevel_actor_args(actor_path: Path) -> SimpleNamespace:
         return heading_args
 
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    if config.get("observation_space") != str(LOWLEVEL_OBS_SPACE) or config.get("action_space") != str(LOWLEVEL_ACT_SPACE):
-        raise ValueError(f"{config_path} 的观测或动作空间与低层 Heading 任务不匹配")
+    if config.get("observation_space") != str(obs_space) or config.get("action_space") != str(LOWLEVEL_ACT_SPACE):
+        raise ValueError(f"{config_path} 的观测或动作空间与指定任务不匹配")
 
     heading_args.memory_encoder = config["memory_encoder"]
     heading_args.hidden_size = config["hidden_size"]
@@ -254,7 +255,7 @@ class SingleCombatTask(BaseTask):
         norm_obs[12] = ego_TA
         norm_obs[13] = R / 10000
         norm_obs[14] = side_flag
-        norm_obs = np.clip(norm_obs, self.observation_space.low, self.observation_space.high)
+        norm_obs = np.clip(norm_obs, self.observation_space.low[:15], self.observation_space.high[:15])
         return norm_obs
 
     def normalize_action(self, env, agent_id, action):
@@ -435,6 +436,45 @@ class HierarchicalSingleCombatTask(SingleCombatTask):
         """
         self._inner_rnn_states = self._init_inner_rnn_states(env)
         return super().reset(env)
+
+
+class KeepSingleCombatTask(HierarchicalSingleCombatTask):
+    """无武器专用。目标状态只在 reset 和执行动作时更新。"""
+
+    def __init__(self, config):
+        if not getattr(config, "lowlevel_actor_path", None):
+            raise ValueError("KEEP 需要 --lowlevel-actor-path 显式指定原配飞控")
+        super().__init__(config)
+        self.levels = keep_targets.grid(config)
+        self.interface = keep_targets.metadata(config, self.lowlevel_policy)
+
+    def load_observation_space(self):
+        self.observation_space = spaces.Box(-10., 10., shape=(21,))
+
+    def load_action_space(self):
+        self._init_subgoal_grid()
+        self.action_space = spaces.MultiDiscrete(np.add(keep_targets.KEEP, 1))
+
+    def reset(self, env):
+        self.targets = {uid: keep_targets.TargetState(self.levels, sim) for uid, sim in env.agents.items()}
+        return super().reset(env)
+
+    def get_obs(self, env, agent_id):
+        obs = super().get_obs(env, agent_id)
+        return self.targets[agent_id].observation(obs, env.agents[agent_id])
+
+    def normalize_action(self, env, agent_id, action):
+        # 混合对手的传输包为 [类别, 索引0, 索引1, 索引2, 索引3]，高层原生动作仍为三维。
+        if len(action) == 5:
+            if action[0] == 1 and agent_id in env.enm_ids:
+                return SingleCombatTask.normalize_action(self, env, agent_id, action[1:])
+            if action[0] != 0:
+                raise ValueError("无效的混合对手类别")
+            action = action[1:4]
+        if len(action) != 3:
+            raise ValueError("KEEP 动作必须包含三个索引")
+        delta = self.targets[agent_id].update(action, env.agents[agent_id])
+        return self._run_lowlevel_policy(env, agent_id, delta)
 
 
 class TacticalActionTranslator:

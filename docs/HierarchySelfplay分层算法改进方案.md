@@ -2,7 +2,7 @@
 
 目标是在随机初态下，使新版分层策略的平均累计奖励高于指定的端到端最终权重，同时兼顾全过程表现和提前终止率。方案只针对 `1v1/NoWeapon` 仿真。第三章 SPO + DF-GRU 飞控保持冻结，重新训练高层 Actor 和 Critic。
 
-本文给出一套实施设计。现有单种子对比只覆盖最终权重，尚未证明哪项因素导致差距，也没有新版训练结果。下文的训练比例、初始化和判定规则是本方案建议采用的初值与约定。
+新版已通过独立场景接入训练和评估。现有单种子对比只覆盖旧版最终权重，尚未证明哪项因素导致差距。下文的训练比例、初始化和判定规则是首版实现采用的初值与约定，实际效果需要完整训练后判定。
 
 ## 1. 设计取舍
 
@@ -129,3 +129,39 @@
 | 5 | `experiments/1v1.py`、模型配置与加载入口 | 训练和评估共用目标逻辑。旧版三种网格仍按旧语义读取。新版缺少接口版本或反馈配置时拒绝猜测。最终报告可追溯到同初态换边的两条记录 |
 
 实施时将接口版本、观测字段顺序、档位、KEEP 索引、底层权重指纹写入模型元数据。新建训练目录和对手池，旧模型与已有实验结果原样保留。首版不更换底层飞控、不扩大原物理档位范围、不改动飞机资源，不安排额外消融或参数搜索。
+
+## 7. 运行与核对
+
+在仓库根目录使用已激活 JSBSim 环境的 Bash。以下变量由本机环境提供，路径可使用相对仓库根目录的路径。训练前核对 `LOWLEVEL_ACTOR_PATH` 指向第三章实际采用的飞控文件，`KEEP_OPPONENT_DIR` 指向指定端到端基线的同一个 `runX` 目录。仅指定飞控文件、未传 `--keep-opponent-dir` 时沿用旧版场景。
+
+### 7.1 启动与续训
+
+```bash
+sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 \
+  --lowlevel-actor-path "$LOWLEVEL_ACTOR_PATH" \
+  --keep-opponent-dir "$KEEP_OPPONENT_DIR"
+```
+
+新版场景为 `1v1/NoWeapon/HierarchySelfplayKeep`，脚本自动使用 Mix-PFSP。可将 `radar` 改为 `clean`。脚本默认 32 个并行环境、4 组对手、每批每环境 3000 步，`NUM_ENV_STEPS` 默认 1 亿步，沿用原脚本取整到 1041 个完整批次，共 99,936,000 步。端到端对手在进度达到 20% 后的首次统一换组时加入。
+
+基线目录需包含 `actor_latest.pt`、`model_config.json`、`training-summary.json` 及至少 3 份内容互异且与最终模型不同的中间快照。默认从唯一的 `swanlog/*/files/config.yaml` 读取采样规模和保存方式。缺少该配置或无法从编号还原实际步数时，在该目录下提供 `snapshot_steps.json`，格式为文件名到真实累计步数的映射，例如 `{"actor_0.pt": 96000, "actor_10.pt": 1056000, "actor_20.pt": 2016000}`。示例仅演示格式。实际选中的文件名、步数及参数指纹保存在分层运行目录的 `model_config.json` 中。
+
+中断后按原命令追加 `--model-dir "$KEEP_PREVIOUS_RUN"`，指向含 `mix_pfsp_state.pt` 的分层运行目录，保持原总预算、种子、场景和对手来源。程序从保存时的完整批次恢复，在新运行目录继续。训练指标包含每轴保持比例、平均连续保持步数、目标改变量、归一化剩余误差及端到端对局数。
+
+### 7.2 最终比较
+
+将 `KEEP_RUN` 设为本轮已完训的分层运行目录。保留同目录下的 `model_config.json` 和 `keep_final.json`。后者记录训练预算、实际完成步数和最终权重指纹。以下命令按每个初态两局换边，共 50 组运行。
+
+```bash
+python experiments/1v1.py --device cpu --seed 1 \
+  --eval-scenario-name 1v1/NoWeapon/Selfplay --use-artillery false \
+  --actor-a-scenario-name 1v1/NoWeapon/HierarchySelfplayKeep \
+  --actor-a-path "$KEEP_RUN/actor_latest.pt" \
+  --actor-a-lowlevel-actor-path "$LOWLEVEL_ACTOR_PATH" \
+  --actor-b-scenario-name 1v1/NoWeapon/Selfplay \
+  --actor-b-path "$KEEP_OPPONENT_DIR/actor_latest.pt" \
+  --initial-state-mode random --swap-actor-order true --num-episodes 100 \
+  --experiment-name keep_vs_fixed_selfplay
+```
+
+默认按干净观测比较。若原有评估采用多个观测条件，沿用原来的 `--radar-degradation true` 和 `--radar-levels` 参数，每个条件均使用相同初态组。逐局表中的 `pair_id` 和 `pair_seed` 可用于核对换边记录。汇总文件 `summary.json` 的 `keep_comparison` 中，`keep` 和 `direct` 分别列出两个模型的平均累计奖励、优势时间占比和提前终止率。该项还给出三项差值、平均奖励差的配对 95% 置信区间和判定结果 `meets_goal`。差值方向均为分层减端到端。

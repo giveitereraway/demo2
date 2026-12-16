@@ -43,7 +43,8 @@ class JSBSimRunner(Runner):
         self.total_num_steps = 0
         episodes = self.num_env_steps // self.buffer_size // self.n_rollout_threads # 1041步
 
-        for episode in range(episodes):
+        start_update = getattr(self.all_args, "keep_start", 0)
+        for episode in range(start_update, episodes):
 
             heading_turns_list = []
 
@@ -70,10 +71,15 @@ class JSBSimRunner(Runner):
 
             # compute return and update network
             self.compute() # 计算回报函数
+            self.total_num_steps = (episode + 1) * self.buffer_size * self.n_rollout_threads
+            # train 结束会用末帧覆盖首帧，须提前读取当前批次的反馈和掩码。
+            keep_info = {}
+            if getattr(self, "direct_pool", None):
+                keep_info = self.direct_pool.metrics(self.buffer, self.total_num_steps / self.num_env_steps)
             train_infos = self.train() # 更新策略和价值网络
+            train_infos.update(keep_info)
 
             # post process
-            self.total_num_steps = (episode + 1) * self.buffer_size * self.n_rollout_threads
             if mix_pfsp:
                 self.mix_version += 1
 
@@ -88,10 +94,15 @@ class JSBSimRunner(Runner):
                                      episodes,
                                      self.total_num_steps,
                                      self.num_env_steps,
-                                     int(self.total_num_steps / (end - start))))
+                                     int((self.total_num_steps - start_update * self.buffer_size * self.n_rollout_threads)
+                                         / (end - start))))
 
-                train_infos["average_episode_rewards"] = self.buffer.rewards.sum() / (self.buffer.masks == False).sum()
-                logging.info("average episode rewards is {}".format(train_infos["average_episode_rewards"]))
+                # 新场景跳过被 after_update 复制的首帧，避免重复统计批次末尾的终止。
+                masks = self.buffer.masks[1:] if keep_info else self.buffer.masks
+                completed = np.count_nonzero(masks == 0)
+                if completed:
+                    train_infos["average_episode_rewards"] = self.buffer.rewards.sum() / completed
+                    logging.info("average episode rewards is {}".format(train_infos["average_episode_rewards"]))
 
                 if len(heading_turns_list):
                     train_infos["average_heading_turns"] = np.mean(heading_turns_list)

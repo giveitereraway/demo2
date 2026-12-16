@@ -100,11 +100,11 @@ class TestSingleControlEnv:
 
 class TestSingleCombatEnv:
 
-    def test_no_weapon_selfplay_enables_artillery(self):
+    def test_no_weapon_selfplay_disables_artillery(self):
         config = parse_config('1v1/NoWeapon/Selfplay')
         task = SingleCombatTask(config)
-        assert config.use_artillery is True
-        assert task.use_artillery is True
+        assert config.use_artillery is False
+        assert task.use_artillery is False
 
     @pytest.mark.parametrize("config", ["1v1/NoWeapon/vsBaseline", "1v1/NoWeapon/Selfplay",
                                         "1v1/DodgeMissile/vsBaseline", "1v1/DodgeMissile/Selfplay",

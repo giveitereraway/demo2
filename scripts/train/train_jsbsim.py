@@ -36,6 +36,7 @@ from envs.JSBSim.tasks.singlecombat_task import (
     resolve_lowlevel_actor_path,
 )
 from envs.JSBSim.utils.utils import get_root_dir, parse_config
+from envs.JSBSim.tasks import keep_targets
 from envs.JSBSim.envs.singlecontrol_env import (
     HEADING_MEASUREMENT_NOISE_PROBABILITIES,
     HEADING_MEASUREMENT_NOISE_STD,
@@ -59,6 +60,7 @@ MIX_PFSP_SUPPORTED_TASKS = frozenset({
     "tactical_hierarchical_singlecombat_shoot",
 })
 SHARED_RADAR_LEVEL_SCENARIOS = frozenset({
+    keep_targets.SCENARIO,
     TACTICAL_SELFPLAY_SCENARIO,
     HIERARCHY_SELFPLAY_SCENARIO,
     "1v1/ShootMissile/HierarchySelfplay",
@@ -116,6 +118,9 @@ def make_train_env(all_args):
             else:
                 logging.error("Can not support the " + all_args.env_name + "environment.")
                 raise NotImplementedError
+            if getattr(all_args, "keep_interface", None):
+                env.set_initial_course(all_args.keep_start * all_args.buffer_size,
+                                       int(all_args.num_env_steps) // all_args.n_rollout_threads)
             env.seed(all_args.seed + rank * 1000)
             return env
         return init_env
@@ -177,6 +182,8 @@ def make_eval_env(all_args):
             else:
                 logging.error("Can not support the " + all_args.env_name + "environment.")
                 raise NotImplementedError
+            if getattr(all_args, "keep_interface", None):
+                env.set_initial_course(1, 1)
             env.seed(all_args.seed * 50000 + rank * 1000)
             return env
         return init_env
@@ -230,6 +237,34 @@ def parse_args(args, parser):
         if min(all_args.eval_interval, all_args.save_interval) < 1:
             parser.error("Mix-PFSP 调度间隔和保存间隔须为正数")
     is_hierarchical_singlecombat = scenario_task in HIERARCHICAL_SINGLECOMBAT_TASKS
+    if all_args.scenario_name == keep_targets.SCENARIO:
+        if not (is_hierarchical_singlecombat and all_args.selfplay_algorithm == "mix_pfsp"
+                and all_args.memory_encoder == "igru" and all_args.policy_loss == "spo"
+                and all_args.spo_adaptive_dim and all_args.lowlevel_actor_path and all_args.keep_opponent_dir):
+            parser.error("KEEP 要求 Mix-PFSP、SPO-Geo、igru、--lowlevel-actor-path 和 --keep-opponent-dir")
+        if all_args.n_choose_opponents != 4 or all_args.n_rollout_threads % 4:
+            parser.error("KEEP 要求四组对手，训练环境数应为 4 的倍数")
+        if all_args.use_prior:
+            parser.error("KEEP 训练需要按策略概率采样，不支持 --use-prior")
+        if all_args.selfplay_ownship_degradation or all_args.selfplay_joint_degradation:
+            parser.error("KEEP 目前只支持 clean 和 radar")
+        if all_args.save_interval % all_args.eval_interval:
+            parser.error("KEEP 在统一换对手时保存，保存间隔须为评估间隔的整数倍")
+        try:
+            all_args.lowlevel_actor_path = str(resolve_lowlevel_actor_path(all_args.lowlevel_actor_path))
+            low = load_lowlevel_policy(all_args.lowlevel_actor_path)
+            all_args.keep_interface = keep_targets.metadata(scenario_cfg, low)
+            all_args.keep_start = 0
+            if all_args.model_dir:
+                state = torch.load(os.path.join(all_args.model_dir, "mix_pfsp_state.pt"),
+                                   map_location="cpu", weights_only=True)
+                all_args.keep_start = int(state["version"])
+            if int(all_args.num_env_steps) // all_args.buffer_size // all_args.n_rollout_threads <= all_args.keep_start:
+                parser.error("KEEP 总步数不足以执行下一轮更新")
+        except (ValueError, OSError, KeyError, RuntimeError) as error:
+            parser.error(str(error))
+    elif all_args.keep_opponent_dir:
+        parser.error("--keep-opponent-dir 只支持无武器 HierarchySelfplayKeep")
     if all_args.lowlevel_actor_path is not None:
         if not is_hierarchical_singlecombat:
             parser.error("--lowlevel-actor-path 仅支持分层 SingleCombat 场景")

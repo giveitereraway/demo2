@@ -3,6 +3,9 @@ from dataclasses import dataclass
 import numpy as np
 from .env_base import BaseEnv
 from ..core.catalog import Catalog as c
+from ..tasks.singlecombat_task import KeepSingleCombatTask
+from ..tasks.keep_targets import VERSION, random_fraction
+from ..utils.initial_states import DEFAULT_INITIAL_CONFIG, sample_random_initial_states
 from ..utils.utils import get_AO_TA_R
 from ..tasks import SingleCombatTask, SingleCombatDodgeMissileTask, HierarchicalSingleCombatDodgeMissileTask, \
     HierarchicalSingleCombatShootTask, SingleCombatShootMissileTask, HierarchicalSingleCombatTask, \
@@ -179,6 +182,8 @@ class SingleCombatEnv(BaseEnv):
             self.config.lowlevel_actor_path = self.lowlevel_actor_path
         if taskname == 'singlecombat':
             self.task = SingleCombatTask(self.config)
+        elif taskname == 'hierarchical_singlecombat' and getattr(self.config, "subgoal_interface", None) == VERSION:
+            self.task = KeepSingleCombatTask(self.config)
         elif taskname == 'hierarchical_singlecombat':
             self.task = HierarchicalSingleCombatTask(self.config)
         elif taskname == 'tactical_hierarchical_singlecombat':
@@ -213,6 +218,11 @@ class SingleCombatEnv(BaseEnv):
 
     def step(self, action: np.ndarray):
         obs, rewards, dones, info = super().step(action)
+        if isinstance(self.task, KeepSingleCombatTask):
+            if hasattr(self, "course_steps"):
+                self.course_steps += 1
+            target = self.task.targets[self.ego_ids[0]]
+            info["target_change"] = np.abs(target.last_change)
         # 基于 JSBSim 物理真值统计双方稳定咬尾优势步数，并在自动 reset 前写入终局计分。
         aircraft = [self.agents[uid] for uid in self.ego_ids + self.enm_ids]
         features = [np.concatenate((sim.get_position(), sim.get_velocity())) for sim in aircraft]
@@ -250,6 +260,11 @@ class SingleCombatEnv(BaseEnv):
             }
         return obs, rewards, dones, info
 
+    def set_initial_course(self, start, budget):
+        """进度按单个并行环境累计步数计算，自动重置和手动重置都只在开局采样。"""
+        self.course_steps = start
+        self.course_budget = max(1, budget)
+
     def reset_simulators(self):
         # switch side 换边训练
         if self.init_states is None:
@@ -258,8 +273,12 @@ class SingleCombatEnv(BaseEnv):
         #     'ic_psi_true_deg': (self.np_random.uniform(270, 540))%360,
         #     'ic_h_sl_ft': self.np_random.uniform(17000, 23000),
         # })
-        init_states = self.init_states.copy()
-        self.np_random.shuffle(init_states)
+        if hasattr(self, "course_steps") and self.np_random.random() < random_fraction(
+                self.course_steps / self.course_budget):
+            init_states, _ = sample_random_initial_states(self, self.init_states, DEFAULT_INITIAL_CONFIG)
+        else:
+            init_states = self.init_states.copy()
+            self.np_random.shuffle(init_states)
         for idx, sim in enumerate(self.agents.values()):
             sim.reload(init_states[idx])
         self._tempsims.clear()

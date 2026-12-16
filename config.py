@@ -238,6 +238,8 @@ def _get_selfplay_config(parser: argparse.ArgumentParser):
             initial ELO for policy performance. (default 1000.0)
     """
     group = parser.add_argument_group("Selfplay parameters")
+    group.add_argument("--keep-opponent-dir", default=None,
+                       help="无武器 KEEP 训练使用的端到端基线 run 目录，按步数选择三份中间快照")
     group.add_argument("--use-selfplay", action='store_true', default=False,
                        help="By default false. If set, use selfplay algorithms.")
     group.add_argument("--selfplay-algorithm", type=str, default='sp', choices=["sp", "fsp", "pfsp", "mix_pfsp"],

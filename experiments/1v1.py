@@ -56,10 +56,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from envs.JSBSim.utils.initial_states import (
+    DEFAULT_INITIAL_CONFIG, DEFAULT_DISTANCE_M, config_range, sample_uniform, wrap_heading_deg,
+    MIXED_HEADING_MODES, MIXED_HEADING_WEIGHTS, noisy_heading_deg, sample_heading_pair,
+    sample_random_initial_states as sample_initial_states,
+)
+
 try:
     from algorithms.ppo.ppo_actor import PPOActor
     from envs.JSBSim.core.catalog import Catalog as c
     from envs.JSBSim.envs import SingleCombatEnv
+    from envs.JSBSim.tasks import keep_targets
+    from experiments.keep_pairing import paired_summary
     from envs.JSBSim.envs.singlecombat_env import RadarTrackDegrader, extract_true_enemy_track
     from envs.JSBSim.tasks.singlecombat_task import TacticalActionTranslator, _get_enemy_radar_track
     from envs.JSBSim.tasks.singlecombat_with_missle_task import TacticalMissileAwareMixin
@@ -140,24 +148,13 @@ INITIAL_STATE_MODE = "random"  # fixed / random
 # 随机初始态范围。单位保持 JSBSim 初始条件习惯：高度 ft、速度 ft/s、角度 deg、距离 m。
 # 按任务族对齐训练分布：NoWeapon 为近距 [4576, 6576] m，带导弹任务族为中距 [18000, 22000] m。
 DEFAULT_DISTANCE_BY_FAMILY: Dict[str, List[float]] = {
-    "NoWeapon": [4576.0, 6576.0],
+    "NoWeapon": list(DEFAULT_DISTANCE_M),
     "DodgeMissile": [18000.0, 22000.0],
     "ShootMissile": [18000.0, 22000.0],
 }
 _DEFAULT_RANDOM_DISTANCE_M: List[float] = list(DEFAULT_DISTANCE_BY_FAMILY["NoWeapon"])
 
-RANDOM_INITIAL_STATE_CONFIG = {
-    # 默认随评估场景任务族自动适配（NoWeapon 近距，带导弹中距）；可通过 --random-initial-state-config-json 显式覆盖。
-    "distance_m": list(_DEFAULT_RANDOM_DISTANCE_M),  # 初始水平距离
-    "center_north_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的北向偏移
-    "center_east_m": [-1500.0, 1500.0],  # 两机连线中心点相对战场中心的东向偏移
-    "altitude_ft": [18000.0, 26000.0],  # 两机平均初始高度（留出低空机动裕度）
-    "altitude_difference_ft": [-2000.0, 2000.0],  # 两机高度差
-    "speed_fps": [650.0, 950.0],  # 双方初始速度范围
-    # 与 partial_observability_gru_eval.py 一致：mixed 按迎头(40%)、交叉(40%)、随机航向(20%)抽样。
-    "heading_mode": "mixed",  # mixed / head_on / tail_chase / crossing / random
-    "heading_noise_deg": 20.0,  # 航向扰动角度
-}
+RANDOM_INITIAL_STATE_CONFIG = dict(DEFAULT_INITIAL_CONFIG)
 
 SAVE_ACMI = True
 ACMI_EPISODES = {0}  # 只保存指定回合，避免大量轨迹文件。
@@ -288,7 +285,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--experiment-name", default=EXPERIMENT_NAME)
     parser.add_argument("--eval-scenario-name", default=EVAL_SCENARIO_NAME)
     parser.add_argument("--use-artillery", type=str_to_bool, nargs="?", const=True,
-                        help="评估环境的火炮扣血开关，支持 true/false；省略时 NoWeapon 默认开启、带导弹场景沿用 YAML")
+                        help="支持 true/false。KEEP 固定关闭，其他 NoWeapon 默认开启，其余场景沿用 YAML")
     parser.add_argument("--actor-a-path", default=ACTOR_A_PATH, help="Actor A 的权重文件路径")
     parser.add_argument("--actor-a-scenario-name", default=ACTOR_A_SCENARIO_NAME)
     parser.add_argument("--actor-b-path", default=ACTOR_B_PATH, help="Actor B 的权重文件路径")
@@ -515,6 +512,8 @@ class ActorController(TacticalMissileAwareMixin):
     device: torch.device
     lowlevel_actor_path: Optional[Path] = None
     lowlevel_encoder: Optional[str] = None
+    keep_levels: Optional[tuple] = None
+    keep_reference: Optional[dict] = None
     norm_delta_altitude: np.ndarray = field(
         default_factory=lambda: np.array([0.1, 0.0, -0.1], dtype=np.float32)
     )
@@ -526,6 +525,7 @@ class ActorController(TacticalMissileAwareMixin):
     )
 
     def reset(self) -> None:
+        self.target_state = None
         # 根据策略实际 state_shape 清空记忆状态，兼容 GRU、注意力与门控递归注意力。
         self.rnn_states = np.zeros((1, *self.actor.state_shape), dtype=np.float32)
         lowlevel_shape = self.lowlevel_policy.state_shape if self.lowlevel_policy is not None else (1, 128)
@@ -534,6 +534,13 @@ class ActorController(TacticalMissileAwareMixin):
 
     @torch.no_grad()
     def act(self, obs: np.ndarray, env: Optional[SingleCombatEnv] = None, agent_id: Optional[str] = None) -> np.ndarray:
+        if self.keep_levels is not None:
+            if env is None or agent_id is None:
+                raise ValueError("KEEP 控制器需要本机状态")
+            sim = env.agents[agent_id]
+            if self.target_state is None:
+                self.target_state = keep_targets.TargetState(self.keep_levels, sim)
+            obs = self.target_state.observation(obs, sim)
         obs_batch = np.expand_dims(obs, axis=0)
         if SUPPRESS_POLICY_DEBUG_PRINT:
             stream = io.StringIO()
@@ -554,6 +561,9 @@ class ActorController(TacticalMissileAwareMixin):
 
         raw_action = np.asarray(_t2n(actor_action).squeeze(0)).reshape(-1)
         self.rnn_states = _t2n(self.rnn_states)
+        if self.keep_levels is not None:
+            delta = self.target_state.update(raw_action, sim)
+            return self._delta_control_to_lowlevel(obs, delta, env, agent_id)
 
         if not self.is_hierarchical:
             return raw_action
@@ -712,9 +722,24 @@ def load_controller(
         raise FileNotFoundError(f"{name} actor 文件不存在: {actor_path}")
 
     # 用 actor 自己的训练场景读取 observation/action space 与分层子目标网格。
-    actor_env = SingleCombatEnv(scenario_name)
-    state_dict = torch.load(str(actor_path), map_location=device, weights_only=True)
+    keep = scenario_name == keep_targets.SCENARIO
+    keep_config = {}
+    if keep:
+        keep_config = json.loads(actor_path.with_name("model_config.json").read_text(encoding="utf-8"))
+        if keep_config.get("keep_interface") != keep_targets.metadata(parse_config(scenario_name), lowlevel_policy):
+            raise ValueError("KEEP 接口版本、子目标网格、反馈顺序或底层权重指纹不匹配")
+        receipt = actor_path.with_name("keep_final.json")
+        if not receipt.is_file():
+            raise ValueError("缺少 keep_final.json，无法确认 KEEP 已完成训练")
+        final = json.loads(receipt.read_text(encoding="utf-8"))
+        actor_env = SingleCombatEnv(scenario_name, lowlevel_actor_path=lowlevel_policy._actor_path)
+    else:
+        actor_env = SingleCombatEnv(scenario_name)
     try:
+        state_dict = torch.load(str(actor_path), map_location=device, weights_only=True)
+        if keep and (final["steps"] != final["budget"] // final["batch"] * final["batch"]
+                     or final["sha256"] != keep_targets.fingerprint(state_dict)):
+            raise ValueError("KEEP 权重与完训记录不一致")
         task_name = getattr(actor_env.config, "task", "")
         family = task_family(task_name)
         obs_dim = int(actor_env.observation_space.shape[0])
@@ -772,7 +797,9 @@ def load_controller(
                     np.array([-0.25, -0.08, 0.0, 0.06, 0.20], dtype=np.float32),
                 ),
             }
-            if ckpt_dims != env_dims and ckpt_dims in known_subgoal_grids:
+            if keep and ckpt_dims != tuple(effective_act_space.nvec):
+                raise ValueError("KEEP 权重必须为 [8,10,6]")
+            if not keep and ckpt_dims != env_dims and ckpt_dims in known_subgoal_grids:
                 compat_sub = spaces.MultiDiscrete(list(ckpt_dims))
                 effective_act_space = (
                     spaces.Tuple([compat_sub, spaces.Discrete(2)])
@@ -825,12 +852,29 @@ def load_controller(
         norm_delta_altitude=norm_delta_altitude,
         norm_delta_heading=norm_delta_heading,
         norm_delta_velocity=norm_delta_velocity,
+        keep_levels=keep_targets.grid(actor_env.config) if keep else None,
+        keep_reference=keep_config.get("keep_reference"),
     )
     controller.reset()
     return controller
 
 
 def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController]) -> None:
+    controllers = list(controllers)
+    keep = [c for c in controllers if getattr(c, "keep_levels", None) is not None]
+    if keep:
+        direct = [c for c in controllers if not c.is_hierarchical]
+        if (len(direct) != 1 or not SWAP_ACTOR_ORDER or NUM_EPISODES < 2 or NUM_EPISODES % 2
+                or INITIAL_STATE_MODE != "random" or env.task.use_artillery):
+            raise ValueError("KEEP 最终比较需要无武器端到端对手、随机初态、交替换边及偶数局")
+        if any(c.path.name != "actor_latest.pt" for c in controllers):
+            raise ValueError("KEEP 最终比较仅使用双方 actor_latest.pt")
+        reference = keep[0].keep_reference or {}
+        if reference.get("final_sha256") != keep_targets.fingerprint(direct[0].actor.state_dict()):
+            raise ValueError("端到端最终权重与训练时锁定的基线不一致")
+        config_file = direct[0].path.with_name("model_config.json")
+        if not config_file.is_file() or json.loads(config_file.read_text(encoding="utf-8")) != reference.get("model_config"):
+            raise ValueError("端到端模型配置与训练时锁定的基线不一致")
     eval_task = getattr(env.config, "task", "")
     if eval_task not in DIRECT_EVAL_TASKS:
         raise ValueError(
@@ -860,8 +904,9 @@ def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController])
                 f"但评估环境需要 {eval_act_dim}。"
             )
 
-        # 同一任务族的直接/分层 actor 应共享观测维度。
-        if controller.obs_dim != eval_obs_dim:
+        # 两端共享基础观测，KEEP 的六维额外反馈由分层控制器自行构造。
+        extra = 6 if getattr(controller, "keep_levels", None) is not None else 0
+        if controller.obs_dim != eval_obs_dim + extra:
             raise ValueError(
                 f"{controller.name} 观测维度与评估环境不一致: "
                 f"actor={controller.obs_dim}, env={eval_obs_dim}"
@@ -899,135 +944,9 @@ def resolve_random_initial_state_config(
     return resolved
 
 
-def config_range(config: Dict[str, object], key: str, default: Tuple[float, float]) -> Tuple[float, float]:
-    """从配置中读取 [min, max] 范围；单个数值会被视为固定值。"""
-    value = config.get(key)
-    if value is None:
-        value = default
-    if isinstance(value, (int, float)):
-        return float(value), float(value)
-    if isinstance(value, (list, tuple)) and len(value) == 2:
-        return float(value[0]), float(value[1])
-    raise ValueError(f"随机初始态配置 {key} 必须是单个数值或长度为 2 的范围，当前值={value}")
-
-
-def sample_uniform(rng, config: Dict[str, object], key: str, default: Tuple[float, float]) -> float:
-    low, high = config_range(config, key, default)
-    if low > high:
-        raise ValueError(f"随机初始态配置 {key} 下界不能大于上界: {low} > {high}")
-    return float(rng.uniform(low, high))
-
-
-def wrap_heading_deg(value: float) -> float:
-    """把航向角约束到 [0, 360) deg。"""
-    return float(value % 360.0)
-
-
-def noisy_heading_deg(rng, base_heading_deg: float, noise_deg: float) -> float:
-    return wrap_heading_deg(base_heading_deg + float(rng.uniform(-noise_deg, noise_deg)))
-
-
-MIXED_HEADING_MODES: Tuple[str, ...] = ("head_on", "crossing", "random")
-MIXED_HEADING_WEIGHTS: Tuple[float, ...] = (0.4, 0.4, 0.2)
-
-
-def sample_heading_pair(rng, bearing_deg: float, config: Dict[str, object]) -> Tuple[float, float, str]:
-    """根据交战几何采样双方初始航向。"""
-    mode = str(config.get("heading_mode", "mixed")).lower()
-    if mode == "mixed":
-        mode = str(rng.choice(MIXED_HEADING_MODES, p=MIXED_HEADING_WEIGHTS))
-
-    noise_deg = float(config.get("heading_noise_deg", 20.0))
-    if mode == "head_on":
-        a_heading = noisy_heading_deg(rng, bearing_deg, noise_deg)
-        b_heading = noisy_heading_deg(rng, bearing_deg + 180.0, noise_deg)
-    elif mode == "tail_chase":
-        a_heading = noisy_heading_deg(rng, bearing_deg, noise_deg)
-        b_heading = noisy_heading_deg(rng, bearing_deg, noise_deg)
-    elif mode == "crossing":
-        sign = float(rng.choice([-1.0, 1.0]))
-        a_heading = noisy_heading_deg(rng, bearing_deg + sign * 90.0, noise_deg)
-        b_heading = noisy_heading_deg(rng, bearing_deg - sign * 90.0, noise_deg)
-    elif mode == "random":
-        a_heading = float(rng.uniform(0.0, 360.0))
-        b_heading = float(rng.uniform(0.0, 360.0))
-    else:
-        raise ValueError(f"未知 heading_mode: {mode}")
-    return a_heading, b_heading, mode
-
-
-def sample_random_initial_states(
-    env: SingleCombatEnv,
-    base_init_states: List[Dict[str, object]],
-) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
-    """为 1v1 每局生成新的初始交战几何。"""
-    if len(base_init_states) != 2:
-        raise ValueError("随机初始态采样目前只支持 1v1 两架飞机。")
-    if NEU2LLA is None:
-        raise RuntimeError("缺少 NEU2LLA，无法生成随机经纬度初始状态。")
-
-    rng = env.np_random
-    config = RANDOM_INITIAL_STATE_CONFIG
-    eval_task = getattr(getattr(env, "config", None), "task", "")
-    horizontal_distance_m = sample_uniform(
-        rng, config, "distance_m", default_distance_for_task(eval_task)
-    )
-    center_north_m = sample_uniform(rng, config, "center_north_m", (-1500.0, 1500.0))
-    center_east_m = sample_uniform(rng, config, "center_east_m", (-1500.0, 1500.0))
-    altitude_ft = sample_uniform(rng, config, "altitude_ft", (18000.0, 26000.0))
-    altitude_difference_ft = sample_uniform(
-        rng, config, "altitude_difference_ft", (-2000.0, 2000.0)
-    )
-    a_speed_fps = sample_uniform(rng, config, "speed_fps", (650.0, 950.0))
-    b_speed_fps = sample_uniform(rng, config, "speed_fps", (650.0, 950.0))
-
-    bearing_rad = float(rng.uniform(0.0, 2.0 * np.pi))
-    bearing_deg = wrap_heading_deg(np.rad2deg(bearing_rad))
-    direction_ne = np.array([np.cos(bearing_rad), np.sin(bearing_rad)], dtype=np.float64)
-    half_distance = horizontal_distance_m / 2.0
-
-    a_ne = np.array([center_north_m, center_east_m], dtype=np.float64) - direction_ne * half_distance
-    b_ne = np.array([center_north_m, center_east_m], dtype=np.float64) + direction_ne * half_distance
-    a_alt_ft = altitude_ft - altitude_difference_ft / 2.0
-    b_alt_ft = altitude_ft + altitude_difference_ft / 2.0
-    a_alt_m = a_alt_ft * 0.3048
-    b_alt_m = b_alt_ft * 0.3048
-
-    a_lon, a_lat, _ = NEU2LLA(
-        a_ne[0], a_ne[1], a_alt_m, env.center_lon, env.center_lat, env.center_alt
-    )
-    b_lon, b_lat, _ = NEU2LLA(
-        b_ne[0], b_ne[1], b_alt_m, env.center_lon, env.center_lat, env.center_alt
-    )
-    a_heading_deg, b_heading_deg, geometry_mode = sample_heading_pair(rng, bearing_deg, config)
-
-    init_states = [state.copy() for state in base_init_states]
-    sampled_values = [
-        (a_lon, a_lat, a_alt_ft, a_heading_deg, a_speed_fps),
-        (b_lon, b_lat, b_alt_ft, b_heading_deg, b_speed_fps),
-    ]
-    for init_state, (lon, lat, alt_ft, heading_deg, speed_fps) in zip(init_states, sampled_values):
-        init_state.update(
-            {
-                "ic_long_gc_deg": float(lon),
-                "ic_lat_geod_deg": float(lat),
-                "ic_h_sl_ft": float(alt_ft),
-                "ic_psi_true_deg": float(heading_deg),
-                "ic_u_fps": float(speed_fps),
-                "ic_v_fps": 0.0,
-                "ic_w_fps": 0.0,
-                "ic_p_rad_sec": 0.0,
-                "ic_q_rad_sec": 0.0,
-                "ic_r_rad_sec": 0.0,
-                "ic_roc_fpm": 0.0,
-            }
-        )
-
-    return init_states, {
-        "init_geometry_mode": geometry_mode,
-        "sampled_horizontal_distance_m": float(horizontal_distance_m),
-        "init_bearing_deg": float(bearing_deg),
-    }
+def sample_random_initial_states(env, base_init_states):
+    task = getattr(getattr(env, "config", None), "task", "")
+    return sample_initial_states(env, base_init_states, RANDOM_INITIAL_STATE_CONFIG, default_distance_for_task(task))
 
 
 def build_initial_state_info(
@@ -1499,6 +1418,14 @@ def build_summary(
                     f"{metric_prefix}_ta_std_deg": metric_std(rows, f"{metric_prefix}_ta_deg"),
                 }
             )
+    summary.update(paired_summary(rows, SEED))
+    if controllers and "keep_comparison" in summary:
+        summary["keep_fingerprints"] = {
+            name: keep_targets.fingerprint(controller.actor.state_dict())
+            for name, controller in controllers.items()
+        }
+        learner = controllers[summary["keep_comparison"]["keep_actor"]]
+        summary["keep_fingerprints"]["lowlevel"] = keep_targets.fingerprint(learner.lowlevel_policy.state_dict())
     return summary
 
 
@@ -2184,6 +2111,11 @@ def run_episode(
 ) -> Dict[str, object]:
     actor_a.reset()
     actor_b.reset()
+    keep = next((c for c in (actor_a, actor_b) if getattr(c, "keep_levels", None) is not None), None)
+    if keep:
+        # 每对换边和所有条件复用同一初态，避免随机流随回合时长漂移。
+        pair_seed = int(np.random.SeedSequence([SEED, 9901, episode // 2]).generate_state(1, dtype=np.uint64)[0])
+        env.seed(pair_seed)
     obs = reset_eval_env(env)
 
     # 偶数局按 A/B，奇数局交换阵营。
@@ -2200,11 +2132,12 @@ def run_episode(
 
     radar_degraders = {}
     if radar_condition is not None and radar_condition.radar_level > 0:
-        # 按模型身份分配独立随机流；各退化档位复用种子组，与参考脚本保持一致。
-        base_seed = RADAR_SENSOR_SEED + radar_condition.sensor_seed_group * 100000 + episode
+        # KEEP 按初始位置复用随机流，旧版沿用按模型身份分配的规则。
+        base_seed = RADAR_SENSOR_SEED + radar_condition.sensor_seed_group * 100000 + (episode // 2 if keep else episode)
         for actor_index, actor_name in enumerate(("actor_a", "actor_b")):
             agent_id = actor_to_agent_id[actor_name]
-            rng = np.random.default_rng(base_seed + actor_index * 1000003)
+            stream = actor_to_slot[actor_name] if keep else actor_index
+            rng = np.random.default_rng(base_seed + stream * 1000003)
             degrader = RadarTrackDegrader(radar_condition.degradation, rng)
             degrader.reset(extract_true_enemy_track(env, agent_id))
             radar_degraders[actor_name] = degrader
@@ -2317,6 +2250,10 @@ def run_episode(
         "actor_b_missiles_remaining": actor_b_missiles["missiles_remaining"],
         "acmi_path": str(acmi_path) if acmi_path is not None else "",
     }
+    if keep:
+        row.update(keep_actor=keep.name, pair_seed=pair_seed, pair_id=episode // 2,
+                   actor_a_early_stop=int(env.current_step < env.max_steps and not actor_a_sim.is_alive),
+                   actor_b_early_stop=int(env.current_step < env.max_steps and not actor_b_sim.is_alive))
     if radar_condition is not None:
         row.update(
             {
@@ -2451,6 +2388,9 @@ def build_radar_summary(
     }
     if summaries and "use_artillery" in summaries[0]:
         summary["use_artillery"] = summaries[0]["use_artillery"]
+    summary.update(paired_summary(all_rows, SEED))
+    if "keep_fingerprints" in first_summary:
+        summary["keep_fingerprints"] = first_summary["keep_fingerprints"]
     save_csv(all_rows, output_dir / "all_episodes.csv")
     save_radar_summary_csv(summaries, output_dir / "summary.csv")
     save_summary(summary, output_dir / "summary.json")
@@ -2678,6 +2618,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         parser.error("--radar-seed 不能为负数。")
     if args.workers < 1:
         parser.error("--workers 必须为正整数。")
+    if not args.plot_only_result_dir:
+        for side in ("a", "b"):
+            if getattr(args, f"actor_{side}_scenario_name") != keep_targets.SCENARIO:
+                continue
+            if args.use_artillery:
+                parser.error("KEEP 仅支持无武器评估")
+            args.use_artillery = False
+            if not (getattr(args, f"actor_{side}_lowlevel_actor_path") or args.lowlevel_actor_path):
+                parser.error(f"KEEP 需要 --actor-{side}-lowlevel-actor-path 显式指定训练时的飞控")
     apply_cli_args(args)
 
     if PLOT_ONLY_RESULT_DIR is not None:

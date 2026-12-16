@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -32,6 +33,13 @@ class PPOPolicy:
             "use_feature_normalization": args.use_feature_normalization,
             "use_prior": args.use_prior,
         }
+        interface = getattr(args, "keep_interface", None)
+        if interface is not None:
+            self.model_config["keep_interface"] = interface
+            # 只初始化新模型。加载快照时参数按原值整体覆盖。
+            with torch.no_grad():
+                for head, n in zip(self.actor.act.action_outs, interface["keep"]):
+                    head.logits_net.bias[n] = math.log(n * 0.70 / 0.30)
         if self.actor.memory_encoder == "temporal_attention":
             self.model_config.update(history_length=args.history_length,
                                      attention_hidden_size=args.attention_hidden_size,

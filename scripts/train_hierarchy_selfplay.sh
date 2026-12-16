@@ -1,5 +1,7 @@
 #!/bin/sh
 # 1v1 无武器纯子目标分层自博弈训练脚本（MultiDiscrete([7, 9, 5])，按动作熵比例校准 entropy_coef=2.5e-3）
+# 新版 [8,10,6]：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 <底层权重> --keep-opponent-dir <端到端运行目录>
+# 续训时另传 --model-dir <分层运行目录>，NUM_ENV_STEPS 仍为原定总步数。
 # 纯 PPO（单帧 MLP）：   sh scripts/train_hierarchy_selfplay.sh ppo-mlp [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
 # PPO + GRU：            sh scripts/train_hierarchy_selfplay.sh ppo-gru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
 # PPO + IGRU：           sh scripts/train_hierarchy_selfplay.sh ppo-igru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
@@ -24,6 +26,7 @@
 #   N_CHOOSE_OPPONENTS、N_EVAL_ROLLOUT_THREADS、EVAL_EPISODES、HISTORY_LENGTH、EXP_NAME。
 
 usage() {
+    echo "新版 KEEP：spo-igru [clean|radar] [seed] <底层权重> --keep-opponent-dir <端到端运行目录> [--model-dir <分层续训目录>]"
     echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>]"
 }
 
@@ -37,6 +40,8 @@ pos3=""
 pos4=""
 cli_lowlevel_actor_path=""
 cli_selfplay_algo=""
+keep_dir=""
+resume_dir=""
 parse_options=1
 
 while [ $# -gt 0 ]; do
@@ -45,6 +50,16 @@ while [ $# -gt 0 ]; do
             -h|--help)
                 usage
                 exit 0
+                ;;
+            --keep-opponent-dir|--model-dir)
+                if [ -z "${2:-}" ]; then usage >&2; exit 2; fi
+                case "$2" in
+                    /*|[A-Za-z]:/*|[A-Za-z]:\\*) run_path="$2" ;;
+                    *) run_path="$caller_pwd/$2" ;;
+                esac
+                if [ "$1" = "--keep-opponent-dir" ]; then keep_dir="$run_path"; else resume_dir="$run_path"; fi
+                shift 2
+                continue
                 ;;
             --lowlevel-actor-path)
                 if [ $# -lt 2 ] || [ -z "$2" ]; then
@@ -247,11 +262,25 @@ if [ -n "$lowlevel_actor_path" ]; then
     set -- "$@" --lowlevel-actor-path "$lowlevel_actor_path"
 fi
 
+if [ -n "$keep_dir" ]; then
+    if [ "$variant" != "spo-igru" ] || [ -z "$lowlevel_actor_path" ] || { [ "$observation" != "clean" ] && [ "$observation" != "radar" ]; }; then
+        usage >&2
+        exit 2
+    fi
+    scenario="1v1/NoWeapon/HierarchySelfplayKeep"
+    selfplay_algo="mix_pfsp"
+    set -- "$@" --keep-opponent-dir "$keep_dir"
+fi
+if [ -n "$resume_dir" ]; then
+    set -- "$@" --model-dir "$resume_dir"
+fi
+
 if [ "$selfplay_algo" = "fsp" ]; then
     default_exp="1v1_hier_${variant}_${obs_tag}_${num_env_steps}"
 else
     default_exp="1v1_hier_${variant}_${obs_tag}_${selfplay_algo}_${num_env_steps}"
 fi
+if [ -n "$keep_dir" ]; then default_exp="keep_${default_exp}"; fi
 exp="${EXP_NAME:-$default_exp}"
 lowlevel_display="${lowlevel_actor_path:-envs/JSBSim/model/actor_heading.pt (default)}"
 
