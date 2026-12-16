@@ -1,4 +1,4 @@
-"""在 JSBSim 中运行固定领机航线和模型跟飞。"""
+"""在 JSBSim 中运行 60 Hz 经典 PID 领机航线和模型跟飞。"""
 
 from __future__ import annotations
 
@@ -11,12 +11,10 @@ import numpy as np
 import torch
 
 from dogfight2.dogfight_client import Pose, dogfight_quaternion
-from envs.JSBSim.core.catalog import Catalog as c
+from dogfight2.leader_pid import LEADER_ACTION_VARS, LeaderPIDController, route_reference
 from envs.JSBSim.envs import SingleCombatEnv
-from envs.JSBSim.tasks.heading_task import HeadingTask
 from envs.JSBSim.tasks import keep_targets
-from envs.JSBSim.utils.utils import NEU2LLA, parse_config
-from experiments import evaluate_lowlevel_controller as heading
+from envs.JSBSim.utils.utils import NEU2LLA
 
 
 SCENARIOS = (
@@ -36,7 +34,8 @@ FORMATION_TOLERANCES_M = (500.0, 400.0, 200.0)
 FORMATION_DWELL_SEC = 5.0
 LEADER_ALTITUDE_FT = 20000.0
 LEADER_SPEED_MPS = 252.0
-LEADER_MODEL = heading.REPO_ROOT / "envs/JSBSim/model/actor_heading.pt"
+# 非 KEEP 分层跟随机未显式传入低层权重时使用的默认低层飞控；领机不依赖该模型。
+DEFAULT_LOWLEVEL_MODEL = Path(__file__).resolve().parents[1] / "envs/JSBSim/model/actor_heading.pt"
 # 时间（秒）、真航向（度）、海拔（米）。节点间线性过渡，避免突然下发 180 度航向误差。
 ROUTE = (
     (0, 0.0, LEADER_ALTITUDE_FT * 0.3048),
@@ -98,6 +97,16 @@ def leader_targets(time_sec: float, route=ROUTE) -> tuple[float, float]:
     return float(np.interp(time_sec, times, headings)), float(np.interp(time_sec, times, altitudes))
 
 
+def _normalize_discrete_controls(action) -> np.ndarray:
+    """将 4 维离散飞控索引 [41, 41, 41, 30] 转为 JSBSim 连续舵面与油门指令。"""
+    return np.array([
+        action[0] / 20.0 - 1.0,
+        action[1] / 20.0 - 1.0,
+        action[2] / 20.0 - 1.0,
+        action[3] / 58.0 + 0.4,
+    ], dtype=np.float64)
+
+
 class FollowSimulation:
     route = ROUTE
     gap_m = INITIAL_GAP_M
@@ -111,7 +120,7 @@ class FollowSimulation:
             raise ValueError("KEEP 需要显式指定配套的低层飞控")
         if scenario == SCENARIOS[0] and lowlevel_path is not None:
             raise ValueError("端到端模型无需传入 --lowlevel-actor-path")
-        self.lowlevel_path = (lowlevel_path or LEADER_MODEL) if scenario != SCENARIOS[0] else None
+        self.lowlevel_path = (lowlevel_path or DEFAULT_LOWLEVEL_MODEL) if scenario != SCENARIOS[0] else None
         self.env = SingleCombatEnv(scenario, lowlevel_actor_path=self.lowlevel_path)
         try:
             self.follower_id = self.env.ego_ids[0]
@@ -127,10 +136,7 @@ class FollowSimulation:
                 self.controller = import_module("experiments.1v1").load_controller(
                     "跟随机", model_path, scenario, getattr(self.env.task, "lowlevel_policy", None), self.device
                 )
-            self.leader_policy = heading.build_actor(LEADER_MODEL, self.device)
-            self.heading_task = HeadingTask(parse_config(heading.SCENARIO_NAME))
-            self.leader_state = torch.zeros((1, *self.leader_policy.state_shape), device=self.device)
-            self.mask = torch.ones((1, 1), device=self.device)
+            self.leader_controller = LeaderPIDController(dt=1.0 / PHYSICS_HZ)
             self.env.center_lon, self.env.center_lat, self.env.center_alt = ORIGIN
             self.env.current_step = 0
             self.leader.reload(self.initial_state(*ORIGIN[:2], LEADER_SPEED_MPS), ORIGIN)
@@ -158,33 +164,38 @@ class FollowSimulation:
             raise RuntimeError("JSBSim 返回了非有限的位姿或速度")
         return Frame(self.tick, poses)
 
+    def update_leader_controls(self) -> None:
+        """在 60 Hz 物理步内由连续 PID 独立驱动领机 F-16 沿固定航线飞行。"""
+        target_heading, target_altitude_m, ff_heading_rate, ff_climb_rate = route_reference(
+            self.tick / PHYSICS_HZ, self.route
+        )
+        controls = self.leader_controller.compute(
+            self.leader,
+            target_heading,
+            target_altitude_m,
+            LEADER_SPEED_MPS,
+            ff_heading_rate_dps=ff_heading_rate,
+            ff_climb_rate_mps=ff_climb_rate,
+        )
+        self.leader.set_property_values(LEADER_ACTION_VARS, controls)
+
     @torch.inference_mode()
     def set_controls(self) -> None:
-        # 领机独立执行固定航线，输入的训练权重只影响跟随机。
-        target_heading, target_altitude_m = leader_targets(self.tick / PHYSICS_HZ, self.route)
-        self.leader.set_property_values(
-            (c.target_heading_deg, c.target_altitude_ft, c.target_velocities_u_mps),
-            (target_heading, target_altitude_m / 0.3048, LEADER_SPEED_MPS),
-        )
-        lead_obs = self.heading_task.get_obs(self.env, self.leader_id).astype(np.float32)
-        lead_action, _, self.leader_state = self.leader_policy(
-            lead_obs[None, :], self.leader_state, self.mask, deterministic=True
-        )
-        controls = self.heading_task.normalize_action(self.env, self.leader_id, lead_action[0].cpu().numpy())
-        self.leader.set_property_values(self.heading_task.action_var, controls)
+        # 输入的训练权重只控制跟随机；领机在每个 60 Hz 物理步由 PID 独立更新。
         if self.scenario == keep_targets.SCENARIO:
             controls = self.controller.controls(self.env, self.follower_id, self.leader)
         else:
             follow_obs = self.env.task.get_obs(self.env, self.follower_id).astype(np.float32)
             follow_action = self.controller.act(follow_obs, self.env, self.follower_id)
-            controls = self.heading_task.normalize_action(self.env, self.follower_id, follow_action)
-        self.follower.set_property_values(self.heading_task.action_var, controls)
+            controls = _normalize_discrete_controls(follow_action)
+        self.follower.set_property_values(LEADER_ACTION_VARS, controls)
 
     def step(self) -> list[Frame]:
         self.set_controls()
         self.env.current_step += 1
         frames = []
         for _ in range(DECISION_STEPS):
+            self.update_leader_controls()
             self.leader.run()
             self.follower.run()
             self.tick += 1

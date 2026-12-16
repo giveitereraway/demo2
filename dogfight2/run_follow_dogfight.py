@@ -131,6 +131,7 @@ def produce(sim: FollowSimulation, initial: Frame, buffer: PoseBuffer, output: P
             "in_formation_fraction_after_established": (sum(after_established) / len(after_established)
                                                         if after_established else None),
             "in_formation_fraction": sum(tracker) / len(tracker) if tracker else None,
+            "leader_controller": "pid",
             "leader_heading_schedule": [(t, angle) for t, angle, _ in ROUTE],
             "leader_altitude_schedule_m": [(t, altitude) for t, _, altitude in ROUTE],
             "model": sim.controller.path.name,

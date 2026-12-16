@@ -9,7 +9,7 @@ from gymnasium import spaces
 
 from agent_system.commands import VisualizeConfig, build_visualize_command
 from agent_system.flight_control import FlightTasks
-from agent_system.flight_plan import parse_plan
+from agent_system.flight_plan import check_targets, parse_plan
 from agent_system.routing import keyword_route
 from algorithms.ppo.ppo_policy import PPOPolicy
 from config import get_config
@@ -31,13 +31,146 @@ def test_plan():
     assert keyword_route("人机交互1v1").route == "human_loop"
     model = SimpleNamespace(chat=lambda *a, **k: '[{"follow":"A","seconds":10},{"overtake":"A"}]')
     assert parse_plan("先跟着 A 飞十秒再超过它", model) == parse_plan("跟随A10秒再超过A")
-    for text in ("先左转20度然后随便飞", "跟随B10秒", "爬升200度", "左转30度同时右转20度"):
+    for text in ("先左转20度然后随便飞", "跟随AB10秒", "爬升200度", "左转30度同时右转20度"):
         with pytest.raises(ValueError):
             parse_plan(text)
-    for reply in ("[]", '[{"follow":"B","seconds":10}]', '[{"turn_deg":NaN}]', '[{"turn_deg":true}]',
+    for reply in ("[]", '[{"follow":"AB","seconds":10}]', '[{"turn_deg":NaN}]', '[{"turn_deg":true}]',
                   '[{"turn_deg":20},{"unknown":1}]'):
         with pytest.raises(ValueError):
             parse_plan("无效", SimpleNamespace(chat=lambda *a, **k: reply))
+
+
+def test_default_llm_and_local_fallback(tmp_path, monkeypatch):
+    key = "SILICONFLOW_API_KEY"
+    monkeypatch.setenv(key, "test-only")
+    args = ["--actor-path", str(tmp_path / "high.pt"), "--lowlevel-actor-path", str(tmp_path / "low.pt")]
+    for name in ("high.pt", "low.pt", "model_config.json"):
+        (tmp_path / name).touch()
+    assert app.parse_args(args).llm
+    assert not app.parse_args(args + ["--local"]).llm
+    monkeypatch.setenv(key, "")
+    assert not app.parse_args(args).llm
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(1)
+        raise TimeoutError
+
+    model = SimpleNamespace(chat=unavailable)
+    assert parse_plan("恢复自主", model) == [] and not calls
+    with pytest.warns(UserWarning, match="本地解析"):
+        assert parse_plan("稍微加速，同时向左转一点", model) == [{"accelerate_mps": 5, "turn_deg": -5}]
+    with pytest.warns(UserWarning), pytest.raises(ValueError):
+        parse_plan("先稍微加速，再做些别的", model)
+    assert len(calls) == 2
+
+
+def test_llm_conditions_levels_and_targets():
+    reply = [{"when": {"subject": "A", "field": "altitude_m", "op": ">", "value": 6500},
+              "climb_m": "small", "turn_deg": "-medium"},
+             {"follow": "A"}, {"follow": "B"}]
+    client = SimpleNamespace(chat=lambda *a, **kw: json.dumps(reply))
+    text = "如果A的高度超过6500米，就飞高一点，同时适度左转，然后跟随A，再跟随B"
+    plan = parse_plan(text, client)
+    assert plan == parse_plan(text)
+    assert plan[0]["climb_m"] == 100 and plan[0]["turn_deg"] == -15
+    assert plan[1:] == [{"follow": "A", "seconds": 10}, {"follow": "B"}]
+    check_targets(plan, {"A", "B"})
+    with pytest.raises(ValueError, match="领机 B"):
+        check_targets(plan, {"A"})
+    assert parse_plan("大幅减速") == [{"accelerate_mps": -30}]
+    assert parse_plan("先跟随A再跟随B3秒")[-1]["seconds"] == 3
+    reply.pop()
+    with pytest.raises(ValueError, match="遗漏"):
+        parse_plan(text, client)
+    with pytest.raises(ValueError, match="不一致"):
+        parse_plan("稍微加速", SimpleNamespace(chat=lambda *a, **k: '[{"accelerate_mps":35}]'))
+    for condition in (None, {}, dict(reply[0]["when"], op="=="), dict(reply[0]["when"], value=True)):
+        reply[0]["when"] = condition
+        with pytest.raises(ValueError, match="条件"):
+            parse_plan("如果A的高度超过6500米，就飞高一点", client)
+
+
+def test_hold_relative_params_json_extract_and_colloquial():
+    # 1. 保持/等待与固定目标定时保持 + 中文数字
+    assert parse_plan("保持当前航向平飞二十秒") == [{"seconds": 20.0}]
+    assert parse_plan("先等五秒，再爬升到七公里保持十秒") == [
+        {"seconds": 5.0}, {"altitude_m": 7000.0, "seconds": 10.0}
+    ]
+    # 2. follow 跟距/侧偏、overtake 左右侧、leave 脱离、掉头
+    plan = parse_plan("先在A右侧五百米伴飞十秒，再跟随A保持两公里，接着从左侧超过A，最后远离A到三公里")
+    assert plan == [
+        {"follow": "A", "lateral_m": 500.0, "seconds": 10.0},
+        {"follow": "A", "distance_m": 2000.0, "seconds": 10},
+        {"overtake": "A", "side": "left"},
+        {"leave": "A", "distance_m": 3000.0},
+    ]
+    assert parse_plan("先掉头，再脱离A十秒") == [{"turn_deg": 180.0}, {"leave": "A", "seconds": 10.0}]
+    assert parse_plan("在A后方两公里跟随") == [{"follow": "A", "distance_m": 2000.0}]
+    with pytest.raises(ValueError, match="领机 B"):
+        check_targets(parse_plan("远离B到三公里"), {"A"})
+    # 4. LLM 返回代码块或附带说明文字的 JSON 容错
+    fenced = SimpleNamespace(chat=lambda *a, **k: '```json\n[{"heading_deg": 90}]\n```')
+    assert parse_plan("朝东飞", fenced) == [{"heading_deg": 90}]
+    wrapped = SimpleNamespace(chat=lambda *a, **k: '好的，指令如下：[{"turn_deg": 180}]，请执行')
+    assert parse_plan("掉头", wrapped) == [{"turn_deg": 180}]
+    # 5. 单字母形态词防误判 + 方向词 + 公里 + 模糊词“一点”不被中文数字误改
+    s_turn = SimpleNamespace(chat=lambda *a, **k: '[{"turn_deg": -15}, {"turn_deg": 20}]')
+    assert parse_plan("向左飞个S弯再右转二十度", s_turn) == [{"turn_deg": -15}, {"turn_deg": 20}]
+    assert parse_plan("稍微加速一点，同时右转三十度") == [{"accelerate_mps": 5, "turn_deg": 30.0}]
+    assert parse_plan("朝东飞，同时爬升一点五公里") == [{"heading_deg": 90.0, "climb_m": 1500.0}]
+    assert parse_plan("下降半公里") == [{"climb_m": -500.0}]
+    assert parse_plan("如果本机与A距离小于两公里，就朝西南飞") == [
+        {"when": {"subject": "A", "field": "distance_m", "op": "<", "value": 2000.0}, "heading_deg": 225.0}
+    ]
+
+
+def test_hold_side_overtake_and_leave_execution():
+    own, leader, tasks = Aircraft(-2000, 500), Aircraft(), FlightTasks()
+    target = keep.TargetState(None, own)
+    # 纯保持 5 秒 -> 爬升 200 米保持 4 秒
+    assert "保持当前状态 5 秒" in tasks.update(own, leader, target, parse_plan("等待5秒，再爬升200米保持4秒"))
+    own.now = 4
+    tasks.update(own, leader, target)
+    assert len(tasks.steps) == 2
+    own.now = 5
+    tasks.update(own, leader, target)
+    assert len(tasks.steps) == 1 and target.target[0] == 6200
+    own.now, own.values[0] = 8, 6200
+    tasks.update(own, leader, target)
+    own.now = 11
+    tasks.update(own, leader, target)
+    assert len(tasks.steps) == 1
+    own.now = 12
+    assert "完成" in tasks.update(own, leader, target) and not tasks.steps
+
+    # 自定义跟距与右侧伴飞 + 指定左侧超越（即便本机当前偏右，仍按指令走左侧）
+    own.now, own.values[0] = 20, 6000
+    plan = parse_plan("跟随A保持2000米，再从左侧超过A")
+    plan[0]["lateral_m"] = 500.0
+    plan[0]["seconds"] = 3.0
+    assert "后距 2000 米" in tasks.update(own, leader, target, plan)
+    own.now = 23
+    tasks.update(own, leader, target)
+    assert len(tasks.steps) == 1 and tasks.side == -1
+
+    # 远离 A 到 3000 米：向背离领机方向拉开并在达到距离后完成
+    own.now = 30
+    own.position[:2] = (-1000, 0)
+    assert "远离 A" in tasks.update(own, leader, target, parse_plan("远离A到3公里"))
+    assert target.target[1] == pytest.approx(180.0) and target.target[2] >= 270.0
+    own.now = 35
+    own.position[:2] = (-3100, 0)
+    tasks.update(own, leader, target)
+    own.now = 36
+    assert "完成" in tasks.update(own, leader, target) and not tasks.steps
+
+    # 定时脱离 A 4 秒
+    own.now = 40
+    own.position[:2] = (-1000, 0)
+    assert "持续 4 秒" in tasks.update(own, leader, target, parse_plan("脱离A4秒"))
+    own.now = 44
+    assert "完成" in tasks.update(own, leader, target) and not tasks.steps
 
 
 class Aircraft:
@@ -46,7 +179,7 @@ class Aircraft:
 
     def __init__(self, north=0, east=0):
         self.values = [6000., 350., 240.]
-        self.position = np.array([north, east])
+        self.position = np.array([north, east, 0.])
 
     def get_property_values(self, keys):
         return self.values
@@ -58,7 +191,45 @@ class Aircraft:
         return self.position
 
     def get_velocity(self):
-        return np.array([240., 0.])
+        return np.array([240., 0., 0.])
+
+
+def test_wait_freezes_axes_then_fires_only_once():
+    own, leader, tasks = Aircraft(), Aircraft(), FlightTasks()
+    target = keep.TargetState(None, own)
+    plan = parse_plan("如果A高度超过6500米，就飞高一点，再跟随A")
+    assert "等待" in tasks.update(own, leader, target, plan)
+    own.now, own.values[0], leader.values[0] = 1, 6005, 6500
+    tasks.update(own, leader, target)
+    np.testing.assert_equal(target.target, [6000, 350, 240])
+    assert tasks.wait_since == 0
+    own.now, leader.values[0] = 2, 6510
+    tasks.update(own, leader, target)
+    assert target.target[0] == 6105 and tasks.wait_since is None
+    own.now, own.values[0], leader.values[0] = 3, 6105, 6400
+    tasks.update(own, leader, target)
+    own.now = 4
+    assert "持续跟随" in tasks.update(own, leader, target)
+    own.now = 1000
+    tasks.update(own, leader, target)
+    assert len(tasks.steps) == 1
+    tasks.update(own, leader, target, [])
+    assert not tasks.steps
+
+
+def test_unavailable_target_preserves_plan_and_wait_timeout():
+    own, leader, tasks = Aircraft(), Aircraft(), FlightTasks()
+    target = keep.TargetState(None, own)
+    plan = parse_plan("如果A爬升，我就跟着爬升")
+    assert "等待" in tasks.update(own, leader, target, plan)
+    for text in ("先跟随A，再跟随B", "先爬升300米，再等到B速度超过250米每秒就稍微加速"):
+        assert "领机 B" in tasks.update(own, leader, target, parse_plan(text))
+        assert tasks.steps == plan and tasks.wait_since == 0
+    own.now = 91
+    assert "等待条件超时" in tasks.update(own, leader, target)
+    assert not tasks.steps
+    assert "目标" in tasks.update(own, leader, target, parse_plan("如果本机与A距离小于500米，就稍微右转"))
+    assert target.target[1] == 355
 
 
 def test_fixed_target_replacement_and_handover():
@@ -93,7 +264,7 @@ def test_consecutive_follow_overtake_and_failure():
     own.now = 19
     tasks.update(own, leader, target)
     assert len(tasks.steps) == 1 and target.target[2] > 240
-    own.position[:] = (350, 450)
+    own.position[:2] = (350, 450)
     own.now = 30
     tasks.update(own, leader, target)
     assert tasks.steps
@@ -128,6 +299,26 @@ def models(tmp_path):
         torch.set_num_threads(threads)
 
 
+def test_default_llm_in_simulation(models, tmp_path, monkeypatch):
+    high, low = models
+    calls = []
+
+    def mock_chat(self, messages, **kwargs):
+        calls.append(messages[-1].content)
+        return '[{"when":{"subject":"A","field":"altitude_m","op":">","value":6000},"climb_m":"small"}]'
+
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "test-only")
+    monkeypatch.setattr(app.SiliconFlowClient, "chat", mock_chat)
+    dst = tmp_path / "mock"
+    text = "如果A高度超过6000米，就飞高一点"
+    assert app.main(["--actor-path", str(high), "--lowlevel-actor-path", str(low), "--offline",
+                     "--instruction", text, "--duration-sec", "1", "--output-dir", str(dst)]) == 0
+    rows = [json.loads(row) for row in (dst / "steps.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert calls == [text] and len(rows) == 5
+    assert rows[0]["state"][0] + 100 == pytest.approx(rows[-1]["target"][0])
+    assert sum(bool(row["event"]) for row in rows) == 1
+
+
 def test_astra_with_keep(models, tmp_path):
     high, low = models
     assert model_scenario(high) == keep.SCENARIO
@@ -136,7 +327,7 @@ def test_astra_with_keep(models, tmp_path):
         lowlevel_actor_path=str(low), instruction="跟随 A 10秒"))
     assert isinstance(spec.command, list) and not spec.validation_errors
     assert spec.command[-1] == "跟随 A 10秒"
-    args = spec.command[2:] + ["--offline", "--duration-sec", "1"]
+    args = spec.command[2:] + ["--local", "--offline", "--duration-sec", "1"]
     sim = app.Astra(app.parse_args(args))
     try:
         pilot = sim.controller
@@ -167,7 +358,7 @@ def test_astra_with_keep(models, tmp_path):
 def test_live_stream(models, tmp_path, monkeypatch):
     high, low = models
     args = app.parse_args(["--actor-path", str(high), "--lowlevel-actor-path", str(low),
-                           "--duration-sec", "1", "--route", "gentle"])
+                           "--local", "--duration-sec", "1", "--route", "gentle"])
     # 只模拟游戏端，保留真实的 JSBSim、指令线程、显示计时和双机位姿发送。
     slots = [args.leader_plane_id, args.follower_plane_id]
     sent, modes = [], []

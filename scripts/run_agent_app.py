@@ -18,7 +18,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_system.flight_control import FOLLOW_GAP
-from agent_system.flight_plan import RESUME, parse_plan
+from agent_system.flight_plan import RESUME, check_targets, parse_plan
 from agent_system.llm import SiliconFlowClient
 from agent_system.settings import AgentSettings, REPO_ROOT
 from dogfight2.follow_simulation import FollowSimulation, LEADER_ALTITUDE_FT
@@ -40,11 +40,16 @@ class Astra(FollowSimulation):
         self.inbox = SimpleQueue()
         self.client = SiliconFlowClient(timeout=15) if args.llm else None
 
+    def parse_instruction(self, text):
+        plan = parse_plan(text, self.client)
+        check_targets(plan, {"A"} if self.leader is not None and self.leader.is_alive else set())
+        return plan
+
     def read_commands(self):
         # 解析与仿真分开。交还或退出时，延迟返回的模型结果自动失效。
         def resolve(text, serial):
             try:
-                plan = parse_plan(text, self.client)
+                plan = self.parse_instruction(text)
                 if serial == version:
                     self.inbox.put((text, plan))
             except (ValueError, RuntimeError, OSError) as exc:
@@ -71,7 +76,7 @@ class Astra(FollowSimulation):
 
 def produce(sim, initial, buffer, output, duration, epoch, stop):
     if epoch is not None:
-        print("输入中文指令，如“先跟随A 10秒，再超过A”。输入“恢复自主”或“退出”。", flush=True)
+        print("输入中文指令，如“如果 A 爬升，就稍微加速”。输入“恢复自主”或“退出”。", flush=True)
         Thread(target=sim.read_commands, daemon=True).start()
     frame = initial
     with (output / "flight.txt.acmi").open("x", encoding="utf-8") as acmi, \
@@ -109,7 +114,9 @@ def parse_args(argv=None):
         path = os.getenv(key)
         parser.add_argument(arg, type=Path, default=path, required=not path, help=f"权重文件，可在 .env 配置 {key}")
     parser.add_argument("--instruction", help="在第一个仿真步开始执行的中文指令")
-    parser.add_argument("--llm", action="store_true", help="使用已配置的大模型解析指令，默认本地解析")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--llm", action="store_true", help="使用已配置的大模型解析指令（默认）")
+    mode.add_argument("--local", dest="llm", action="store_false", help="仅在本地解析，不调用模型服务")
     parser.add_argument("--route", choices=("level", "gentle"), default="level")
     parser.add_argument("--offline", action="store_true", help="仅运行仿真，不连接 Dogfight 2 或读取终端")
     parser.add_argument("--host")
@@ -118,7 +125,7 @@ def parse_args(argv=None):
     parser.add_argument("--follower-plane-id", default="ally_2")
     parser.add_argument("--duration-sec", type=int, default=240)
     parser.add_argument("--output-dir", type=Path, help="新建的结果目录")
-    parser.set_defaults(render_hz=RENDER_HZ)
+    parser.set_defaults(render_hz=RENDER_HZ, llm=True)
     args = parser.parse_args(argv)
     for path in (args.actor_path, args.lowlevel_actor_path):
         if not path.is_file() or not path.with_name("model_config.json").is_file():
@@ -126,7 +133,8 @@ def parse_args(argv=None):
     if args.duration_sec <= 0 or not 1 <= args.port <= 65535 or args.leader_plane_id == args.follower_plane_id:
         parser.error("请检查演示时长、端口和双机机位")
     if args.llm and not settings.has_llm_credentials:
-        parser.error("使用 --llm 需要配置 SILICONFLOW_API_KEY")
+        print("未配置 SILICONFLOW_API_KEY，改用本地解析。", file=sys.stderr)
+        args.llm = False
     return args
 
 
@@ -137,10 +145,11 @@ def main(argv=None):
         sim = Astra(args)
         try:
             if args.instruction:
-                sim.inbox.put((args.instruction, parse_plan(args.instruction, sim.client)))
+                sim.inbox.put((args.instruction, sim.parse_instruction(args.instruction)))
             output = args.output_dir or REPO_ROOT / "experiments/results/astra" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             output.mkdir(parents=True)
-            print(f"KEEP 模型已加载。结果目录：{output.resolve()}", flush=True)
+            mode = "LLM" if sim.client else "本地"
+            print(f"KEEP 模型已加载，使用{mode}解析。结果目录：{output.resolve()}", flush=True)
             display(sim, args, output, produce)
         finally:
             sim.close()
