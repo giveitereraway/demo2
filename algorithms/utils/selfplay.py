@@ -91,7 +91,7 @@ class MixPFSP:
         if not np.isfinite(delta) or not 0.0 <= delta <= 1.0:
             raise ValueError("遗忘回落阈值 delta 须在 [0, 1] 内")
         if not np.isfinite(age_half_life) or age_half_life <= 0.0:
-            raise ValueError("陈旧度折旧半衰期 age_half_life 必须为有限正数")
+            raise ValueError("防遗忘召回权重的半衰期 age_half_life 必须为有限正数")
         self.window = int(window)
         self.min_games = int(min_games)
         self.delta = float(delta)
@@ -131,14 +131,13 @@ class MixPFSP:
             stat = self.stats.get(opponent_id)
             if stat is None or not stat["results"]:
                 continue
+            # 课程采样直接使用滑动窗口胜率，未交手时长只影响防遗忘召回权重。
             raw_score = (1.0 + sum(stat["results"])) / (2.0 + len(stat["results"]))
-            age = max(0, current_version - int(stat["last_version"]))
-            decay = 0.5 ** (age / self.age_half_life)
-            # 长期未交手时将有效胜率向 0.5 先验平滑收缩，避免硬清零导致阶跃跳变。
-            scores[index] = 0.5 + decay * (raw_score - 0.5)
+            scores[index] = raw_score
             if len(stat["results"]) >= self.min_games and stat["best"] is not None:
-                # 仅当真实交手胜率相比历史峰值显著回落时触发防遗忘召回。
                 drop = max(float(stat["best"]) - raw_score - self.delta, 0.0)
+                age = max(0, current_version - int(stat["last_version"]))
+                decay = 0.5 ** (age / self.age_half_life)
                 forgotten[index] = decay * drop
 
         uniform = np.full(len(ids), 1.0 / len(ids), dtype=float)
@@ -149,7 +148,8 @@ class MixPFSP:
             4.0 * scores * (1.0 - scores),
         )
         curriculum = curriculum / curriculum.sum() if curriculum.sum() > 0.0 else uniform
-        forgotten = forgotten / forgotten.sum() if forgotten.sum() > 0.0 else uniform
+        # 无对手触发防遗忘时，将这部分权重按课程采样概率分配。
+        forgotten = forgotten / forgotten.sum() if forgotten.sum() > 0.0 else curriculum
         latest = np.zeros(len(ids), dtype=float)
         latest[-1] = 1.0
 

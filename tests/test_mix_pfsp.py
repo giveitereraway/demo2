@@ -22,7 +22,7 @@ from runner.selfplay_jsbsim_runner import SelfplayJSBSimRunner
 from scripts.train.train_jsbsim import parse_args
 
 
-def test_asymmetric_curriculum_forgetting_and_exponential_decay(tmp_path):
+def test_asymmetric_curriculum_forgetting_and_restore(tmp_path):
     sampler = MixPFSP(seed=7, window=20, min_games=20, delta=0.1, age_half_life=50.0)
     pool = dict.fromkeys(["0", "1", "2", "3", "4"], 1000.0)
 
@@ -43,20 +43,10 @@ def test_asymmetric_curriculum_forgetting_and_exponential_decay(tmp_path):
     assert probs.min() >= 0.2 / 5 - 1e-12
     # 强敌 1 的采样概率应显著高于已被打穿的弱手 2。
     assert probs[1] > probs[2]
-    # 触发遗忘回落的对手 0 应高于普通强敌 1。
-    assert probs[0] > probs[1]
+    # 对手 0 和 1 的窗口胜率相同，只有对手 0 触发防遗忘，独享 20% 的召回权重。
+    assert probs[0] - probs[1] == pytest.approx(0.2)
     # 最新快照 4 比同为未交手的 3 精确多出 0.1 的 latest 权重。
     assert probs[4] - probs[3] == pytest.approx(0.1)
-
-    # 经过一个半衰期（50 轮）未交手：弱手 2 的有效胜率向 0.5 平滑折半收缩，但不误触发 forgotten。
-    raw_weak = (1.0 + 20.0) / 22.0
-    _, aged_probs = sampler.probabilities({"2": 1000.0, "3": 1000.0}, version=60)
-    expected_decayed_score = 0.5 + 0.5 * (raw_weak - 0.5)
-    expected_curr_2 = 4.0 * expected_decayed_score * (1.0 - expected_decayed_score)
-    curr_norm = np.array([expected_curr_2, 1.0]) / (expected_curr_2 + 1.0)
-    expected_aged = 0.5 * curr_norm + 0.2 * np.array([0.5, 0.5]) + 0.2 * np.array([0.5, 0.5]) + 0.1 * np.array([0.0, 1.0])
-    assert aged_probs == pytest.approx(expected_aged)
-    assert len(sampler.stats["2"]["results"]) == 20
 
     # 全池参与不截断，且可通过 torch.load(..., weights_only=True) 安全恢复确定性随机流。
     large_pool = dict.fromkeys(map(str, range(105)), 1000.0)
@@ -69,6 +59,34 @@ def test_asymmetric_curriculum_forgetting_and_exponential_decay(tmp_path):
     assert [sampler.choose(pool, version=12) for _ in range(30)] == [
         restored.choose(pool, version=12) for _ in range(30)
     ]
+
+
+def test_curriculum_uses_last_50_games_regardless_of_age():
+    sampler = MixPFSP()
+    pool = {"0": 1000.0, "1": 1000.0}
+    # 最早的 10 局已滑出窗口，最近 50 局全胜。对手 1 尚未交手，课程权重为 1。
+    for score in [0.0] * 10 + [1.0] * 50:
+        sampler.update("0", score, version=10)
+
+    win_rate = 51 / 52
+    weight = 4 * win_rate * (1 - win_rate)
+    # 无遗忘时课程采样占 70%，均匀采样占 20%，最新快照加成只给对手 1。
+    expected = 0.7 * weight / (weight + 1) + 0.2 / 2
+    for version in (10, 210, 1010):
+        _, probs = sampler.probabilities(pool, version=version)
+        assert probs == pytest.approx([expected, 1 - expected])
+
+
+def test_only_forgetting_priority_decays_with_age():
+    sampler = MixPFSP(weights=(0, 1, 0, 0))
+    pool = {"0": 1000.0, "1": 1000.0}
+    # 两个对手的胜率回落幅度相同，早一个半衰期交手的对手召回权重减半。
+    for opponent_id, version in [("0", 10), ("1", 210)]:
+        for score in [1.0] * 20 + [0.0] * 20:
+            sampler.update(opponent_id, score, version=version)
+
+    _, probs = sampler.probabilities(pool, version=210)
+    assert probs == pytest.approx([1 / 3, 2 / 3])
 
 
 def test_batch_without_replacement_and_stratified_eval_selection():
