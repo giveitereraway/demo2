@@ -21,8 +21,7 @@ matplotlib>=3.7,<4.0
 # Windows 人机交互终端
 windows-curses>=2.3,<3.0; sys_platform == "win32"
 
-# 航电智能 Agent 界面、任务路由和 RAG 适配
-streamlit>=1.32,<2.0
+# 航电智能 Agent 任务路由和 RAG 适配
 langgraph>=0.2,<2.0
 langchain-core>=0.3,<2.0
 typing-extensions>=4.7,<5.0

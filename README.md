@@ -65,10 +65,10 @@ It can be adapted to other tasks by modifying a few parameter settings.
 
 The description of parameter setting refers to `config.py`.
 
-训练默认使用 CPU。在 `scripts/` 中可用 `USE_CUDA=1 CUDA_VISIBLE_DEVICES=0 sh train_heading.sh` 启用 GPU。直接运行 Python 训练入口时可传 `--cuda`，使用 Agent 时可勾选 `CUDA`。
+训练默认使用 CPU。在 `scripts/` 中可用 `USE_CUDA=1 CUDA_VISIBLE_DEVICES=0 sh train_heading.sh` 启用 GPU。直接运行 Python 训练入口时可传 `--cuda`。
 
 Note that we set parameters `--use-selfplay --selfplay-algorithm --n-choose-opponents --use-eval --n-eval-rollout-threads --eval-interval --eval-episodes` in selfplay-setting training. `--use-prior` is only set true for shoot missile tasks.
-训练默认使用 SwanLab 离线记录。实验按环境建项目、按场景分组，指标使用累计环境步数作为横轴。需要实时上传时，可传 `--swanlab-mode online`，通过 `SWANLAB_MODE=online` 启动 Shell 脚本，或在 Agent 里选择 `online`。在线模式从仓库根目录的 `.env` 或进程环境读取 `SWANLAB_API_KEY`。传入 `--swanlab-mode disabled` 可关闭 SwanLab。
+训练默认使用 SwanLab 离线记录。实验按环境建项目、按场景分组，指标使用累计环境步数作为横轴。需要实时上传时，可传 `--swanlab-mode online` 或通过 `SWANLAB_MODE=online` 启动 Shell 脚本。在线模式从仓库根目录的 `.env` 或进程环境读取 `SWANLAB_API_KEY`。传入 `--swanlab-mode disabled` 可关闭 SwanLab。
 
 离线日志可通过 `swanlab sync` 同步。在线初始化遇到网络超时等临时错误时，SwanLab 默认降级为离线记录。
 
@@ -83,6 +83,22 @@ Note that we set parameters `--use-selfplay --selfplay-algorithm --n-choose-oppo
 python renders/render_1v1.py --ego-actor "$EGO_ACTOR" --enemy-actor "$ENEMY_ACTOR"
 ```
 This will generate a `*.acmi` file. We can use [**TacView**](https://www.tacview.net/), a universal flight analysis tool, to open the file and watch the render videos.
+
+#### 第五章 Astra 双机飞行
+
+在 `.env` 中将 `ASTRA_ACTOR_PATH` 设为第四章无武器 KEEP 模型文件，`ASTRA_LOWLEVEL_ACTOR_PATH` 设为训练时配套的 DF-GRU 飞控文件。也可以传 `--actor-path` 和 `--lowlevel-actor-path`。两个文件各自的同目录都需要保留 `model_config.json`。程序检查 21 维观测、三个动作头 [8,10,6]、目标反馈顺序、刻度和低层权重指纹，校验失败即退出。
+
+在 Dogfight 2 进入 Network mode，激活 jsbsim 环境后，从仓库根目录运行
+
+```shell
+python scripts/run_agent_app.py --instruction "先跟随 A 10 秒，再超过 A"
+```
+
+领机 A 默认同向平飞，`--route gentle` 切换为缓转升降。若无法连接，可用 `--host` 和 `--port` 指定游戏显示的地址。终端可随时输入“爬升 300 米”“爬升到 6000 米，同时右转 20 度”“加速 10 米每秒”“恢复自主”或“退出”。默认本地解析，添加 `--llm` 后将指令发给 `.env` 配置的大模型，需设置 `SILICONFLOW_API_KEY`。
+
+新指令替换当前队列。固定目标以每一步开始时的飞行状态为基准，未指定的轴保持当时的值。跟随以 A 后方 1000 米为目标，进入跟随范围后连续计时。超越从同向后方或侧后方开始，沿侧方超过 A 并稳定领先至少 300 米达 3 秒。步骤超时、目标失效、任务结束或主动交还时，清空队列，以当前状态重设 KEEP 目标。接管期间高层模型继续更新记忆。
+
+离线复现实验可加 `--offline`，此时只执行启动指令。默认演示 240 秒，可用 `--duration-sec` 调整。每次运行在 `experiments/results/astra/` 下生成独立目录，包含轨迹 `flight.txt.acmi` 和逐步记录 `steps.jsonl`，实时模式另存显示计时。
 
 #### 用 Dogfight 2 回放 ACMI
 
@@ -123,7 +139,7 @@ python dogfight2/launch_dogfight2.py --precise-timing
 python dogfight2/run_follow_dogfight.py --model-path "<权重文件路径>"
 ```
 
-脚本按动作头识别端到端和分层权重。需要明确训练场景时加 `--model-scenario`，可选 `1v1/NoWeapon/Selfplay`、`1v1/NoWeapon/HierarchySelfplay` 和 `1v1/NoWeapon/TacticalHierarchySelfplay`。分层模型默认使用项目的 `actor_heading.pt`。训练时若使用其他低层权重，加 `--lowlevel-actor-path` 指定原配权重。连接和机位可以通过 `--host`、`--port`、`--leader-plane-id`、`--follower-plane-id` 调整。默认领机为 `ennemy_1`，跟随机为 `ally_2`。
+脚本按动作头识别端到端和分层权重。需要明确训练场景时加 `--model-scenario`，可选 `1v1/NoWeapon/Selfplay`、`1v1/NoWeapon/HierarchySelfplay`、`1v1/NoWeapon/HierarchySelfplayKeep` 和 `1v1/NoWeapon/TacticalHierarchySelfplay`。KEEP 必须通过 `--lowlevel-actor-path` 指定原配权重，其他分层模型默认使用项目的 `actor_heading.pt`。连接和机位可以通过 `--host`、`--port`、`--leader-plane-id`、`--follower-plane-id` 调整。默认领机为 `ennemy_1`，跟随机为 `ally_2`。
 
 演示默认 120 秒。领机先由海拔约 6,100 米爬升至 7,200 米，在高处向右调头 180°，再下降至约 5,000 米并平飞。跟随机从后方约 3.8 公里且有横向偏差的位置开始，目标为保持领机正后方约 3 公里。仿真按训练频率运行，显示端默认以 60 Hz 发送同一时刻的双机位姿。可加 `--render-hz 45` 对照显示节奏，也可用 `--offline` 先生成轨迹和指标。
 

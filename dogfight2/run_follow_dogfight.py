@@ -186,7 +186,8 @@ def stream(client: DogfightClient, slots: tuple[str, str], buffer: PoseBuffer, j
     }
 
 
-def run_live(sim: FollowSimulation, output: Path, args: argparse.Namespace, client: DogfightClient) -> None:
+def run_live(sim: FollowSimulation, output: Path, args: argparse.Namespace, client: DogfightClient,
+             producer=produce) -> None:
     slots = (args.leader_plane_id, args.follower_plane_id)
     available = client.planes()
     if not all(slot in available for slot in slots):
@@ -199,7 +200,7 @@ def run_live(sim: FollowSimulation, output: Path, args: argparse.Namespace, clie
         client.send_pose(slot, pose)
     for slot, pose in zip(slots, initial.poses):
         client.confirm_pose(slot, pose)
-    print(f"领机 {slots[0]}，跟随机 {slots[1]}，目标后距 {TARGET_GAP_M:g} m。", flush=True)
+    print(f"领机 A {slots[0]}，本机 {slots[1]}。", flush=True)
 
     buffer = PoseBuffer(initial)
     stop = Event()
@@ -207,7 +208,7 @@ def run_live(sim: FollowSimulation, output: Path, args: argparse.Namespace, clie
     try:
         with precise_timer(), ThreadPoolExecutor(max_workers=1) as pool:
             epoch = time.perf_counter()
-            job = pool.submit(produce, sim, initial, buffer, output, args.duration_sec, epoch, stop)
+            job = pool.submit(producer, sim, initial, buffer, output, args.duration_sec, epoch, stop)
             try:
                 timing = stream(client, slots, buffer, job, epoch, args.render_hz, args.duration_sec)
             finally:
@@ -218,6 +219,21 @@ def run_live(sim: FollowSimulation, output: Path, args: argparse.Namespace, clie
     (output / "display_timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
     if timing["published_hz"] is not None:
         print(f"实际发送 {timing['published_hz']:.1f} Hz，帧间隔 P95 {timing['interval_p95_ms']:.1f} ms。", flush=True)
+
+
+def display(sim, args, output, producer=produce):
+    if args.offline:
+        initial = sim.frame()
+        producer(sim, initial, PoseBuffer(initial), output, args.duration_sec, None, Event())
+        return
+    host = args.host or socket.gethostbyname(socket.gethostname())
+    with socket.create_connection((host, args.port), timeout=SOCKET_TIMEOUT_SEC) as connection:
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        client = DogfightClient(connection)
+        try:
+            run_live(sim, output, args, client, producer)
+        finally:
+            client.disconnect()
 
 
 def parse_args() -> argparse.Namespace:
@@ -257,18 +273,7 @@ def main() -> int:
                                          / datetime.now().strftime("run_%Y%m%d_%H%M%S_%f"))
             output.mkdir(parents=True)
             print(f"模型场景 {scenario}，结果写入 {output.resolve()}", flush=True)
-            if args.offline:
-                initial = sim.frame()
-                produce(sim, initial, PoseBuffer(initial), output, args.duration_sec, None, Event())
-            else:
-                host = args.host or socket.gethostbyname(socket.gethostname())
-                with socket.create_connection((host, args.port), timeout=SOCKET_TIMEOUT_SEC) as connection:
-                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    client = DogfightClient(connection)
-                    try:
-                        run_live(sim, output, args, client)
-                    finally:
-                        client.disconnect()
+            display(sim, args, output)
         finally:
             sim.close()
     except KeyboardInterrupt:

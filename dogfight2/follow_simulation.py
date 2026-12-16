@@ -14,6 +14,7 @@ from dogfight2.dogfight_client import Pose, dogfight_quaternion
 from envs.JSBSim.core.catalog import Catalog as c
 from envs.JSBSim.envs import SingleCombatEnv
 from envs.JSBSim.tasks.heading_task import HeadingTask
+from envs.JSBSim.tasks import keep_targets
 from envs.JSBSim.utils.utils import NEU2LLA, parse_config
 from experiments import evaluate_lowlevel_controller as heading
 
@@ -22,6 +23,7 @@ SCENARIOS = (
     "1v1/NoWeapon/Selfplay",
     "1v1/NoWeapon/HierarchySelfplay",
     "1v1/NoWeapon/TacticalHierarchySelfplay",
+    keep_targets.SCENARIO,
 )
 ORIGIN = (120.0, 60.0, 0.0)
 PHYSICS_HZ = 60
@@ -45,7 +47,6 @@ ROUTE = (
     (104, 180.0, 5000.0),
     (DURATION_SEC, 180.0, 5000.0),
 )
-ROUTE_TIMES, ROUTE_HEADINGS, ROUTE_ALTITUDES = zip(*ROUTE)
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,8 @@ def model_scenario(model_path: Path) -> str:
     dimensions = tuple(value.shape[0] for _, value in heads)
     if dimensions == (41, 41, 41, 30):
         return SCENARIOS[0]
+    if dimensions == (8, 10, 6):
+        return keep_targets.SCENARIO
     if dimensions in {(3, 5, 3), (3, 7, 5), (7, 9, 5)}:
         return SCENARIOS[1]
     if not heads and getattr(weights.get("act.action_out.logits_net.weight"), "shape", (0,))[0] == 12:
@@ -90,17 +93,22 @@ def formation_errors(leader: Pose, follower: Pose) -> tuple[float, float, float]
             float(follower.position[1] - leader.position[1]))
 
 
-def leader_targets(time_sec: float) -> tuple[float, float]:
-    return (float(np.interp(time_sec, ROUTE_TIMES, ROUTE_HEADINGS)),
-            float(np.interp(time_sec, ROUTE_TIMES, ROUTE_ALTITUDES)))
+def leader_targets(time_sec: float, route=ROUTE) -> tuple[float, float]:
+    times, headings, altitudes = zip(*route)
+    return float(np.interp(time_sec, times, headings)), float(np.interp(time_sec, times, altitudes))
 
 
 class FollowSimulation:
+    route = ROUTE
+    gap_m = INITIAL_GAP_M
+    right_m = INITIAL_RIGHT_M
+
     def __init__(self, model_path: Path, scenario: str, lowlevel_path: Path | None):
         self.scenario = scenario
         self.model_sha256 = hashlib.sha256(model_path.read_bytes()).hexdigest()
         self.device = torch.device("cpu")
-        evaluation = import_module("experiments.1v1")
+        if scenario == keep_targets.SCENARIO and not lowlevel_path:
+            raise ValueError("KEEP 需要显式指定配套的低层飞控")
         if scenario == SCENARIOS[0] and lowlevel_path is not None:
             raise ValueError("端到端模型无需传入 --lowlevel-actor-path")
         self.lowlevel_path = (lowlevel_path or LEADER_MODEL) if scenario != SCENARIOS[0] else None
@@ -112,9 +120,13 @@ class FollowSimulation:
             self.follower = self.env.agents[self.follower_id]
             if (self.env.sim_freq, self.env.agent_interaction_steps) != (PHYSICS_HZ, DECISION_STEPS):
                 raise ValueError("训练场景的物理频率或动作周期与标准演示不匹配")
-            self.controller = evaluation.load_controller(
-                "跟随机", model_path, scenario, getattr(self.env.task, "lowlevel_policy", None), self.device
-            )
+            if scenario == keep_targets.SCENARIO:
+                from agent_system.flight_control import KeepPilot
+                self.controller = KeepPilot(model_path, self.env)
+            else:
+                self.controller = import_module("experiments.1v1").load_controller(
+                    "跟随机", model_path, scenario, getattr(self.env.task, "lowlevel_policy", None), self.device
+                )
             self.leader_policy = heading.build_actor(LEADER_MODEL, self.device)
             self.heading_task = HeadingTask(parse_config(heading.SCENARIO_NAME))
             self.leader_state = torch.zeros((1, *self.leader_policy.state_shape), device=self.device)
@@ -122,7 +134,7 @@ class FollowSimulation:
             self.env.center_lon, self.env.center_lat, self.env.center_alt = ORIGIN
             self.env.current_step = 0
             self.leader.reload(self.initial_state(*ORIGIN[:2], LEADER_SPEED_MPS), ORIGIN)
-            lon, lat, _ = NEU2LLA(-INITIAL_GAP_M, INITIAL_RIGHT_M, 0, *ORIGIN)
+            lon, lat, _ = NEU2LLA(-self.gap_m, self.right_m, 0, *ORIGIN)
             self.follower.reload(self.initial_state(lon, lat, 244.0), ORIGIN)
             self.env.task.reset(self.env)
             self.tick = 0
@@ -149,7 +161,7 @@ class FollowSimulation:
     @torch.inference_mode()
     def set_controls(self) -> None:
         # 领机独立执行固定航线，输入的训练权重只影响跟随机。
-        target_heading, target_altitude_m = leader_targets(self.tick / PHYSICS_HZ)
+        target_heading, target_altitude_m = leader_targets(self.tick / PHYSICS_HZ, self.route)
         self.leader.set_property_values(
             (c.target_heading_deg, c.target_altitude_ft, c.target_velocities_u_mps),
             (target_heading, target_altitude_m / 0.3048, LEADER_SPEED_MPS),
@@ -158,12 +170,15 @@ class FollowSimulation:
         lead_action, _, self.leader_state = self.leader_policy(
             lead_obs[None, :], self.leader_state, self.mask, deterministic=True
         )
-        follow_obs = self.env.task.get_obs(self.env, self.follower_id).astype(np.float32)
-        follow_action = self.controller.act(follow_obs, self.env, self.follower_id)
-        for aircraft, uid, action in ((self.leader, self.leader_id, lead_action[0].cpu().numpy()),
-                                      (self.follower, self.follower_id, follow_action)):
-            controls = self.heading_task.normalize_action(self.env, uid, action)
-            aircraft.set_property_values(self.heading_task.action_var, controls)
+        controls = self.heading_task.normalize_action(self.env, self.leader_id, lead_action[0].cpu().numpy())
+        self.leader.set_property_values(self.heading_task.action_var, controls)
+        if self.scenario == keep_targets.SCENARIO:
+            controls = self.controller.controls(self.env, self.follower_id, self.leader)
+        else:
+            follow_obs = self.env.task.get_obs(self.env, self.follower_id).astype(np.float32)
+            follow_action = self.controller.act(follow_obs, self.env, self.follower_id)
+            controls = self.heading_task.normalize_action(self.env, self.follower_id, follow_action)
+        self.follower.set_property_values(self.heading_task.action_var, controls)
 
     def step(self) -> list[Frame]:
         self.set_controls()

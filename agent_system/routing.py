@@ -55,13 +55,16 @@ def parse_route_json(text: str) -> RouteDecision:
 
 def keyword_route(user_input: str) -> RouteDecision:
     text = user_input.lower()
+    if any(word in text for word in ("回放", "可视化", "展示", "tacview", "dogfight", "渲染", "render")):
+        return RouteDecision("visualize", 0.55, "请求展示飞行过程。")
+    if any(word in text for word in ("人机", "手动", "操控", "键盘", "human", "接管", "恢复自主",
+                                     "跟随", "超越", "超过", "爬升", "下降", "左转", "右转", "加速", "减速")):
+        return RouteDecision("human_loop", 0.55, "请求飞行交互。")
     if any(word in user_input for word in ("训练", "继续训练", "自博弈")) or "train" in text:
         return RouteDecision("train", 0.55, "关键词匹配到训练流程。")
     if any(word in user_input for word in ("评估", "胜率", "对比", "1v1")) or "eval" in text:
         return RouteDecision("evaluate_1v1", 0.55, "关键词匹配到 1v1 评估流程。")
-    if any(word in user_input for word in ("人机", "手动", "操控", "键盘")) or "human" in text:
-        return RouteDecision("human_loop", 0.55, "关键词匹配到人机交互流程。")
-    if any(word in user_input for word in ("可视化", "轨迹", "tacview", "渲染")) or "render" in text:
+    if "轨迹" in text:
         return RouteDecision("visualize", 0.55, "关键词匹配到 Tacview 可视化流程。")
     if any(word in user_input for word in ("问答", "知识库", "rag", "文档", "解释")):
         return RouteDecision("rag_qa", 0.5, "关键词匹配到 RAG 问答流程。")

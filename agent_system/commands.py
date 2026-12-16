@@ -426,6 +426,8 @@ class VisualizeConfig:
     use_selfplay: bool = False
     render_index: str = "latest"
     render_opponent_index: str = "latest"
+    lowlevel_actor_path: str = ""
+    instruction: str = ""
 
 
 def build_visualize_command(config: VisualizeConfig) -> CommandSpec:
@@ -433,6 +435,14 @@ def build_visualize_command(config: VisualizeConfig) -> CommandSpec:
     model_dir = _path(config.model_dir)
     if model_dir is None:
         raise ValueError("可视化流程需要指定模型目录。")
+    if config.scenario_name == "1v1/NoWeapon/HierarchySelfplayKeep":
+        low, errors = _required_existing_path("配套低层飞控", config.lowlevel_actor_path)
+        high, missing = _required_existing_path("KEEP 模型", model_dir / f"actor_{config.render_index}.pt")
+        command = [_python(), str(REPO_ROOT / "scripts/run_agent_app.py"),
+                   "--actor-path", str(high), "--lowlevel-actor-path", str(low or "")]
+        if config.instruction:
+            command.extend(["--instruction", config.instruction])
+        return CommandSpec("Astra", command, REPO_ROOT, validation_errors=missing + errors)
     command = [
         _python(),
         str(script),

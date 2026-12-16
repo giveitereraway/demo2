@@ -195,12 +195,12 @@ def _infer_policy_space_from_state_dict(
 
 @dataclass
 class HierarchicalSubgoalPolicy:
-    """第五章统一子目标总线 HRL 策略加载器：支持第四章 [7,9,5] / [3,7,5] 无武器/带弹 SPO-IGRU 与历史权重。"""
+    """兼容第四章 KEEP 和历史分层权重，KEEP 仅在原配无武器仿真中加载。"""
 
     actor_path: Path
     actor: Any
     device: Any
-    policy_mode: str  # "subgoal" | "tactical" | "direct"
+    policy_mode: str  # "keep" | "subgoal" | "tactical" | "direct"
     is_shoot: bool
     norm_delta_altitude: np.ndarray = field(default_factory=lambda: CALIBRATED_ALTITUDE_LEVELS.copy())
     norm_delta_heading: np.ndarray = field(default_factory=lambda: CALIBRATED_HEADING_LEVELS.copy())
@@ -253,19 +253,24 @@ class HierarchicalSubgoalPolicy:
                 else:
                     obs_dim = 15
 
-        inferred_shoot = bool(is_shoot) if is_shoot is not None else (obs_dim == 21)
-        task_grid = None
-        if env is not None and getattr(env, "task", None) is not None:
-            task = env.task
+        from envs.JSBSim.tasks.keep_targets import VERSION
+
+        task = getattr(env, "task", None)
+        interface = getattr(task, "interface", None)
+        if interface and interface.get("version") == VERSION:
+            config = json.loads(path.with_name("model_config.json").read_text(encoding="utf-8"))
+            if config.get("keep_interface") != interface or is_shoot:
+                raise ValueError("KEEP 接口、刻度、观测顺序或低层权重指纹不匹配")
+            obs_space, act_space = env.observation_space, env.action_space
+            policy_mode, has_shoot, grid = "keep", False, None
+        else:
+            task_grid = None
             if all(hasattr(task, attr) for attr in ("norm_delta_altitude", "norm_delta_heading", "norm_delta_velocity")):
                 task_grid = (task.norm_delta_altitude, task.norm_delta_heading, task.norm_delta_velocity)
-
-        obs_space, act_space, policy_mode, has_shoot, grid = _infer_policy_space_from_state_dict(
-            state_dict,
-            obs_dim,
-            is_shoot=inferred_shoot,
-            task_grid=task_grid,
-        )
+            obs_space, act_space, policy_mode, has_shoot, grid = _infer_policy_space_from_state_dict(
+                state_dict, obs_dim, is_shoot=bool(is_shoot) if is_shoot is not None else obs_dim == 21,
+                task_grid=task_grid,
+            )
         actor_args = build_actor_args_from_checkpoint(
             path,
             obs_space,
@@ -295,7 +300,7 @@ class HierarchicalSubgoalPolicy:
             norm_delta_altitude=alt_grid,
             norm_delta_heading=hdg_grid,
             norm_delta_velocity=vel_grid,
-            missile_aware=(obs_dim == 21),
+            missile_aware=(obs_dim == 21 and policy_mode != "keep"),
             deterministic=deterministic,
         )
         policy.reset()
@@ -318,6 +323,7 @@ class HierarchicalSubgoalPolicy:
         *,
         env: Any | None = None,
         agent_id: str | None = None,
+        manual: bool = False,
     ) -> SubgoalOutput:
         """执行一次无梯度前向推理并推进循环隐状态（用于自主执行及人工接管期间的隐状态保活）。"""
         import torch
@@ -335,6 +341,14 @@ class HierarchicalSubgoalPolicy:
         raw_action = np.asarray(action.detach().cpu().numpy()).reshape(-1)
         self.rnn_states = rnn_states.detach().cpu().numpy()
         self._step_count += 1
+
+        if self.policy_mode == "keep":
+            from envs.JSBSim.tasks.keep_targets import measurements
+
+            target, sim = env.task.targets[agent_id], env.agents[agent_id]
+            # 接管时只更新神经网络记忆，未采用的自主动作不能覆盖人工目标。
+            delta = target.error(measurements(sim)) if manual else target.update(raw_action, sim)
+            return SubgoalOutput(delta_control=delta, raw_action=raw_action, policy_mode="keep")
 
         shoot_intent = int(raw_action[-1]) if self.is_shoot else 0
 
