@@ -237,34 +237,6 @@ def parse_args(args, parser):
         if min(all_args.eval_interval, all_args.save_interval) < 1:
             parser.error("Mix-PFSP 调度间隔和保存间隔须为正数")
     is_hierarchical_singlecombat = scenario_task in HIERARCHICAL_SINGLECOMBAT_TASKS
-    if all_args.scenario_name == keep_targets.SCENARIO:
-        if not (is_hierarchical_singlecombat and all_args.selfplay_algorithm == "mix_pfsp"
-                and all_args.memory_encoder == "igru" and all_args.policy_loss == "spo"
-                and all_args.spo_adaptive_dim and all_args.lowlevel_actor_path and all_args.keep_opponent_dir):
-            parser.error("KEEP 要求 Mix-PFSP、SPO-Geo、igru、--lowlevel-actor-path 和 --keep-opponent-dir")
-        if all_args.n_choose_opponents != 4 or all_args.n_rollout_threads % 4:
-            parser.error("KEEP 要求四组对手，训练环境数应为 4 的倍数")
-        if all_args.use_prior:
-            parser.error("KEEP 训练需要按策略概率采样，不支持 --use-prior")
-        if all_args.selfplay_ownship_degradation or all_args.selfplay_joint_degradation:
-            parser.error("KEEP 目前只支持 clean 和 radar")
-        if all_args.save_interval % all_args.eval_interval:
-            parser.error("KEEP 在统一换对手时保存，保存间隔须为评估间隔的整数倍")
-        try:
-            all_args.lowlevel_actor_path = str(resolve_lowlevel_actor_path(all_args.lowlevel_actor_path))
-            low = load_lowlevel_policy(all_args.lowlevel_actor_path)
-            all_args.keep_interface = keep_targets.metadata(scenario_cfg, low)
-            all_args.keep_start = 0
-            if all_args.model_dir:
-                state = torch.load(os.path.join(all_args.model_dir, "mix_pfsp_state.pt"),
-                                   map_location="cpu", weights_only=True)
-                all_args.keep_start = int(state["version"])
-            if int(all_args.num_env_steps) // all_args.buffer_size // all_args.n_rollout_threads <= all_args.keep_start:
-                parser.error("KEEP 总步数不足以执行下一轮更新")
-        except (ValueError, OSError, KeyError, RuntimeError) as error:
-            parser.error(str(error))
-    elif all_args.keep_opponent_dir:
-        parser.error("--keep-opponent-dir 只支持无武器 HierarchySelfplayKeep")
     if all_args.lowlevel_actor_path is not None:
         if not is_hierarchical_singlecombat:
             parser.error("--lowlevel-actor-path 仅支持分层 SingleCombat 场景")
@@ -274,6 +246,32 @@ def parse_args(args, parser):
             parser.error(str(error))
     elif is_hierarchical_singlecombat:
         all_args.lowlevel_actor_path = str(DEFAULT_LOWLEVEL_ACTOR_PATH)
+
+    if all_args.scenario_name == keep_targets.SCENARIO:
+        if all_args.use_prior:
+            parser.error("KEEP 训练需要按策略概率采样，不支持 --use-prior")
+        if all_args.keep_opponent_dir:
+            if not all_args.use_selfplay:
+                parser.error("--keep-opponent-dir 需要开启自博弈（--use-selfplay）")
+            if all_args.n_choose_opponents != 4 or all_args.n_rollout_threads % 4:
+                parser.error("--keep-opponent-dir 要求四组对手，训练环境数应为 4 的倍数")
+            if all_args.eval_interval < 1 or all_args.save_interval % all_args.eval_interval:
+                parser.error("--keep-opponent-dir 在统一换对手时保存，保存间隔须为评估间隔的整数倍")
+        try:
+            low = load_lowlevel_policy(all_args.lowlevel_actor_path)
+            all_args.keep_interface = keep_targets.metadata(scenario_cfg, low)
+            all_args.keep_start = 0
+            if all_args.model_dir and all_args.selfplay_algorithm == "mix_pfsp":
+                mix_state_path = os.path.join(all_args.model_dir, "mix_pfsp_state.pt")
+                if os.path.isfile(mix_state_path):
+                    state = torch.load(mix_state_path, map_location="cpu", weights_only=True)
+                    all_args.keep_start = int(state["version"])
+            if int(all_args.num_env_steps) // all_args.buffer_size // all_args.n_rollout_threads <= all_args.keep_start:
+                parser.error("KEEP 总步数不足以执行下一轮更新")
+        except (ValueError, OSError, KeyError, RuntimeError) as error:
+            parser.error(str(error))
+    elif all_args.keep_opponent_dir:
+        parser.error("--keep-opponent-dir 只支持无武器 HierarchySelfplayKeep")
     if all_args.heading_measurement_noise and all_args.heading_mixed_degradation:
         parser.error("--heading-measurement-noise 与 --heading-mixed-degradation 互斥，请只传其中之一")
     if all_args.heading_measurement_noise and (
@@ -297,7 +295,7 @@ def parse_args(args, parser):
             or not all_args.use_selfplay
         ):
             parser.error(
-                "本机与联合观测退化仅支持无武器 Selfplay、HierarchySelfplay 和 TacticalHierarchySelfplay 的 PPO 自博弈训练"
+                "本机与联合观测退化仅支持无武器 Selfplay、HierarchySelfplay、HierarchySelfplayKeep 和 TacticalHierarchySelfplay 的 PPO 自博弈训练"
             )
     if all_args.selfplay_ownship_degradation and all_args.combat_radar_degradation:
         parser.error("本机状态退化和雷达航迹退化互斥")

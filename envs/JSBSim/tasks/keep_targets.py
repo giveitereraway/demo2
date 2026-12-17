@@ -37,8 +37,8 @@ def grid(config):
 
 
 def metadata(config, lowlevel):
-    if lowlevel is None or lowlevel.memory_encoder != "igru":
-        raise ValueError("KEEP 需要显式指定第三章 DF-GRU 飞控")
+    if lowlevel is None:
+        raise ValueError("KEEP 需要加载有效的底层飞控策略")
     return dict(version=VERSION, feedback=list(FEEDBACK), keep=list(KEEP),
                 grid=[v.tolist() for v in grid(config)], lowlevel_sha256=fingerprint(lowlevel.state_dict()))
 

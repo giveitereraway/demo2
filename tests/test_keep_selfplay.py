@@ -181,8 +181,9 @@ def test_mixed_rollout_resume_and_evaluation(weights, tmp_path, monkeypatch):
     try:
         frozen = module.load_lowlevel_policy(CPU, actor_path=low)
         path = resumed / "actor_latest.pt"
-        with pytest.raises(ValueError, match="完成训练"):
-            module.load_controller("actor_a", first / path.name, SCENARIO, frozen, CPU)
+        # 放宽 keep_final.json 后允许加载未完训或中间快照，只要接口版本与底层飞控指纹一致。
+        unfinished = module.load_controller("actor_a", first / path.name, SCENARIO, frozen, CPU)
+        assert unfinished.keep_levels is not None
         a = module.load_controller("actor_a", path, SCENARIO, frozen, CPU)
         b = module.load_controller("actor_b", ref / path.name, "1v1/NoWeapon/Selfplay", None, CPU)
         module.validate_setup(ev, [a, b])
@@ -193,11 +194,13 @@ def test_mixed_rollout_resume_and_evaluation(weights, tmp_path, monkeypatch):
         report = module.build_summary(rows, tmp_path, controllers={"actor_a": a, "actor_b": b})
         assert report["keep_fingerprints"]["lowlevel"] == args.keep_interface["lowlevel_sha256"]
         assert report["keep_comparison"]["pairs"] == 2
+        # 放宽后允许评估任意端到端快照以及开启火炮；仍严格校验 KEEP 底层飞控指纹。
+        alt_b = module.load_controller("actor_b", ref / "actor_50.pt", "1v1/NoWeapon/Selfplay", None, CPU)
+        ev.task.use_artillery = True
+        module.validate_setup(ev, [a, alt_b])
+        ev.task.use_artillery = False
         with torch.no_grad():
-            next(b.actor.parameters()).add_(1.)
             next(frozen.parameters()).add_(1.)
-        with pytest.raises(ValueError, match="基线"):
-            module.validate_setup(ev, [a, b])
         with pytest.raises(ValueError):
             module.load_controller("actor_a", path, SCENARIO, frozen, CPU)
     finally:
@@ -226,6 +229,21 @@ def test_mixed_rollout_resume_and_evaluation(weights, tmp_path, monkeypatch):
     assert cli_report["keep_comparison"]["conditions"] == 2
     assert cli_report["keep_comparison"] == paired_summary(module.load_csv(output / "all_episodes.csv"),
                                                            module.SEED)["keep_comparison"]
+    assert cli_report["use_artillery"] is False
+
+    # 验证显式 --use-artillery true 与中间快照对手（如 actor_50.pt）可正常完成评估。
+    output_artillery = tmp_path / "cli_artillery"
+    module.main([
+        "--device", "cpu", "--actor-a-scenario-name", SCENARIO,
+        "--actor-a-path", str(path), "--actor-a-lowlevel-actor-path", str(low),
+        "--actor-b-path", str(ref / "actor_50.pt"), "--actor-b-scenario-name", "1v1/NoWeapon/Selfplay",
+        "--use-artillery", "true",
+        "--radar-degradation", "true", "--radar-levels", "0", "--num-episodes", "2",
+        "--output-dir", str(output_artillery), "--save-plots", "false", "--save-acmi", "false",
+    ])
+    artillery_report = module.load_summary(output_artillery / "summary.json")
+    assert artillery_report["use_artillery"] is True
+    assert artillery_report["num_episodes"] == 2
 
 
 def test_summary_pairs_across_conditions():
@@ -244,3 +262,120 @@ def test_summary_pairs_across_conditions():
     assert not result["meets_goal"]
     with pytest.raises(ValueError):
         paired_summary(rows[:-1], 8)
+
+
+def test_decoupled_keep_variants_default_lowlevel_and_degradation(tmp_path):
+    """验证解耦后的 HierarchySelfplayKeep（[8, 10, 6]）支持任意编码器/自博弈算法、默认底层飞控与观测退化。"""
+    # 1. 不传 --keep-opponent-dir、不传 --lowlevel-actor-path，使用 ppo + gru + fsp + 联合观测退化。
+    cli_fsp = (
+        "--env-name SingleCombat --scenario-name 1v1/NoWeapon/HierarchySelfplayKeep "
+        "--use-selfplay --selfplay-algorithm fsp --policy-loss clip --memory-encoder gru "
+        "--selfplay-joint-degradation --n-rollout-threads 2 --n-choose-opponents 2 "
+        "--log-interval 1 --eval-interval 1 --save-interval 1 --num-env-steps 16 --buffer-size 4 "
+        "--num-mini-batch 1 --ppo-epoch 1 --data-chunk-length 2 "
+        "--hidden-size 16 --act-hidden-size 16 --recurrent-hidden-size 16"
+    ).split()
+    args_fsp = parse_args(cli_fsp, get_config())
+    assert args_fsp.keep_interface["keep"] == [7, 9, 5]
+    assert args_fsp.lowlevel_actor_path.endswith("actor_heading.pt")
+
+    env_default = SingleCombatEnv(SCENARIO)
+    try:
+        assert env_default.observation_space.shape == (21,)
+        assert tuple(env_default.action_space.nvec.tolist()) == (8, 10, 6)
+    finally:
+        env_default.close()
+
+    # 2. 不传 --keep-opponent-dir 跑完整 mix_pfsp 短训，确认 direct_pool=None 且跑满预算写 keep_final.json。
+    cli_mix = (
+        "--env-name SingleCombat --scenario-name 1v1/NoWeapon/HierarchySelfplayKeep "
+        "--use-selfplay --selfplay-algorithm mix_pfsp --policy-loss clip --memory-encoder gru "
+        "--n-rollout-threads 2 --n-choose-opponents 2 --log-interval 1 --eval-interval 1 "
+        "--save-interval 1 --num-env-steps 16 --buffer-size 4 --num-mini-batch 1 --ppo-epoch 1 "
+        "--data-chunk-length 2 --hidden-size 16 --act-hidden-size 16 --recurrent-hidden-size 16"
+    ).split()
+    args_mix = parse_args(cli_mix, get_config())
+    run_dir = tmp_path / "keep_no_direct"
+    run_dir.mkdir()
+    train_envs = DummyVecEnv([lambda: short_env(args_mix.lowlevel_actor_path)] * 2)
+    eval_envs = DummyVecEnv([lambda: short_env(args_mix.lowlevel_actor_path)])
+    try:
+        runner = SelfplayJSBSimRunner(dict(
+            all_args=args_mix, envs=train_envs, eval_envs=eval_envs,
+            device=CPU, render_mode="txt", run_dir=run_dir,
+        ))
+        assert runner.direct_pool is None
+        assert list(runner.act_space.nvec) == [8, 10, 6]
+        runner.run()
+        assert (run_dir / "keep_final.json").is_file()
+        assert (run_dir / "actor_latest.pt").is_file()
+    finally:
+        train_envs.close()
+        eval_envs.close()
+
+    # 3. 传了 --keep-opponent-dir 但未开启自博弈或对手数不为 4 时仍应明确拦截。
+    with pytest.raises(SystemExit):
+        parse_args(cli_fsp + ["--keep-opponent-dir", str(run_dir)], get_config())
+    cli_no_sp = [tok for tok in cli_fsp if tok != "--use-selfplay"] + ["--n-rollout-threads", "4", "--n-choose-opponents", "4"]
+    with pytest.raises(SystemExit):
+        parse_args(cli_no_sp + ["--keep-opponent-dir", str(run_dir)], get_config())
+
+
+@pytest.mark.parametrize(
+    "algo,use_eval",
+    [
+        ("fsp", True),
+        ("sp", True),
+        ("pfsp", True),
+        ("fsp", False),
+    ],
+)
+def test_non_mix_selfplay_with_keep_opponent_dir(weights, tmp_path, algo, use_eval):
+    """验证 FSP / SP / PFSP 均可正常混入 --keep-opponent-dir 端到端冻结对手池并记录直控指标。"""
+    low, ref = weights
+    cli = (
+        f"--env-name SingleCombat --scenario-name {SCENARIO} "
+        f"--use-selfplay --selfplay-algorithm {algo} --policy-loss spo "
+        "--n-rollout-threads 4 --n-choose-opponents 4 --log-interval 1 --eval-interval 1 "
+        "--save-interval 1 --num-env-steps 64 --buffer-size 4 --num-mini-batch 1 --ppo-epoch 1 "
+        "--data-chunk-length 2 --n-eval-rollout-threads 1 --eval-episodes 4"
+    ).split()
+    if use_eval:
+        cli.append("--use-eval")
+    cli += SMALL + ["--lowlevel-actor-path", str(low), "--keep-opponent-dir", str(ref)]
+    args = parse_args(cli, get_config())
+
+    run_dir = tmp_path / f"{algo}_eval_{int(use_eval)}"
+    run_dir.mkdir()
+    torch.manual_seed(args.seed)
+
+    def training_env():
+        env = short_env(str(low))
+        env.set_initial_course(0, args.num_env_steps // args.n_rollout_threads)
+        return env
+
+    train_envs = DummyVecEnv([training_env] * 4)
+    eval_envs = DummyVecEnv([lambda: short_env(str(low))])
+    try:
+        runner = SelfplayJSBSimRunner(dict(
+            all_args=args, envs=train_envs, eval_envs=eval_envs,
+            device=CPU, render_mode="txt", run_dir=run_dir,
+        ))
+        assert runner.mix_pfsp is False
+        assert runner.direct_pool is not None
+        assert [s["step"] for s in runner.direct_pool.manifest["snapshots"]] == [24, 50, 75]
+        runner.run()
+
+        # 总预算 64 步 = 4 轮更新（每轮 16 步）；进度 >= 20% 后应激活并轮换端到端冻结对手组。
+        assert runner.direct_pool.group is not None
+        assert runner.direct_pool.rotation >= 2
+        assert len(runner.training_opponent_ids) == 4
+        assert runner.training_opponent_ids.count(None) == 1
+        assert runner.latest_metrics["direct_episodes"] > 0
+        assert 0.0 <= runner.latest_metrics["direct_score"] <= 1.0
+        assert "keep_altitude_rate" in runner.latest_metrics
+        assert (run_dir / "keep_final.json").is_file()
+        assert (run_dir / "actor_latest.pt").is_file()
+    finally:
+        train_envs.close()
+        eval_envs.close()

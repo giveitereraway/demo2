@@ -1,6 +1,7 @@
 #!/bin/sh
-# 1v1 无武器纯子目标分层自博弈训练脚本（MultiDiscrete([7, 9, 5])，按动作熵比例校准 entropy_coef=2.5e-3）
-# 新版 [8,10,6]：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 <底层权重> --keep-opponent-dir <端到端运行目录>
+# 1v1 无武器子目标分层自博弈训练脚本（默认 1v1/NoWeapon/HierarchySelfplayKeep，MultiDiscrete([8, 10, 6])，按动作熵比例校准 entropy_coef=2.5e-3）
+# 可选端到端混合对手池（兼容 sp|fsp|pfsp|mix_pfsp，默认自博弈算法仍为 fsp，需用 mix_pfsp 请显式传 --selfplay-algorithm mix_pfsp）：
+#   sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 <底层权重> --keep-opponent-dir <端到端运行目录> [--selfplay-algorithm mix_pfsp]
 # 续训时另传 --model-dir <分层运行目录>，NUM_ENV_STEPS 仍为原定总步数。
 # 纯 PPO（单帧 MLP）：   sh scripts/train_hierarchy_selfplay.sh ppo-mlp [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
 # PPO + GRU：            sh scripts/train_hierarchy_selfplay.sh ppo-gru [clean|mixed|radar|joint] [seed] [lowlevel_actor_path]
@@ -20,14 +21,19 @@
 # 自定义底层控制器权重（优先级：--lowlevel-actor-path > 第 4 位置参数 > LOWLEVEL_ACTOR_PATH > 默认 actor_heading.pt）：
 #   sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 --lowlevel-actor-path path/to/actor_best.pt --selfplay-algorithm mix_pfsp
 #
+# 切换动作空间（高层子目标网格由场景 YAML 决定，默认 [8, 10, 6] 带 KEEP 保持档）：
+#   默认 [8, 10, 6]：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+#   历史 [7, 9, 5]： SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+#   历史 [3, 5, 3]： SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay353 sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+#
 # 说明：
 # - clean 无退化；mixed 退化高层本机观测；radar 退化雷达航迹；joint 对两者使用同一退化档位。
 # - 支持环境变量覆盖：SEED、LOWLEVEL_ACTOR_PATH、NUM_ENV_STEPS、PPO_EPOCH、NUM_MINI_BATCH、ENTROPY_COEF、SELFPLAY_ALGO（sp|fsp|pfsp|mix_pfsp）、
-#   N_CHOOSE_OPPONENTS、N_EVAL_ROLLOUT_THREADS、EVAL_EPISODES、HISTORY_LENGTH、EXP_NAME。
+#   N_CHOOSE_OPPONENTS、N_EVAL_ROLLOUT_THREADS、EVAL_EPISODES、HISTORY_LENGTH、EXP_NAME、SCENARIO_NAME。
+# - 换动作空间续训时不能沿用旧权重直接 --model-dir：model_config.json 会校验观测/动作空间并报错。
 
 usage() {
-    echo "新版 KEEP：spo-igru [clean|radar] [seed] <底层权重> --keep-opponent-dir <端到端运行目录> [--model-dir <分层续训目录>]"
-    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>]"
+    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>] [--keep-opponent-dir <端到端运行目录>] [--model-dir <分层续训目录>]"
 }
 
 caller_pwd="$(pwd)"
@@ -164,7 +170,8 @@ eval_episodes="${EVAL_EPISODES:-32}"
 history_length="${HISTORY_LENGTH:-16}"
 
 env="SingleCombat"
-scenario="1v1/NoWeapon/HierarchySelfplay"
+# 默认 [8, 10, 6] KEEP 场景；SCENARIO_NAME 可切回 [7, 9, 5]（HierarchySelfplay）或 [3, 5, 3]（HierarchySelfplay353）。
+scenario="${SCENARIO_NAME:-1v1/NoWeapon/HierarchySelfplayKeep}"
 algo="ppo"
 
 case "$variant" in
@@ -263,12 +270,7 @@ if [ -n "$lowlevel_actor_path" ]; then
 fi
 
 if [ -n "$keep_dir" ]; then
-    if [ "$variant" != "spo-igru" ] || [ -z "$lowlevel_actor_path" ] || { [ "$observation" != "clean" ] && [ "$observation" != "radar" ]; }; then
-        usage >&2
-        exit 2
-    fi
     scenario="1v1/NoWeapon/HierarchySelfplayKeep"
-    selfplay_algo="mix_pfsp"
     set -- "$@" --keep-opponent-dir "$keep_dir"
 fi
 if [ -n "$resume_dir" ]; then
@@ -280,7 +282,7 @@ if [ "$selfplay_algo" = "fsp" ]; then
 else
     default_exp="1v1_hier_${variant}_${obs_tag}_${selfplay_algo}_${num_env_steps}"
 fi
-if [ -n "$keep_dir" ]; then default_exp="keep_${default_exp}"; fi
+if [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeep" ]; then default_exp="keep_${default_exp}"; fi
 exp="${EXP_NAME:-$default_exp}"
 lowlevel_display="${lowlevel_actor_path:-envs/JSBSim/model/actor_heading.pt (default)}"
 

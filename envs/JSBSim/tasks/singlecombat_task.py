@@ -442,8 +442,6 @@ class KeepSingleCombatTask(HierarchicalSingleCombatTask):
     """无武器专用。目标状态只在 reset 和执行动作时更新。"""
 
     def __init__(self, config):
-        if not getattr(config, "lowlevel_actor_path", None):
-            raise ValueError("KEEP 需要 --lowlevel-actor-path 显式指定原配飞控")
         super().__init__(config)
         self.levels = keep_targets.grid(config)
         self.interface = keep_targets.metadata(config, self.lowlevel_policy)

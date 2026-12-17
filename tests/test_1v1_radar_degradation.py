@@ -363,9 +363,11 @@ def test_action_smoothness_advantage_reset_summary_csv_and_new_plots(evaluation,
         env.seed(3)
         evaluation.reset_eval_env(env)
         env.advantage_steps[:] = [12, 7]
+        env.posture_margin_sum = 18.5
         env.score_steps = 25
         evaluation.reset_eval_env(env)
         assert env.advantage_steps.tolist() == [0, 0]
+        assert env.posture_margin_sum == 0.0
         assert env.score_steps == 0
     finally:
         env.close()

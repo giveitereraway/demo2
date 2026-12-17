@@ -157,7 +157,39 @@ HIERARCHICAL_SINGLECOMBAT_TASKS = frozenset({
 
 SELFPLAY_ADVANTAGE_ANGLE_RAD = np.deg2rad(30.0)
 SELFPLAY_ADVANTAGE_RANGE_M = 3000.0
+SELFPLAY_POSTURE_FAR_RANGE_M = 6000.0
 SELFPLAY_SCORE_PRIOR_STEPS = 20.0
+SELFPLAY_POSTURE_SCORE_SCALE = 4.0
+SELFPLAY_SCORE_VERSION = 3
+
+
+def selfplay_step_posture_margin(ao: float, ta: float, distance: float) -> float:
+    """计算单步连续空战态势净优势 [-1, 1]。
+
+    由几何关系 AO_enm = pi - TA_ego、TA_enm = pi - AO_ego 可得
+    0.5 * (cos(AO_ego) + cos(TA_ego)) = 0.5 * (cos(AO_ego) - cos(AO_enm))，
+    正追尾为 +1、被正追尾为 -1，对头/背离/平行均为 0。
+    距离权重在 3km 内为 1，3km–6km 线性衰减，超过 6km 归零。
+    """
+    if distance >= SELFPLAY_POSTURE_FAR_RANGE_M:
+        return 0.0
+    if distance <= SELFPLAY_ADVANTAGE_RANGE_M:
+        range_weight = 1.0
+    else:
+        range_weight = (SELFPLAY_POSTURE_FAR_RANGE_M - distance) / (
+            SELFPLAY_POSTURE_FAR_RANGE_M - SELFPLAY_ADVANTAGE_RANGE_M
+        )
+    return float(range_weight * 0.5 * (np.cos(ao) + np.cos(ta)))
+
+
+def selfplay_posture_score(posture_margin_sum: float, score_steps: int) -> float:
+    """将整局累计连续态势净优势经先验步数平滑后映射为 (0, 1) 零和胜分。"""
+    denom = float(score_steps) + float(SELFPLAY_SCORE_PRIOR_STEPS)
+    if denom <= 0.0:
+        return 0.5
+    mean_margin = float(posture_margin_sum) / denom
+    z = float(np.clip(SELFPLAY_POSTURE_SCORE_SCALE * mean_margin, -20.0, 20.0))
+    return float(1.0 / (1.0 + np.exp(-z)))
 
 
 class SingleCombatEnv(BaseEnv):
@@ -171,6 +203,7 @@ class SingleCombatEnv(BaseEnv):
         assert len(self.agents.keys()) == 2, f"{self.__class__.__name__} only supports 1v1 scenarios!"
         self.init_states = None
         self.advantage_steps = np.zeros(2, dtype=np.int64)
+        self.posture_margin_sum = 0.0
         self.score_steps = 0
         # 会执行BaseEnv的__init__方法，包括load_task(),load_simulator(),seed()
 
@@ -210,6 +243,7 @@ class SingleCombatEnv(BaseEnv):
     def reset(self) -> np.ndarray:
         self.current_step = 0
         self.advantage_steps = np.zeros(2, dtype=np.int64)
+        self.posture_margin_sum = 0.0
         self.score_steps = 0
         self.reset_simulators()
         self.task.reset(self)
@@ -223,9 +257,10 @@ class SingleCombatEnv(BaseEnv):
                 self.course_steps += 1
             target = self.task.targets[self.ego_ids[0]]
             info["target_change"] = np.abs(target.last_change)
-        # 基于 JSBSim 物理真值统计双方稳定咬尾优势步数，并在自动 reset 前写入终局计分。
+        # 基于 JSBSim 物理真值统计双方稳定咬尾优势步数与连续态势净优势，并在自动 reset 前写入终局计分。
         aircraft = [self.agents[uid] for uid in self.ego_ids + self.enm_ids]
         features = [np.concatenate((sim.get_position(), sim.get_velocity())) for sim in aircraft]
+        step_margins = [0.0, 0.0]
         for index in range(2):
             ao, ta, distance = get_AO_TA_R(features[index], features[1 - index])
             if (
@@ -234,26 +269,28 @@ class SingleCombatEnv(BaseEnv):
                 and distance <= SELFPLAY_ADVANTAGE_RANGE_M
             ):
                 self.advantage_steps[index] += 1
+            step_margins[index] = selfplay_step_posture_margin(ao, ta, distance)
+        # 显式反对称化，确保在极近距或浮点舍入边界下交换双方也严格满足零和。
+        self.posture_margin_sum = float(getattr(self, "posture_margin_sum", 0.0)) + 0.5 * (
+            step_margins[0] - step_margins[1]
+        )
         self.score_steps += 1
         if np.all(dones):
             alive = [bool(sim.is_alive) for sim in aircraft]
             occupancy = self.advantage_steps / max(self.score_steps, 1)
+            posture_margin_mean = float(self.posture_margin_sum) / max(self.score_steps, 1)
             use_artillery = bool(getattr(self.task, "use_artillery", False))
             if alive[0] != alive[1]:
                 score = float(alive[0])
             elif use_artillery or not all(alive):
                 score = 0.5
             else:
-                ego_adv = float(self.advantage_steps[0])
-                enm_adv = float(self.advantage_steps[1])
-                score = float(
-                    (ego_adv + 0.5 * SELFPLAY_SCORE_PRIOR_STEPS)
-                    / (ego_adv + enm_adv + SELFPLAY_SCORE_PRIOR_STEPS)
-                )
+                score = selfplay_posture_score(self.posture_margin_sum, self.score_steps)
             info["selfplay_result"] = {
                 "score": score,
                 "advantage_steps": [int(step_count) for step_count in self.advantage_steps],
                 "advantage_occupancy": [float(occ) for occ in occupancy],
+                "posture_margin_mean": posture_margin_mean,
                 "alive": alive,
                 "use_artillery": use_artillery,
                 "steps": int(self.score_steps),

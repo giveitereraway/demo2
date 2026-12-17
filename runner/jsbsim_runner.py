@@ -58,6 +58,8 @@ class JSBSimRunner(Runner):
                 obs, rewards, dones, infos = self.envs.step(actions)
                 if mix_pfsp:
                     self.record_mix_results(infos, dones)
+                elif getattr(self, "direct_pool", None):
+                    self.record_direct_results(infos, dones)
 
                 # Extra recorded information
                 for info in infos:
@@ -124,6 +126,15 @@ class JSBSimRunner(Runner):
             if (save_update % self.save_interval == 0 and (not mix_pfsp or save_update != 0)) or (episode == episodes - 1):
                 self.save(episode)
             if mix_pfsp and eval_update % self.eval_interval == 0 and episode < episodes - 1:
+                self.reset_opponent()
+            elif (
+                not mix_pfsp
+                and getattr(self, "direct_pool", None)
+                and not self.use_eval
+                and self.policy_pool
+                and (episode + 1) % self.eval_interval == 0
+                and episode < episodes - 1
+            ):
                 self.reset_opponent()
 
     def warmup(self):

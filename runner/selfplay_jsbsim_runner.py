@@ -46,33 +46,43 @@ class SelfplayJSBSimRunner(JSBSimRunner):
 
         # [Selfplay] allocate memory for opponent policy/data in training
         from algorithms.utils.selfplay import get_algorithm
-        self.selfplay_algo = get_algorithm(self.all_args.selfplay_algorithm)
-        self.mix_pfsp = self.all_args.selfplay_algorithm == "mix_pfsp"
+        args = self.all_args
+        self.selfplay_algo = get_algorithm(args.selfplay_algorithm)
+        self.mix_pfsp = args.selfplay_algorithm == "mix_pfsp"
         self.direct_pool = None
         if self.mix_pfsp:
-            args = self.all_args
             self.selfplay_algo = self.selfplay_algo(args.seed)
             self.mix_version = 0
             self.mix_next_id = 0
             self.mix_eval_rng = np.random.default_rng(args.seed + 1)
             from envs.JSBSim.utils.utils import parse_config
-            from envs.JSBSim.envs.singlecombat_env import SELFPLAY_SCORE_PRIOR_STEPS
+            from envs.JSBSim.envs.singlecombat_env import (
+                SELFPLAY_POSTURE_FAR_RANGE_M,
+                SELFPLAY_POSTURE_SCORE_SCALE,
+                SELFPLAY_SCORE_PRIOR_STEPS,
+                SELFPLAY_SCORE_VERSION,
+            )
             scene = parse_config(args.scenario_name)
             self.mix_protocol = {
                 "scenario": str(args.scenario_name),
                 "use_artillery": bool(getattr(scene, "use_artillery", False)),
-                "score_version": 2,
+                "score_version": int(SELFPLAY_SCORE_VERSION),
                 "prior_steps": float(SELFPLAY_SCORE_PRIOR_STEPS),
+                "posture_far_range_m": float(SELFPLAY_POSTURE_FAR_RANGE_M),
+                "posture_score_scale": float(SELFPLAY_POSTURE_SCORE_SCALE),
             }
             if getattr(args, "keep_interface", None):
-                from .keep_opponents import DirectPool
-                self.direct_pool = DirectPool(args.keep_opponent_dir, self.device, args.seed)
-                self.policy.model_config["keep_reference"] = self.direct_pool.manifest
-                self.mix_protocol.update(interface=args.keep_interface, reference=self.direct_pool.manifest,
+                self.mix_protocol.update(interface=args.keep_interface)
+        if getattr(args, "keep_interface", None) and args.keep_opponent_dir:
+            from .keep_opponents import DirectPool
+            self.direct_pool = DirectPool(args.keep_opponent_dir, self.device, args.seed)
+            self.policy.model_config["keep_reference"] = self.direct_pool.manifest
+            if self.mix_pfsp:
+                self.mix_protocol.update(reference=self.direct_pool.manifest,
                                          threads=self.n_rollout_threads, buffer=self.buffer_size,
                                          seed=args.seed, radar=args.combat_radar_degradation,
                                          reset_interval=self.eval_interval, total_steps=self.num_env_steps)
-                logging.info("KEEP 冻结对手 %s", self.direct_pool.manifest["snapshots"])
+            logging.info("KEEP 冻结对手 %s", self.direct_pool.manifest["snapshots"])
 
         assert self.num_opponents <= self.n_rollout_threads, \
             "Number of different opponents({}) must less than or equal to number of training threads({})!" \
@@ -209,7 +219,7 @@ class SelfplayJSBSimRunner(JSBSimRunner):
 
             # reset obs/rnn/mask and cumulative rewards
             if getattr(self, "direct_pool", None):
-                seeds = np.random.SeedSequence([self.all_args.seed, self.mix_version, 412, opponent_idx])
+                seeds = np.random.SeedSequence([self.all_args.seed, self._current_update_version(), 412, opponent_idx])
                 obs = self.eval_envs.reset(seeds=seeds.generate_state(self.n_eval_rollout_threads).tolist())
             else:
                 obs = self.eval_envs.reset()
@@ -391,6 +401,24 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         self.convergence_recorded = True
         logging.info("记录首次收敛：训练轮次 %d，步数 %d", episode + 1, self.total_num_steps)
 
+    def _current_update_version(self) -> int:
+        if getattr(self, "mix_pfsp", False):
+            return int(self.mix_version)
+        batch = max(1, int(self.buffer_size) * int(self.n_rollout_threads))
+        return int(getattr(self, "total_num_steps", 0) // batch)
+
+    def record_direct_results(self, infos, dones):
+        """非 Mix-PFSP 自博弈启用端到端冻结对手池时，记录目标变化与直控对局得分。"""
+        if not self.direct_pool:
+            return
+        self.direct_pool.changes.append(np.mean([info["target_change"] for info in infos], axis=0))
+        if self.direct_pool.group is None:
+            return
+        finished = np.all(dones.reshape(self.n_rollout_threads, -1), axis=1)
+        env_indices = self.opponent_env_split[self.direct_pool.group]
+        for env_index in env_indices[finished[env_indices]]:
+            self.direct_pool.record.append(infos[env_index]["selfplay_result"]["score"])
+
     def record_mix_results(self, infos, dones):
         """仅使用在线随机探索训练对局更新 Mix-PFSP 采样统计，与确定性评估解耦。"""
         finished = np.all(dones.reshape(self.n_rollout_threads, -1), axis=1)
@@ -491,37 +519,49 @@ class SelfplayJSBSimRunner(JSBSimRunner):
             temporary = path.with_suffix(".tmp")
             torch.save(state, temporary)
             temporary.replace(path)
-            if self.direct_pool:
-                # 只有达到预算内最后一个完整批次，才允许将 latest 用作最终对比。
-                batch = self.buffer_size * self.n_rollout_threads
-                if self.mix_version == self.num_env_steps // batch:
-                    from envs.JSBSim.tasks.keep_targets import fingerprint
-                    receipt = dict(budget=self.num_env_steps, steps=self.mix_version * batch, batch=batch,
-                                   sha256=fingerprint(state["actor"]))
-                    path.with_name("keep_final.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+            if getattr(self.all_args, "keep_interface", None):
+                # 达到预算内最后一个完整批次时记录完训回执，兼容带/不带 --keep-opponent-dir 的 KEEP 训练。
+                self._write_keep_final_receipt(state["actor"], self.mix_version)
             return
         policy_actor_state_dict = self.policy.actor.state_dict()
         # [Selfplay] save policy & performance
         torch.save(policy_actor_state_dict, str(self.save_dir) + f'/actor_{episode}.pt')
         self.policy_pool[str(episode)] = self.latest_elo
+        if getattr(self.all_args, "keep_interface", None) and episode >= 0:
+            self._write_keep_final_receipt(policy_actor_state_dict, episode + 1)
+
+    def _write_keep_final_receipt(self, actor_state_dict, completed_updates: int) -> None:
+        batch = self.buffer_size * self.n_rollout_threads
+        if completed_updates == self.num_env_steps // batch:
+            from envs.JSBSim.tasks.keep_targets import fingerprint
+            receipt = dict(
+                budget=self.num_env_steps,
+                steps=completed_updates * batch,
+                batch=batch,
+                sha256=fingerprint(actor_state_dict),
+            )
+            (Path(self.save_dir) / "keep_final.json").write_text(
+                json.dumps(receipt, indent=2), encoding="utf-8"
+            )
 
     def reset_opponent(self):
         mix_pfsp = getattr(self, "mix_pfsp", False)
+        update_version = self._current_update_version()
+        count = len(self.opponent_policy)
+        if self.direct_pool:
+            progress = update_version * self.buffer_size * self.n_rollout_threads / self.num_env_steps
+            self.direct_pool.select(progress, self.opponent_env_split)
+            if self.direct_pool.group is not None:
+                count -= 1
         if mix_pfsp:
-            count = len(self.opponent_policy)
-            if self.direct_pool:
-                progress = self.mix_version * self.buffer_size * self.n_rollout_threads / self.num_env_steps
-                self.direct_pool.select(progress, self.opponent_env_split)
-                if self.direct_pool.group is not None:
-                    count -= 1
             choose_opponents = self.selfplay_algo.choose_batch(
                 self.policy_pool, count, self.mix_version
             )
-            if self.direct_pool and self.direct_pool.group is not None:
-                choose_opponents.insert(self.direct_pool.group, None)
         else:
-            choose_opponents = [self.selfplay_algo.choose(self.policy_pool) for _ in self.opponent_policy]
-        load_kwargs = {"map_location": self.device, "weights_only": True} if mix_pfsp else {"weights_only": True}
+            choose_opponents = [str(self.selfplay_algo.choose(self.policy_pool)) for _ in range(count)]
+        if self.direct_pool and self.direct_pool.group is not None:
+            choose_opponents.insert(self.direct_pool.group, None)
+        load_kwargs = {"map_location": self.device, "weights_only": True}
         for policy, choose_idx in zip(self.opponent_policy, choose_opponents):
             if choose_idx is None:
                 continue
@@ -541,7 +581,7 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         # reset env
         if self.direct_pool:
             # 每次换对手按版本派生初态随机流，使断点续训与正常换组的开局一致。
-            seeds = np.random.SeedSequence([self.all_args.seed, self.mix_version, 411]).generate_state(
+            seeds = np.random.SeedSequence([self.all_args.seed, update_version, 411]).generate_state(
                 self.n_rollout_threads).tolist()
             obs = self.envs.reset(seeds=seeds)
         else:

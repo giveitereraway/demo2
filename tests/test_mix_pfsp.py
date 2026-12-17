@@ -13,9 +13,13 @@ from envs.JSBSim.envs.selfplay_observation import (
     SelfplayOwnshipDegradationEnv,
 )
 from envs.JSBSim.envs.singlecombat_env import (
+    SELFPLAY_POSTURE_FAR_RANGE_M,
     SELFPLAY_SCORE_PRIOR_STEPS,
+    SELFPLAY_SCORE_VERSION,
     SingleCombatEnv,
     SingleCombatRadarDegradationEnv,
+    selfplay_posture_score,
+    selfplay_step_posture_margin,
 )
 from envs.env_wrappers import DummyVecEnv, SubprocVecEnv
 from runner.selfplay_jsbsim_runner import SelfplayJSBSimRunner
@@ -122,19 +126,21 @@ def _fake_aircraft(position, velocity, alive=True):
 
 
 @pytest.mark.parametrize(
-    "artillery,alive,prev_adv,expected",
+    "artillery,alive,prev_adv,prev_margin,expected",
     [
-        (True, [True, True], [80, 0], 0.5),
-        (False, [False, True], [80, 0], 0.0),
-        (True, [True, False], [0, 80], 1.0),
-        (False, [False, False], [50, 10], 0.5),
-        # 无火炮双方存活：ego 稳定尾后追击（再加本步 +1 共 100 步），得分 = (100 + 10) / (100 + 0 + 20)
-        (False, [True, True], [99, 0], (100.0 + 0.5 * SELFPLAY_SCORE_PRIOR_STEPS) / (100.0 + SELFPLAY_SCORE_PRIOR_STEPS)),
-        # 双方均无咬尾且距离过远：得分严格为 0.5
-        (False, [True, True], [0, 0], 0.5),
+        (True, [True, True], [80, 0], 80.0, 0.5),
+        (False, [False, True], [80, 0], 80.0, 0.0),
+        (True, [True, False], [0, 80], -80.0, 1.0),
+        (False, [False, False], [50, 10], 40.0, 0.5),
+        # 无火炮双方存活：ego 稳定尾后追击（本步正追尾再 +1.0），连续态势分平滑趋近 1。
+        (False, [True, True], [99, 0], 99.0, selfplay_posture_score(100.0, 200)),
+        # 双方均无态势优势且距离超过远距阈值（8km >= 6km）：得分严格为 0.5。
+        (False, [True, True], [0, 0], 0.0, 0.5),
     ],
 )
-def test_smoothed_relative_advantage_score_and_zero_sum_symmetry(monkeypatch, artillery, alive, prev_adv, expected):
+def test_smoothed_relative_advantage_score_and_zero_sum_symmetry(
+    monkeypatch, artillery, alive, prev_adv, prev_margin, expected
+):
     from envs.JSBSim.envs.env_base import BaseEnv
 
     env = SingleCombatEnv.__new__(SingleCombatEnv)
@@ -147,6 +153,7 @@ def test_smoothed_relative_advantage_score_and_zero_sum_symmetry(monkeypatch, ar
     }
     env.task = SimpleNamespace(use_artillery=artillery)
     env.advantage_steps = np.asarray(prev_adv, dtype=np.int64)
+    env.posture_margin_sum = float(prev_margin)
     env.score_steps = 199
     monkeypatch.setattr(
         BaseEnv,
@@ -156,11 +163,62 @@ def test_smoothed_relative_advantage_score_and_zero_sum_symmetry(monkeypatch, ar
     result = env.step(None)[3]["selfplay_result"]
     assert result["score"] == pytest.approx(expected)
     assert result["alive"] == alive
+    assert "posture_margin_mean" in result
 
-    # 验证无火炮存活对局交换双方优势步数后严格满足 s_ego + s_enm == 1。
-    ego_s = (75.0 + 0.5 * SELFPLAY_SCORE_PRIOR_STEPS) / (75.0 + 15.0 + SELFPLAY_SCORE_PRIOR_STEPS)
-    enm_s = (15.0 + 0.5 * SELFPLAY_SCORE_PRIOR_STEPS) / (15.0 + 75.0 + SELFPLAY_SCORE_PRIOR_STEPS)
-    assert ego_s + enm_s == pytest.approx(1.0)
+    # 回归验证：即使双方均未落入 30° 窄咬尾窗（advantage_steps=[0,0]），
+    # 存在持续角度优势时（例如 ego AO=60°、对手 AO=110°）无火炮终局分仍能稳定区分强弱且严格零和。
+    step_ego = selfplay_step_posture_margin(np.deg2rad(60.0), np.deg2rad(70.0), 1800.0)
+    step_enm = selfplay_step_posture_margin(np.deg2rad(110.0), np.deg2rad(120.0), 1800.0)
+    assert step_ego > 0.3
+    assert step_ego + step_enm == pytest.approx(0.0)
+    score_ego = selfplay_posture_score(step_ego * 1000.0, 1000)
+    score_enm = selfplay_posture_score(step_enm * 1000.0, 1000)
+    assert score_ego > 0.75
+    assert score_ego + score_enm == pytest.approx(1.0)
+
+    # 验证对头、平行与远距（>=6km）均严格中性 0，3km–6km 线性衰减。
+    assert selfplay_step_posture_margin(0.0, np.pi, 1500.0) == pytest.approx(0.0)
+    assert selfplay_step_posture_margin(np.pi / 2, np.pi / 2, 1500.0) == pytest.approx(0.0)
+    assert selfplay_step_posture_margin(0.0, 0.0, SELFPLAY_POSTURE_FAR_RANGE_M) == pytest.approx(0.0)
+    assert selfplay_step_posture_margin(0.0, 0.0, 4500.0) == pytest.approx(0.5)
+
+
+def test_unarmed_posture_score_distinguishes_outside_narrow_cone_and_swaps_zero_sum(monkeypatch):
+    """验证双方均未落入 30° 窄咬尾窗时，SingleCombatEnv 仍能按真实几何优势给出严格零和的区分胜分。"""
+    from envs.JSBSim.envs.env_base import BaseEnv
+
+    monkeypatch.setattr(
+        BaseEnv,
+        "step",
+        lambda self, action: (None, None, np.ones((2, 1), dtype=bool), {}),
+    )
+
+    def _run_pair(pos_a, vel_a, pos_b, vel_b):
+        env = SingleCombatEnv.__new__(SingleCombatEnv)
+        env.ego_ids, env.enm_ids = ["A0100"], ["B0100"]
+        env._jsbsims = {
+            "A0100": _fake_aircraft(pos_a, vel_a, True),
+            "B0100": _fake_aircraft(pos_b, vel_b, True),
+        }
+        env.task = SimpleNamespace(use_artillery=False)
+        env.advantage_steps = np.zeros(2, dtype=np.int64)
+        env.posture_margin_sum = 0.0
+        env.score_steps = 0
+        return env.step(None)[3]["selfplay_result"]
+
+    # A 朝北偏东 45° 指向 B（AO=45° > 30°），B 朝正东偏离（TA=90° > 30°），距离 1500m：
+    # 双方均不满足 30° 窄咬尾窗，但 A 具备明确几何优势。
+    pos_a, vel_a = [0.0, 0.0, 0.0], [200.0 * np.cos(np.pi / 4), 200.0 * np.sin(np.pi / 4), 0.0]
+    pos_b, vel_b = [1500.0, 0.0, 0.0], [0.0, 200.0, 0.0]
+    res_ab = _run_pair(pos_a, vel_a, pos_b, vel_b)
+    res_ba = _run_pair(pos_b, vel_b, pos_a, vel_a)
+
+    assert res_ab["advantage_steps"] == [0, 0]
+    assert res_ab["posture_margin_mean"] > 0.3
+    assert res_ab["score"] > 0.5
+    assert res_ba["score"] < 0.5
+    assert res_ab["score"] + res_ba["score"] == pytest.approx(1.0)
+    assert res_ab["posture_margin_mean"] + res_ba["posture_margin_mean"] == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize(
@@ -252,6 +310,7 @@ def test_training_decoupled_eval_and_resume(tmp_path, scenario, vector_type, joi
             for key in runner.policy_pool
         }
         state = torch.load(tmp_path / "first" / "mix_pfsp_state.pt", weights_only=True)
+        assert state["protocol"]["score_version"] == SELFPLAY_SCORE_VERSION
 
         args.model_dir = str(tmp_path / "first")
         args.use_eval = False

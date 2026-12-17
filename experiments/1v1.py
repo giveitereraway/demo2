@@ -285,7 +285,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--experiment-name", default=EXPERIMENT_NAME)
     parser.add_argument("--eval-scenario-name", default=EVAL_SCENARIO_NAME)
     parser.add_argument("--use-artillery", type=str_to_bool, nargs="?", const=True,
-                        help="支持 true/false。KEEP 固定关闭，其他 NoWeapon 默认开启，其余场景沿用 YAML")
+                        help="支持 true/false。未指定时 KEEP 默认关闭，其他 NoWeapon 默认开启，其余场景沿用 YAML")
     parser.add_argument("--actor-a-path", default=ACTOR_A_PATH, help="Actor A 的权重文件路径")
     parser.add_argument("--actor-a-scenario-name", default=ACTOR_A_SCENARIO_NAME)
     parser.add_argument("--actor-b-path", default=ACTOR_B_PATH, help="Actor B 的权重文件路径")
@@ -728,18 +728,11 @@ def load_controller(
         keep_config = json.loads(actor_path.with_name("model_config.json").read_text(encoding="utf-8"))
         if keep_config.get("keep_interface") != keep_targets.metadata(parse_config(scenario_name), lowlevel_policy):
             raise ValueError("KEEP 接口版本、子目标网格、反馈顺序或底层权重指纹不匹配")
-        receipt = actor_path.with_name("keep_final.json")
-        if not receipt.is_file():
-            raise ValueError("缺少 keep_final.json，无法确认 KEEP 已完成训练")
-        final = json.loads(receipt.read_text(encoding="utf-8"))
         actor_env = SingleCombatEnv(scenario_name, lowlevel_actor_path=lowlevel_policy._actor_path)
     else:
         actor_env = SingleCombatEnv(scenario_name)
     try:
         state_dict = torch.load(str(actor_path), map_location=device, weights_only=True)
-        if keep and (final["steps"] != final["budget"] // final["batch"] * final["batch"]
-                     or final["sha256"] != keep_targets.fingerprint(state_dict)):
-            raise ValueError("KEEP 权重与完训记录不一致")
         task_name = getattr(actor_env.config, "task", "")
         family = task_family(task_name)
         obs_dim = int(actor_env.observation_space.shape[0])
@@ -864,17 +857,9 @@ def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController])
     keep = [c for c in controllers if getattr(c, "keep_levels", None) is not None]
     if keep:
         direct = [c for c in controllers if not c.is_hierarchical]
-        if (len(direct) != 1 or not SWAP_ACTOR_ORDER or NUM_EPISODES < 2 or NUM_EPISODES % 2
-                or INITIAL_STATE_MODE != "random" or env.task.use_artillery):
-            raise ValueError("KEEP 最终比较需要无武器端到端对手、随机初态、交替换边及偶数局")
-        if any(c.path.name != "actor_latest.pt" for c in controllers):
-            raise ValueError("KEEP 最终比较仅使用双方 actor_latest.pt")
-        reference = keep[0].keep_reference or {}
-        if reference.get("final_sha256") != keep_targets.fingerprint(direct[0].actor.state_dict()):
-            raise ValueError("端到端最终权重与训练时锁定的基线不一致")
-        config_file = direct[0].path.with_name("model_config.json")
-        if not config_file.is_file() or json.loads(config_file.read_text(encoding="utf-8")) != reference.get("model_config"):
-            raise ValueError("端到端模型配置与训练时锁定的基线不一致")
+        if (len(keep) != 1 or len(direct) != 1 or not SWAP_ACTOR_ORDER
+                or NUM_EPISODES < 2 or NUM_EPISODES % 2 or INITIAL_STATE_MODE != "random"):
+            raise ValueError("KEEP 评估需要一名无武器端到端对手、随机初态、交替换边及偶数局")
     eval_task = getattr(env.config, "task", "")
     if eval_task not in DIRECT_EVAL_TASKS:
         raise ValueError(
@@ -986,6 +971,8 @@ def reset_eval_env(env: SingleCombatEnv) -> np.ndarray:
     env.current_step = 0
     if hasattr(env, "advantage_steps"):
         env.advantage_steps = np.zeros(2, dtype=np.int64)
+    if hasattr(env, "posture_margin_sum"):
+        env.posture_margin_sum = 0.0
     if hasattr(env, "score_steps"):
         env.score_steps = 0
 
@@ -2622,11 +2609,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         for side in ("a", "b"):
             if getattr(args, f"actor_{side}_scenario_name") != keep_targets.SCENARIO:
                 continue
-            if args.use_artillery:
-                parser.error("KEEP 仅支持无武器评估")
-            args.use_artillery = False
-            if not (getattr(args, f"actor_{side}_lowlevel_actor_path") or args.lowlevel_actor_path):
-                parser.error(f"KEEP 需要 --actor-{side}-lowlevel-actor-path 显式指定训练时的飞控")
+            if args.use_artillery is None:
+                args.use_artillery = False
     apply_cli_args(args)
 
     if PLOT_ONLY_RESULT_DIR is not None:

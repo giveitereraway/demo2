@@ -490,6 +490,25 @@ class TestSingleCombatEnv:
         finally:
             env_base.close()
 
+        # 4. 显式复现 [3, 5, 3] 动作空间的训练场景（训练脚本配合 SCENARIO_NAME 使用）。
+        env_353 = SingleCombatEnv("1v1/NoWeapon/HierarchySelfplay353")
+        try:
+            assert tuple(env_353.action_space.nvec.tolist()) == (3, 5, 3)
+            np.testing.assert_allclose(env_353.task.norm_delta_altitude, [0.1, 0.0, -0.1], atol=1e-6)
+            np.testing.assert_allclose(
+                env_353.task.norm_delta_heading,
+                np.deg2rad([-30.0, -15.0, 0.0, 15.0, 30.0]),
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(env_353.task.norm_delta_velocity, [0.05, 0.0, -0.05], atol=1e-6)
+            env_353.seed(0)
+            obs_353 = env_353.reset()
+            assert obs_353.shape == (2, 15)
+            obs_353b, _, _, _ = env_353.step(np.array([[2, 4, 2], [0, 0, 0]], dtype=np.int64))
+            assert np.isfinite(obs_353b).all()
+        finally:
+            env_353.close()
+
     def test_shoot_missile_respects_launch_window(self):
         env = SingleCombatEnv("1v1/ShootMissile/Selfplay")
         try:
