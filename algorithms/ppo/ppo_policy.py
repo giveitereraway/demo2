@@ -35,11 +35,13 @@ class PPOPolicy:
         }
         interface = getattr(args, "keep_interface", None)
         if interface is not None:
+            from envs.JSBSim.tasks.keep_targets import INITIAL_KEEP_PROB
+
             self.model_config["keep_interface"] = interface
             # 只初始化新模型。加载快照时参数按原值整体覆盖。
             with torch.no_grad():
                 for head, n in zip(self.actor.act.action_outs, interface["keep"]):
-                    head.logits_net.bias[n] = math.log(n * 0.70 / 0.30)
+                    head.logits_net.bias[n] = math.log(n * INITIAL_KEEP_PROB / (1.0 - INITIAL_KEEP_PROB))
         if self.actor.memory_encoder == "temporal_attention":
             self.model_config.update(history_length=args.history_length,
                                      attention_hidden_size=args.attention_hidden_size,

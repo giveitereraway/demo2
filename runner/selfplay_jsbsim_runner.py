@@ -82,7 +82,15 @@ class SelfplayJSBSimRunner(JSBSimRunner):
                                          threads=self.n_rollout_threads, buffer=self.buffer_size,
                                          seed=args.seed, radar=args.combat_radar_degradation,
                                          reset_interval=self.eval_interval, total_steps=self.num_env_steps)
-            logging.info("KEEP 冻结对手 %s", self.direct_pool.manifest["snapshots"])
+            logging.info(
+                "KEEP 冻结端到端滑窗对手池：%d 份快照（%s ~ %s，区间 %.0f%%~%.0f%%，窗宽 %.0f%%）",
+                self.direct_pool.manifest["count"],
+                self.direct_pool.manifest["name_range"][0],
+                self.direct_pool.manifest["name_range"][1],
+                self.direct_pool.manifest["min_fraction"] * 100.0,
+                self.direct_pool.manifest["max_fraction"] * 100.0,
+                self.direct_pool.manifest["window_width"] * 100.0,
+            )
 
         assert self.num_opponents <= self.n_rollout_threads, \
             "Number of different opponents({}) must less than or equal to number of training threads({})!" \
@@ -570,6 +578,17 @@ class SelfplayJSBSimRunner(JSBSimRunner):
             )
             policy.prep_rollout()
         logging.info(f" Choose opponents {choose_opponents} for training")
+        if self.direct_pool and self.direct_pool.group is not None:
+            lo, hi = self.direct_pool.current_window
+            snap = self.direct_pool.current_snapshot
+            logging.info(
+                " KEEP 端到端冻结对手：组 %d，滑窗 [%.1f%%, %.1f%%]，抽中 %s（%.1f%%）",
+                self.direct_pool.group,
+                lo * 100.0,
+                hi * 100.0,
+                snap["name"],
+                snap["fraction"] * 100.0,
+            )
         self.training_opponent_ids = list(choose_opponents)
 
         # clear buffer

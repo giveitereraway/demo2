@@ -67,7 +67,7 @@ def model_scenario(model_path: Path) -> str:
     dimensions = tuple(value.shape[0] for _, value in heads)
     if dimensions == (41, 41, 41, 30):
         return SCENARIOS[0]
-    if dimensions == (8, 10, 6):
+    if dimensions in {tuple(n + 1 for n in keep_targets.KEEP), (8, 10, 6)}:
         return keep_targets.SCENARIO
     if dimensions in {(3, 5, 3), (3, 7, 5), (7, 9, 5)}:
         return SCENARIOS[1]

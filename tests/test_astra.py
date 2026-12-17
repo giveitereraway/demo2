@@ -9,7 +9,7 @@ from gymnasium import spaces
 
 from agent_system.commands import VisualizeConfig, build_visualize_command
 from agent_system.flight_control import FlightTasks
-from agent_system.flight_plan import check_targets, parse_plan
+from agent_system.flight_plan import check_targets, parse_command, parse_plan
 from agent_system.routing import keyword_route
 from algorithms.ppo.ppo_policy import PPOPolicy
 from config import get_config
@@ -173,6 +173,129 @@ def test_hold_side_overtake_and_leave_execution():
     assert "完成" in tasks.update(own, leader, target) and not tasks.steps
 
 
+def test_compound_relative_if_else_until_and_command_parsing():
+    # 复合条件（与 / 或 / 非）与两机相对差值
+    p_all = parse_plan("如果A高度超过6500米且距离小于2公里，就爬升300米")
+    assert p_all == [{
+        "when": {"all": [
+            {"subject": "A", "field": "altitude_m", "op": ">", "value": 6500.0},
+            {"subject": "A", "field": "distance_m", "op": "<", "value": 2000.0},
+        ]},
+        "climb_m": 300.0,
+    }]
+    p_any = parse_plan("如果本机速度低于200米每秒或高度低于5000米，就大幅加速")
+    assert p_any[0]["when"] == {"any": [
+        {"subject": "SELF", "field": "speed_mps", "op": "<", "value": 200.0},
+        {"subject": "SELF", "field": "altitude_m", "op": "<", "value": 5000.0},
+    ]}
+    assert p_any[0]["accelerate_mps"] == 30
+    p_not = parse_plan("如果A没有爬升，就右转20度")
+    assert p_not == [{"when": {"not": {"subject": "A", "field": "vertical_mps", "op": ">", "value": 1}}, "turn_deg": 20.0}]
+
+    # 两机差值 + LLM 语义等价（A - SELF > 20 与 SELF - A < -20）
+    p_diff = parse_plan("如果我比A慢20米每秒，就加速20米每秒")
+    assert p_diff == [{
+        "when": {"subject": "SELF", "compare_to": "A", "field": "speed_mps", "op": "<", "value": -20.0},
+        "accelerate_mps": 20.0,
+    }]
+    equiv_llm = SimpleNamespace(chat=lambda *a, **k: json.dumps([{
+        "when": {"subject": "A", "compare_to": "SELF", "field": "speed_mps", "op": ">", "value": 20},
+        "accelerate_mps": 20,
+    }]))
+    assert parse_plan("如果我比A慢20米每秒，就加速20米每秒", equiv_llm)[0]["when"]["subject"] == "A"
+
+    # 条件分支 if-else 与 过程终止 until
+    p_branch = parse_plan("如果A比我高200米，就爬升300米，否则右转20度")
+    assert p_branch == [{
+        "if": {"subject": "A", "compare_to": "SELF", "field": "altitude_m", "op": ">", "value": 200.0},
+        "then": [{"climb_m": 300.0}],
+        "else": [{"turn_deg": 20.0}],
+    }]
+    p_until = parse_plan("持续跟随A直到距离小于1200米，再远离A")
+    assert p_until == [
+        {"follow": "A", "until": {"subject": "A", "field": "distance_m", "op": "<", "value": 1200.0}},
+        {"leave": "A"},
+    ]
+    assert parse_plan("保持平飞直到A高度超过6200米") == [
+        {"until": {"subject": "A", "field": "altitude_m", "op": ">", "value": 6200.0}}
+    ]
+    with pytest.raises(ValueError, match="领机 B"):
+        check_targets(parse_plan("如果B比我高200米，就爬升300米，否则右转20度"), {"A"})
+
+    # 队列增量编辑与状态查询（同时保证常规命令不被误判）
+    assert parse_command("在后面追加左转30度") == {"op": "append", "steps": [{"turn_deg": -30.0}]}
+    assert parse_command("跳过当前步骤") == {"op": "skip"}
+    assert parse_command("取消后续步骤") == {"op": "trim"}
+    assert parse_command("把当前步的目标高度改成6500米") == {"op": "modify", "patch": {"altitude_m": 6500.0}}
+    assert parse_command("保持时间改为20秒") == {"op": "modify", "patch": {"seconds": 20.0}}
+    assert parse_command("现在本机多高？") == {"op": "query", "topic": "self"}
+    assert parse_command("A在我什么方位？") == {"op": "query", "topic": "leader", "target": "A"}
+    assert parse_command("当前剩余什么任务？") == {"op": "query", "topic": "queue"}
+    assert parse_command("汇报当前状态") == {"op": "query", "topic": "all"}
+    assert parse_command("高度调整到6000米") == {"op": "replace", "steps": [{"altitude_m": 6000.0}]}
+    assert parse_command("高度6000米") == {"op": "replace", "steps": [{"altitude_m": 6000.0}]}
+
+
+def test_compound_branch_until_queue_edit_and_query_execution():
+    # 1. if-else 即时判定（命中主分支 vs 命中否则分支，均不阻塞等待）
+    own, leader, tasks = Aircraft(), Aircraft(), FlightTasks()
+    target = keep.TargetState(None, own)
+    branch_plan = parse_plan("如果A比我高200米，就爬升300米，否则右转20度")
+    leader.values[0] = 6300.0
+    assert "主分支" in tasks.update(own, leader, target, branch_plan)
+    assert target.target[0] == 6300.0 and tasks.wait_since is None
+    leader.values[0] = 6000.0
+    assert "否则分支" in tasks.update(own, leader, target, branch_plan)
+    assert target.target[1] == pytest.approx(10.0) and tasks.wait_since is None
+
+    # 2. 复合条件等待（all 须同时满足）+ until 过程终止
+    own, leader, tasks = Aircraft(-2000, 0), Aircraft(), FlightTasks()
+    target = keep.TargetState(None, own)
+    plan = parse_plan("如果A高度超过6500米且距离小于1500米，就爬升200米")
+    assert "等待" in tasks.update(own, leader, target, plan)
+    own.now, leader.values[0] = 1, 6600.0  # 距离仍为 2000，不满足
+    tasks.update(own, leader, target)
+    assert tasks.wait_since == 0
+    own.now, own.position[0] = 2, -1000.0  # 两个条件同时满足
+    tasks.update(own, leader, target)
+    assert tasks.wait_since is None and target.target[0] == 6200.0
+
+    # until 提前中止：持续跟随 A 直到距离 < 1200 米，再右转 20 度
+    own, leader, tasks = Aircraft(-2000, 0), Aircraft(), FlightTasks()
+    target = keep.TargetState(None, own)
+    until_plan = parse_plan("持续跟随A直到距离小于1200米，再右转20度")
+    assert "直到" in tasks.update(own, leader, target, until_plan)
+    own.now = 50  # 超过 10 秒仍持续跟随（未被误加默认 10 秒）
+    tasks.update(own, leader, target)
+    assert len(tasks.steps) == 2
+    own.now, own.position[0] = 51, -1000.0
+    assert "目标" in tasks.update(own, leader, target)
+    assert len(tasks.steps) == 1 and target.target[1] == pytest.approx(10.0)
+
+    # 3. 队列增量编辑（append / modify / trim / skip）与不打断飞行的实时状态查询
+    own, leader, tasks = Aircraft(-1000, 0), Aircraft(), FlightTasks()
+    own.values = [6000.0, 0.0, 240.0]
+    leader.values = [6200.0, 0.0, 250.0]
+    target = keep.TargetState(None, own)
+    tasks.update(own, leader, target, parse_command("爬升300米，再右转20度"))
+    assert len(tasks.steps) == 2
+
+    # 查询不打断任务，且返回实时遥测与领机方位
+    reply = tasks.update(own, leader, target, parse_command("汇报当前状态"))
+    assert "高度 6000 米" in reply and "正前方 1000 米" in reply and "+200 米" in reply and "共 2 步" in reply
+    assert len(tasks.steps) == 2 and target.target[0] == 6300.0
+
+    # 追加 -> 修改当前步高度 -> 取消后续 -> 跳过最后一步恢复自主
+    assert "追加 1 步" in tasks.update(own, leader, target, parse_command("在后面追加左转30度"))
+    assert len(tasks.steps) == 3
+    assert "已修改当前步骤" in tasks.update(own, leader, target, parse_command("把当前步的目标高度改成6500米"))
+    assert target.target[0] == 6500.0 and len(tasks.steps) == 3
+    assert "取消后续 2 步" in tasks.update(own, leader, target, parse_command("取消后续步骤"))
+    assert len(tasks.steps) == 1
+    assert "恢复自主" in tasks.update(own, leader, target, parse_command("跳过当前步骤"))
+    assert not tasks.steps
+
+
 class Aircraft:
     now = 0
     is_alive = True
@@ -293,7 +416,7 @@ def models(tmp_path):
 
         low, pilot = make("low", 12, LOWLEVEL_ACT_SPACE)
         interface = keep.metadata(parse_config(keep.SCENARIO), pilot)
-        high, _ = make("high", 21, spaces.MultiDiscrete([8, 10, 6]), interface)
+        high, _ = make("high", 21, spaces.MultiDiscrete([6, 6, 4]), interface)
         yield high, low
     finally:
         torch.set_num_threads(threads)
@@ -339,7 +462,7 @@ def test_astra_with_keep(models, tmp_path):
         pilot.plan = []
         sim.step()
         assert pilot.record["source"] == "keep" and pilot.policy._step_count == 2
-        assert pilot.record["actor"] == [7, 9, 5]
+        assert pilot.record["actor"] == [5, 5, 3]
         np.testing.assert_allclose(pilot.record["target"], pilot.record["state"])
     finally:
         sim.close()

@@ -10,11 +10,12 @@ from algorithms.ppo.ppo_policy import PPOPolicy
 from algorithms.ppo.ppo_trainer import get_num_action_heads
 from config import get_config
 from envs.JSBSim.envs import SingleCombatEnv
-from envs.JSBSim.tasks.keep_targets import KEEP, SCENARIO, TargetState, grid, random_fraction
+from envs.JSBSim.tasks.keep_targets import INITIAL_KEEP_PROB, KEEP, SCENARIO, TargetState, fingerprint, grid, random_fraction
 from envs.JSBSim.tasks.singlecombat_task import LOWLEVEL_ACT_SPACE
 from envs.JSBSim.utils.utils import parse_config
 from envs.env_wrappers import DummyVecEnv
 from experiments.keep_pairing import paired_summary
+from runner.keep_opponents import DirectPool, sliding_window
 from runner.selfplay_jsbsim_runner import SelfplayJSBSimRunner
 from scripts.train.train_jsbsim import parse_args
 
@@ -37,15 +38,15 @@ def test_target_lifetime_and_wrap():
     sim = Sim()
     state = TargetState(grid(parse_config(SCENARIO)), sim)
     np.testing.assert_array_equal(state.update(KEEP, sim), 0.)
-    np.testing.assert_allclose(state.update([4, 7, 4], sim), [.15, np.deg2rad(10), .2])
-    np.testing.assert_allclose(state.target, [5150., 8., 308.])
+    np.testing.assert_allclose(state.update([3, 3, 2], sim), [.45, np.deg2rad(7), .10])
+    np.testing.assert_allclose(state.target, [5450., 5., 274.])
     sim.now = .2
     sim.values = [5050., 2., 250.]
     obs = state.observation(np.arange(15), sim)
     np.testing.assert_array_equal(obs, state.observation(np.arange(15), sim))
-    np.testing.assert_allclose(obs[15:], [.1, np.deg2rad(6), 58/340., 1/6., 1/6., 1/6.])
-    np.testing.assert_allclose(state.update([7, 4, 5], sim), [.1, 0., 58/340.])
-    np.testing.assert_allclose(state.last_change, [0., -6., 0.])
+    np.testing.assert_allclose(obs[15:], [.4, np.deg2rad(3), 24/340., 1/6., 1/6., 1/6.])
+    np.testing.assert_allclose(state.update([5, 2, 3], sim), [.4, 0., 24/340.])
+    np.testing.assert_allclose(state.last_change, [0., -3., 0.])
     sim.now = .4
     np.testing.assert_allclose(state.observation(np.zeros(15), sim)[18:], [2/7., 1/6., 2/7.])
     np.testing.assert_allclose([random_fraction(p) for p in [0., .1, .2, .4, .6, 1.]], [0, .25, .5, .75, 1, 1])
@@ -115,12 +116,15 @@ def test_mixed_rollout_resume_and_evaluation(weights, tmp_path, monkeypatch):
     run = build(first, parse_args(cli, get_config()))
     try:
         assert run.obs_space.shape == (21,)
-        assert list(run.act_space.nvec) == [8, 10, 6]
+        assert list(run.act_space.nvec) == [6, 6, 4]
         assert get_num_action_heads(run.act_space) == 3
-        assert [s["step"] for s in run.direct_pool.manifest["snapshots"]] == [24, 50, 75]
+        assert run.direct_pool.manifest["strategy"] == "linear_window"
+        assert run.direct_pool.manifest["count"] == 3
+        assert [c["step"] for c in run.direct_pool.candidates] == [24, 50, 75]
+        assert INITIAL_KEEP_PROB == pytest.approx(.40)
         for head in run.policy.actor.act.action_outs:
-            assert head.logits_net.bias.softmax(0)[-1].item() == pytest.approx(.7)
-        assert all(not p.requires_grad for a in run.direct_pool.actors for p in a.parameters())
+            assert head.logits_net.bias.softmax(0)[-1].item() == pytest.approx(INITIAL_KEEP_PROB)
+        assert all(not p.requires_grad for p in run.direct_pool.actor.parameters())
         save = run.save
 
         def interrupt(episode):
@@ -265,7 +269,7 @@ def test_summary_pairs_across_conditions():
 
 
 def test_decoupled_keep_variants_default_lowlevel_and_degradation(tmp_path):
-    """验证解耦后的 HierarchySelfplayKeep（[8, 10, 6]）支持任意编码器/自博弈算法、默认底层飞控与观测退化。"""
+    """验证解耦后的 HierarchySelfplayKeep（[6, 6, 4]）支持任意编码器/自博弈算法、默认底层飞控与观测退化。"""
     # 1. 不传 --keep-opponent-dir、不传 --lowlevel-actor-path，使用 ppo + gru + fsp + 联合观测退化。
     cli_fsp = (
         "--env-name SingleCombat --scenario-name 1v1/NoWeapon/HierarchySelfplayKeep "
@@ -276,13 +280,13 @@ def test_decoupled_keep_variants_default_lowlevel_and_degradation(tmp_path):
         "--hidden-size 16 --act-hidden-size 16 --recurrent-hidden-size 16"
     ).split()
     args_fsp = parse_args(cli_fsp, get_config())
-    assert args_fsp.keep_interface["keep"] == [7, 9, 5]
+    assert args_fsp.keep_interface["keep"] == [5, 5, 3]
     assert args_fsp.lowlevel_actor_path.endswith("actor_heading.pt")
 
     env_default = SingleCombatEnv(SCENARIO)
     try:
         assert env_default.observation_space.shape == (21,)
-        assert tuple(env_default.action_space.nvec.tolist()) == (8, 10, 6)
+        assert tuple(env_default.action_space.nvec.tolist()) == (6, 6, 4)
     finally:
         env_default.close()
 
@@ -305,7 +309,7 @@ def test_decoupled_keep_variants_default_lowlevel_and_degradation(tmp_path):
             device=CPU, render_mode="txt", run_dir=run_dir,
         ))
         assert runner.direct_pool is None
-        assert list(runner.act_space.nvec) == [8, 10, 6]
+        assert list(runner.act_space.nvec) == [6, 6, 4]
         runner.run()
         assert (run_dir / "keep_final.json").is_file()
         assert (run_dir / "actor_latest.pt").is_file()
@@ -363,7 +367,8 @@ def test_non_mix_selfplay_with_keep_opponent_dir(weights, tmp_path, algo, use_ev
         ))
         assert runner.mix_pfsp is False
         assert runner.direct_pool is not None
-        assert [s["step"] for s in runner.direct_pool.manifest["snapshots"]] == [24, 50, 75]
+        assert runner.direct_pool.manifest["strategy"] == "linear_window"
+        assert [c["step"] for c in runner.direct_pool.candidates] == [24, 50, 75]
         runner.run()
 
         # 总预算 64 步 = 4 轮更新（每轮 16 步）；进度 >= 20% 后应激活并轮换端到端冻结对手组。
@@ -379,3 +384,111 @@ def test_non_mix_selfplay_with_keep_opponent_dir(weights, tmp_path, algo, use_ev
     finally:
         train_envs.close()
         eval_envs.close()
+
+
+def test_direct_pool_linear_sliding_window_and_bounds(tmp_path):
+    """验证线性滑窗的区间筛选、最终权重与重复权重排除、边界进度采样及按需加载。"""
+    assert sliding_window(0.20) == pytest.approx((0.20, 0.40))
+    assert sliding_window(0.50) == pytest.approx((0.35, 0.55))
+    assert sliding_window(0.60) == pytest.approx((0.40, 0.60))
+    assert sliding_window(1.00) == pytest.approx((0.60, 0.80))
+    assert sliding_window(1.25) == pytest.approx((0.60, 0.80))
+
+    ref = tmp_path / "dense_ref"
+    ref.mkdir()
+    policy = PPOPolicy(get_config().parse_args(SMALL), spaces.Box(-10., 10., (15,)), LOWLEVEL_ACT_SPACE)
+    policy.save_model_config(ref)
+    latest_weights = {k: v.clone() for k, v in policy.actor.state_dict().items()}
+    torch.save(latest_weights, ref / "actor_latest.pt")
+    (ref / "training-summary.json").write_text('{"step": 100}', encoding="utf-8")
+
+    steps = {}
+    saved_35 = None
+    for step in range(10, 105, 5):
+        name = f"actor_{step}.pt"
+        steps[name] = step
+        if step == 40:
+            # 区间内与 actor_latest.pt 同指纹的快照应被排除。
+            torch.save(latest_weights, ref / name)
+            continue
+        if step == 45:
+            # 区间内与更早快照同指纹的重复副本应被排除，保留最早步数 35。
+            torch.save(saved_35, ref / name)
+            continue
+        with torch.no_grad():
+            next(policy.actor.parameters()).add_(0.01)
+        state = {k: v.clone() for k, v in policy.actor.state_dict().items()}
+        if step == 35:
+            saved_35 = state
+        torch.save(state, ref / name)
+    (ref / "snapshot_steps.json").write_text(json.dumps(steps), encoding="utf-8")
+
+    pool = DirectPool(ref, CPU, seed=7)
+    expected_steps = [s for s in range(20, 85, 5) if s not in (40, 45)]
+    assert [item["step"] for item in pool.candidates] == expected_steps
+    assert pool.manifest["strategy"] == "linear_window"
+    assert pool.manifest["count"] == len(expected_steps)
+    assert pool.manifest["step_range"] == [20, 80]
+    assert pool.manifest["name_range"] == ["actor_20.pt", "actor_80.pt"]
+
+    groups = np.array_split(np.arange(8), 4)
+    for progress in (0.0, 0.199):
+        pool.select(progress, groups)
+        assert pool.group is None
+        assert pool.current_snapshot is None
+        assert pool.current_window is None
+    assert pool.rotation == 0
+
+    for progress, expected_lo, expected_hi in (
+        (0.20, 0.20, 0.40),
+        (0.50, 0.35, 0.55),
+        (1.00, 0.60, 0.80),
+    ):
+        drawn = set()
+        for _ in range(24):
+            expected_group = pool.rotation % 4
+            pool.select(progress, groups)
+            assert pool.group == expected_group
+            assert pool.current_window == pytest.approx((expected_lo, expected_hi))
+            snap = pool.current_snapshot
+            assert expected_lo - 1e-12 <= snap["fraction"] <= expected_hi + 1e-12
+            assert fingerprint(pool.actor.state_dict()) == snap["sha256"]
+            assert all(not p.requires_grad for p in pool.actor.parameters())
+            drawn.add(snap["step"])
+        assert len(drawn) >= 2
+
+
+def test_direct_pool_empty_window_fallback_and_min_snapshots(tmp_path):
+    """验证稀疏目录空窗时回退至离窗口中心最近的快照，且不足 3 份有效快照时报错。"""
+    def make_ref(folder, candidate_steps):
+        folder.mkdir()
+        policy = PPOPolicy(get_config().parse_args(SMALL), spaces.Box(-10., 10., (15,)), LOWLEVEL_ACT_SPACE)
+        policy.save_model_config(folder)
+        torch.save(policy.actor.state_dict(), folder / "actor_latest.pt")
+        (folder / "training-summary.json").write_text('{"step": 100}', encoding="utf-8")
+        steps = {}
+        for step in candidate_steps:
+            with torch.no_grad():
+                next(policy.actor.parameters()).add_(0.02)
+            name = f"actor_{step}.pt"
+            steps[name] = step
+            torch.save(policy.actor.state_dict(), folder / name)
+        (folder / "snapshot_steps.json").write_text(json.dumps(steps), encoding="utf-8")
+        return folder
+
+    sparse = make_ref(tmp_path / "sparse", [20, 50, 80])
+    pool = DirectPool(sparse, CPU, seed=3)
+    groups = np.array_split(np.arange(4), 4)
+
+    # p=0.30 对应窗口 [0.25, 0.45]（空窗），中心 0.35 距 0.20 和 0.50 等距，按更早步数回退到 20。
+    pool.select(0.30, groups)
+    assert pool.current_snapshot["step"] == 20
+
+    # p=0.36 对应窗口 [0.28, 0.48]（空窗），中心 0.38 距 0.50 更近，回退到 50。
+    pool.select(0.36, groups)
+    assert pool.current_snapshot["step"] == 50
+
+    # 区间 [20%, 80%] 内仅 2 份有效快照（10 和 90 位于区间外），初始化应拒绝。
+    too_few = make_ref(tmp_path / "too_few", [10, 30, 60, 90])
+    with pytest.raises(ValueError, match="20%~80%"):
+        DirectPool(too_few, CPU, seed=3)

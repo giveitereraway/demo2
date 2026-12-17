@@ -9,7 +9,9 @@ from ..utils.utils import in_range_deg
 
 SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeep"
 VERSION = "keep_v1"
-KEEP = (7, 9, 5)
+KEEP = (5, 5, 3)
+# 初始单轴 KEEP 先验概率（由 0.70 下调至 0.40，使三轴同时 KEEP 的联合先验从 34.3% 降至 6.4%，提升早期探索与垂直机动活性）
+INITIAL_KEEP_PROB = 0.40
 FEEDBACK = ("altitude_error", "heading_error", "u_error", "altitude_age", "heading_age", "u_age")
 SCALE = np.array([1000., 180. / np.pi, 340.])
 

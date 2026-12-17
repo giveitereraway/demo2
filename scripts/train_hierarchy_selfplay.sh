@@ -1,5 +1,5 @@
 #!/bin/sh
-# 1v1 无武器子目标分层自博弈训练脚本（默认 1v1/NoWeapon/HierarchySelfplayKeep，MultiDiscrete([8, 10, 6])，按动作熵比例校准 entropy_coef=2.5e-3）
+# 1v1 无武器子目标分层自博弈训练脚本（默认 1v1/NoWeapon/HierarchySelfplayKeep，MultiDiscrete([6, 6, 4])，按动作熵比例校准 entropy_coef=2.5e-3）
 # 可选端到端混合对手池（兼容 sp|fsp|pfsp|mix_pfsp，默认自博弈算法仍为 fsp，需用 mix_pfsp 请显式传 --selfplay-algorithm mix_pfsp）：
 #   sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 <底层权重> --keep-opponent-dir <端到端运行目录> [--selfplay-algorithm mix_pfsp]
 # 续训时另传 --model-dir <分层运行目录>，NUM_ENV_STEPS 仍为原定总步数。
@@ -21,8 +21,8 @@
 # 自定义底层控制器权重（优先级：--lowlevel-actor-path > 第 4 位置参数 > LOWLEVEL_ACTOR_PATH > 默认 actor_heading.pt）：
 #   sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 --lowlevel-actor-path path/to/actor_best.pt --selfplay-algorithm mix_pfsp
 #
-# 切换动作空间（高层子目标网格由场景 YAML 决定，默认 [8, 10, 6] 带 KEEP 保持档）：
-#   默认 [8, 10, 6]：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+# 切换动作空间（高层子目标网格由场景 YAML 决定，默认 [6, 6, 4] 带 KEEP 保持档）：
+#   默认 [6, 6, 4]：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
 #   历史 [7, 9, 5]： SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
 #   历史 [3, 5, 3]： SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay353 sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
 #
@@ -170,7 +170,7 @@ eval_episodes="${EVAL_EPISODES:-32}"
 history_length="${HISTORY_LENGTH:-16}"
 
 env="SingleCombat"
-# 默认 [8, 10, 6] KEEP 场景；SCENARIO_NAME 可切回 [7, 9, 5]（HierarchySelfplay）或 [3, 5, 3]（HierarchySelfplay353）。
+# 默认 [6, 6, 4] KEEP 场景；SCENARIO_NAME 可切回 [7, 9, 5]（HierarchySelfplay）或 [3, 5, 3]（HierarchySelfplay353）。
 scenario="${SCENARIO_NAME:-1v1/NoWeapon/HierarchySelfplayKeep}"
 algo="ppo"
 

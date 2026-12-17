@@ -791,7 +791,7 @@ def load_controller(
                 ),
             }
             if keep and ckpt_dims != tuple(effective_act_space.nvec):
-                raise ValueError("KEEP 权重必须为 [8,10,6]")
+                raise ValueError(f"KEEP 权重必须为 {list(effective_act_space.nvec)}")
             if not keep and ckpt_dims != env_dims and ckpt_dims in known_subgoal_grids:
                 compat_sub = spaces.MultiDiscrete(list(ckpt_dims))
                 effective_act_space = (

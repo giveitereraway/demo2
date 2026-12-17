@@ -18,7 +18,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_system.flight_control import FOLLOW_GAP
-from agent_system.flight_plan import RESUME, check_targets, parse_plan
+from agent_system.flight_plan import RESUME, check_targets, parse_command
 from agent_system.llm import SiliconFlowClient
 from agent_system.settings import AgentSettings, REPO_ROOT
 from dogfight2.follow_simulation import FollowSimulation, LEADER_ALTITUDE_FT
@@ -38,12 +38,12 @@ class Astra(FollowSimulation):
         super().__init__(args.actor_path, SCENARIO, args.lowlevel_actor_path)
         self.route = GENTLE if args.route == "gentle" else LEVEL
         self.inbox = SimpleQueue()
-        self.client = SiliconFlowClient(timeout=15) if args.llm else None
+        self.client = SiliconFlowClient(timeout=30) if args.llm else None
 
     def parse_instruction(self, text):
-        plan = parse_plan(text, self.client)
-        check_targets(plan, {"A"} if self.leader is not None and self.leader.is_alive else set())
-        return plan
+        cmd = parse_command(text, self.client)
+        check_targets(cmd, {"A"} if self.leader is not None and self.leader.is_alive else set())
+        return cmd
 
     def read_commands(self):
         # 解析与仿真分开。交还或退出时，延迟返回的模型结果自动失效。
@@ -93,11 +93,11 @@ def produce(sim, initial, buffer, output, duration, epoch, stop):
                 break
             command = {}
             while not sim.inbox.empty():
-                text, plan = sim.inbox.get()
-                if plan is None:
+                text, cmd = sim.inbox.get()
+                if cmd is None:
                     return
-                sim.controller.plan = plan
-                command = {"instruction": text, "plan": plan}
+                sim.controller.plan = cmd
+                command = {"instruction": text, "plan": cmd["steps"] if isinstance(cmd, dict) and cmd.get("op") == "replace" else cmd}
             frames = sim.step()
             record = sim.controller.record
             if record["event"]:
