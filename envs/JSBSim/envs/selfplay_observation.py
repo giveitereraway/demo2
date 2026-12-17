@@ -14,11 +14,13 @@ from .singlecombat_env import (
 SELFPLAY_SCENARIO = "1v1/NoWeapon/Selfplay"
 HIERARCHY_SELFPLAY_SCENARIO = "1v1/NoWeapon/HierarchySelfplay"
 HIERARCHY_KEEP_SELFPLAY_SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeep"
+HIERARCHY_KEEP_HOLD_SELFPLAY_SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeepHold"
 TACTICAL_SELFPLAY_SCENARIO = "1v1/NoWeapon/TacticalHierarchySelfplay"
 UNARMED_SELFPLAY_TASKS = {
     SELFPLAY_SCENARIO: "singlecombat",
     HIERARCHY_SELFPLAY_SCENARIO: "hierarchical_singlecombat",
     HIERARCHY_KEEP_SELFPLAY_SCENARIO: "hierarchical_singlecombat",
+    HIERARCHY_KEEP_HOLD_SELFPLAY_SCENARIO: "hierarchical_singlecombat",
     TACTICAL_SELFPLAY_SCENARIO: "tactical_hierarchical_singlecombat",
 }
 OWN_SHIP_STATE = slice(0, 9)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from importlib import import_module
+import json
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,7 @@ SCENARIOS = (
     "1v1/NoWeapon/HierarchySelfplay",
     "1v1/NoWeapon/TacticalHierarchySelfplay",
     keep_targets.SCENARIO,
+    keep_targets.HOLD_SCENARIO,
 )
 ORIGIN = (120.0, 60.0, 0.0)
 PHYSICS_HZ = 60
@@ -68,6 +70,12 @@ def model_scenario(model_path: Path) -> str:
     if dimensions == (41, 41, 41, 30):
         return SCENARIOS[0]
     if dimensions in {tuple(n + 1 for n in keep_targets.KEEP), (8, 10, 6)}:
+        cfg_path = Path(model_path).with_name("model_config.json")
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            interface = cfg.get("keep_interface") or {}
+            if float(interface.get("altitude_hold_seconds", 0.0)) > 0.0:
+                return keep_targets.HOLD_SCENARIO
         return keep_targets.SCENARIO
     if dimensions in {(3, 5, 3), (3, 7, 5), (7, 9, 5)}:
         return SCENARIOS[1]
@@ -116,7 +124,7 @@ class FollowSimulation:
         self.scenario = scenario
         self.model_sha256 = hashlib.sha256(model_path.read_bytes()).hexdigest()
         self.device = torch.device("cpu")
-        if scenario == keep_targets.SCENARIO and not lowlevel_path:
+        if keep_targets.is_keep_scenario(scenario) and not lowlevel_path:
             raise ValueError("KEEP 需要显式指定配套的低层飞控")
         if scenario == SCENARIOS[0] and lowlevel_path is not None:
             raise ValueError("端到端模型无需传入 --lowlevel-actor-path")
@@ -129,7 +137,7 @@ class FollowSimulation:
             self.follower = self.env.agents[self.follower_id]
             if (self.env.sim_freq, self.env.agent_interaction_steps) != (PHYSICS_HZ, DECISION_STEPS):
                 raise ValueError("训练场景的物理频率或动作周期与标准演示不匹配")
-            if scenario == keep_targets.SCENARIO:
+            if keep_targets.is_keep_scenario(scenario):
                 from agent_system.flight_control import KeepPilot
                 self.controller = KeepPilot(model_path, self.env)
             else:
@@ -182,7 +190,7 @@ class FollowSimulation:
     @torch.inference_mode()
     def set_controls(self) -> None:
         # 输入的训练权重只控制跟随机；领机在每个 60 Hz 物理步由 PID 独立更新。
-        if self.scenario == keep_targets.SCENARIO:
+        if keep_targets.is_keep_scenario(self.scenario):
             controls = self.controller.controls(self.env, self.follower_id, self.leader)
         else:
             follow_obs = self.env.task.get_obs(self.env, self.follower_id).astype(np.float32)

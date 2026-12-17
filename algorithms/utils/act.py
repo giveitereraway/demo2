@@ -58,7 +58,7 @@ class ACTLayer(nn.Module):
         else: 
             raise NotImplementedError(f"Unsupported action space type: {type(act_space)}!")
 
-    def forward(self, x, deterministic=False, **kwargs):
+    def forward(self, x, deterministic=False, available_actions=None, **kwargs):
         """
         Compute actions and action logprobs from given input.
 
@@ -76,8 +76,9 @@ class ACTLayer(nn.Module):
         if self._multidiscrete_action:
             actions = []
             action_log_probs = []
-            for action_out in self.action_outs:
-                action_dist = action_out(x)
+            head_masks = available_actions if available_actions is not None else (None,) * len(self.action_outs)
+            for action_out, head_mask in zip(self.action_outs, head_masks):
+                action_dist = action_out(x, available_actions=head_mask)
                 action = action_dist.mode() if deterministic else action_dist.sample() # action: [batch_size,1]
                 action_log_prob = action_dist.log_probs(action) # action_log_prob: [batch_size,1]
                 actions.append(action)
@@ -108,7 +109,7 @@ class ACTLayer(nn.Module):
             action_log_probs = action_dists.log_probs(actions)
         return actions, action_log_probs
 
-    def evaluate_actions(self, x, action, active_masks=None, **kwargs):
+    def evaluate_actions(self, x, action, active_masks=None, available_actions=None, **kwargs):
         """
         Compute log probability and entropy of given actions.
 
@@ -128,8 +129,9 @@ class ACTLayer(nn.Module):
             action = torch.transpose(action, 0, 1)
             action_log_probs = []
             dist_entropy = []
-            for action_out, act in zip(self.action_outs, action):
-                action_dist = action_out(x)
+            head_masks = available_actions if available_actions is not None else (None,) * len(self.action_outs)
+            for action_out, act, head_mask in zip(self.action_outs, action, head_masks):
+                action_dist = action_out(x, available_actions=head_mask)
                 action_log_probs.append(action_dist.log_probs(act.unsqueeze(-1)))
                 if active_masks is not None:
                     dist_entropy.append((action_dist.entropy() * active_masks) / active_masks.sum())

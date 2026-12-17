@@ -10,7 +10,18 @@ from algorithms.ppo.ppo_policy import PPOPolicy
 from algorithms.ppo.ppo_trainer import get_num_action_heads
 from config import get_config
 from envs.JSBSim.envs import SingleCombatEnv
-from envs.JSBSim.tasks.keep_targets import INITIAL_KEEP_PROB, KEEP, SCENARIO, TargetState, fingerprint, grid, random_fraction
+from envs.JSBSim.tasks.keep_targets import (
+    ALTITUDE_LOCK_OBS_INDEX,
+    HOLD_SCENARIO,
+    INITIAL_KEEP_PROB,
+    KEEP,
+    SCENARIO,
+    TargetState,
+    fingerprint,
+    grid,
+    metadata,
+    random_fraction,
+)
 from envs.JSBSim.tasks.singlecombat_task import LOWLEVEL_ACT_SPACE
 from envs.JSBSim.utils.utils import parse_config
 from envs.env_wrappers import DummyVecEnv
@@ -492,3 +503,233 @@ def test_direct_pool_empty_window_fallback_and_min_snapshots(tmp_path):
     too_few = make_ref(tmp_path / "too_few", [10, 30, 60, 90])
     with pytest.raises(ValueError, match="20%~80%"):
         DirectPool(too_few, CPU, seed=3)
+
+
+def test_altitude_hold_target_state_and_metadata(weights):
+    """验证高度 3 s 保持锁的首步解锁、非 KEEP（含 0 m）触发锁、锁定拦截、到期解锁与接口兼容性。"""
+    low, _ = weights
+    from envs.JSBSim.tasks.singlecombat_task import load_lowlevel_policy
+
+    low_policy = load_lowlevel_policy(low)
+    base_meta = metadata(parse_config(SCENARIO), low_policy)
+    hold_meta = metadata(parse_config(HOLD_SCENARIO), low_policy)
+    assert len(base_meta["feedback"]) == 6
+    assert "altitude_hold_seconds" not in base_meta
+    assert len(hold_meta["feedback"]) == 7
+    assert hold_meta["altitude_hold_seconds"] == pytest.approx(3.0)
+    assert hold_meta["altitude_lock_obs_index"] == ALTITUDE_LOCK_OBS_INDEX
+
+    class Sim:
+        now = 0.0
+        values = [6000.0, 10.0, 240.0]
+
+        def get_sim_time(self):
+            return self.now
+
+        def get_property_values(self, keys):
+            return self.values
+
+    sim = Sim()
+    levels = grid(parse_config(HOLD_SCENARIO))
+    state = TargetState(levels, sim, altitude_hold_s=3.0)
+
+    # 首步 t=0 未锁定，22 维观测末尾为 0，发 KEEP 不触发锁定。
+    obs0 = state.observation(np.zeros(15), sim)
+    assert obs0.shape == (22,)
+    assert obs0[ALTITUDE_LOCK_OBS_INDEX] == 0.0
+    assert not state.is_altitude_locked(sim)
+    state.update(KEEP, sim)
+    assert not state.is_altitude_locked(sim)
+
+    # t=0 写入 +450 m（索引 3），触发 3.0 s 锁定；重复读观测幂等。
+    state.update([3, 3, 2], sim)
+    assert state.target[0] == pytest.approx(6450.0)
+    sim.now = 0.2
+    obs_locked = state.observation(np.zeros(15), sim)
+    np.testing.assert_array_equal(obs_locked, state.observation(np.zeros(15), sim))
+    assert obs_locked[ALTITUDE_LOCK_OBS_INDEX] == pytest.approx(14.0 / 15.0)
+    assert state.is_altitude_locked(sim)
+
+    # 锁定期间非 KEEP 高度写入被拦截；高度 KEEP + 航向/速度自由改写正常执行且不重置高度锁。
+    with pytest.raises(ValueError, match="高度轴处于保持锁定期"):
+        state.update([2, 5, 3], sim)
+    state.update([5, 0, 0], sim)
+    assert state.target[0] == pytest.approx(6450.0)
+    assert state.target[1] == pytest.approx(325.0)
+    assert state.target[2] == pytest.approx(172.0)
+
+    # t=2.8 仍锁定（剩余 1/15），t=3.0 准时解锁。
+    sim.now = 2.8
+    assert state.observation(np.zeros(15), sim)[ALTITUDE_LOCK_OBS_INDEX] == pytest.approx(1.0 / 15.0)
+    sim.now = 3.0
+    assert state.observation(np.zeros(15), sim)[ALTITUDE_LOCK_OBS_INDEX] == 0.0
+    assert not state.is_altitude_locked(sim)
+
+    # 0 m 改平（索引 2）同样触发 3.0 s 保持锁，人工交还时 unlock_altitude 可立即解锁。
+    state.update([2, 5, 3], sim)
+    sim.now = 3.2
+    assert state.is_altitude_locked(sim)
+    state.unlock_altitude(sim)
+    assert not state.is_altitude_locked(sim)
+
+
+def test_altitude_hold_action_mask_on_policy_and_spo_update(weights):
+    """验证 PPOActor 的高度轴 Action Mask 在随机/确定性前向与 evaluate_actions 中严格一致且梯度健康。"""
+    from algorithms.ppo.ppo_trainer import PPOTrainer
+    from envs.JSBSim.tasks.singlecombat_task import load_lowlevel_policy
+
+    low, _ = weights
+    args = get_config().parse_args(SMALL + ["--policy-loss", "spo", "--clip-param", "0.2"])
+    args.keep_interface = metadata(parse_config(HOLD_SCENARIO), load_lowlevel_policy(low))
+    obs_space = spaces.Box(-10.0, 10.0, (22,))
+    act_space = spaces.MultiDiscrete([6, 6, 4])
+    policy = PPOPolicy(args, obs_space, act_space, device=CPU)
+
+    # 验证初始 KEEP 偏置仍为三轴统一 0.40。
+    for head in policy.actor.act.action_outs:
+        assert head.logits_net.bias.softmax(0)[-1].item() == pytest.approx(INITIAL_KEEP_PROB)
+
+    # 强行把高度头非 KEEP 档位 0 的偏置拉到 +15，确认锁定时仍以 100% 概率选 KEEP(5)。
+    with torch.no_grad():
+        policy.actor.act.action_outs[0].logits_net.bias[0] = 15.0
+
+    obs = np.zeros((4, 22), dtype=np.float32)
+    obs[0, ALTITUDE_LOCK_OBS_INDEX] = 14.0 / 15.0
+    obs[2, ALTITUDE_LOCK_OBS_INDEX] = 1.0 / 15.0
+    rnn_a = np.zeros((4, *policy.actor.state_shape), dtype=np.float32)
+    rnn_c = np.zeros((4, *policy.critic.state_shape), dtype=np.float32)
+    masks = np.ones((4, 1), dtype=np.float32)
+
+    for deterministic in (True, False):
+        for _ in range(10):
+            actions, log_probs, _ = policy.actor(obs, rnn_a, masks, deterministic=deterministic)
+            assert int(actions[0, 0]) == 5 and int(actions[2, 0]) == 5
+            assert int(actions[1, 0]) == 0 and int(actions[3, 0]) == 0
+            eval_lp, entropy = policy.actor.evaluate_actions(obs, rnn_a, actions, masks)
+            torch.testing.assert_close(eval_lp, log_probs, rtol=0, atol=1e-5)
+            assert torch.isfinite(entropy).all()
+
+    # 跑一次完整 SPO 更新，确认锁定/未锁定混合批次下损失与梯度均有限。
+    trainer = PPOTrainer(args, device=CPU)
+    values, actions, log_probs, _, _ = policy.get_actions(obs, rnn_a, rnn_c, masks)
+    advantages = np.array([[1.0], [-0.5], [0.2], [-0.8]], dtype=np.float32)
+    returns = values.detach().cpu().numpy() + advantages
+    sample = (
+        obs,
+        actions.detach().cpu().numpy(),
+        masks,
+        log_probs.detach().cpu().numpy(),
+        advantages,
+        returns,
+        values.detach().cpu().numpy(),
+        rnn_a,
+        rnn_c,
+    )
+    pl, vl, el, ratio, a_grad, c_grad = trainer.ppo_update(policy, sample)
+    assert all(np.isfinite(x) for x in (pl.item(), vl.item(), el.item(), a_grad, c_grad))
+    assert torch.isfinite(ratio).all()
+
+
+def test_keep_hold_rollout_1v1_and_astra_integration(weights, tmp_path, monkeypatch):
+    """验证 HierarchySelfplayKeepHold 训练满足 >=15 步间隔、支持 1v1 评测（含双 KEEP 对打）与 Astra 识别。"""
+    from dogfight2.follow_simulation import model_scenario
+    from experiments.partial_observability_gru_eval import load_base_eval_module
+    from scripts import run_agent_app as app
+
+    low, ref = weights
+
+    def hold_env(scenario_name, max_ep_steps=20):
+        env = SingleCombatEnv(scenario_name, lowlevel_actor_path=str(low))
+        for cond in env.task.termination_conditions:
+            if hasattr(cond, "max_steps"):
+                cond.max_steps = max_ep_steps
+        return env
+
+    cli = (
+        f"--env-name SingleCombat --scenario-name {HOLD_SCENARIO} "
+        "--use-selfplay --selfplay-algorithm mix_pfsp --policy-loss spo "
+        "--n-rollout-threads 4 --n-choose-opponents 4 --log-interval 1 --eval-interval 1 "
+        "--save-interval 1 --num-env-steps 160 --buffer-size 20 --num-mini-batch 1 --ppo-epoch 1 "
+        "--data-chunk-length 4 --use-eval --n-eval-rollout-threads 1 --eval-episodes 4"
+    ).split() + SMALL + ["--lowlevel-actor-path", str(low), "--keep-opponent-dir", str(ref)]
+    args = parse_args(cli, get_config())
+    hold_dir = tmp_path / "keep_hold_run"
+    hold_dir.mkdir()
+    torch.manual_seed(args.seed)
+
+    train_envs = DummyVecEnv([lambda: hold_env(HOLD_SCENARIO, 20)] * 4)
+    eval_envs = DummyVecEnv([lambda: hold_env(HOLD_SCENARIO, 4)])
+    try:
+        runner = SelfplayJSBSimRunner(dict(
+            all_args=args, envs=train_envs, eval_envs=eval_envs,
+            device=CPU, render_mode="txt", run_dir=hold_dir,
+        ))
+        assert runner.obs_space.shape == (22,)
+        assert list(runner.act_space.nvec) == [6, 6, 4]
+        runner.run()
+
+        # 验证 rollout 期间所有锁定步的高度动作均为 KEEP(5)，且同局内任意两次非 KEEP 高度写入间隔 >= 15 步。
+        alt_lock = runner.buffer.obs[:-1, :, 0, ALTITUDE_LOCK_OBS_INDEX] > 1e-6
+        alt_act = runner.buffer.actions[:, :, 0, 0]
+        if np.any(alt_lock):
+            assert np.all(alt_act[alt_lock] == KEEP[0])
+        for env_i in range(alt_act.shape[1]):
+            writes = np.flatnonzero(alt_act[:, env_i] != KEEP[0])
+            if len(writes) >= 2:
+                # 同一局内（masks 全为 1）的相邻两次非 KEEP 高度写入间隔必 >= 15 步。
+                for prev_t, next_t in zip(writes[:-1], writes[1:]):
+                    if np.all(runner.buffer.masks[prev_t + 1:next_t + 1, env_i, 0, 0] > 0):
+                        assert next_t - prev_t >= 15
+        assert "keep_altitude_locked_rate" in runner.latest_metrics
+        assert (hold_dir / "keep_final.json").is_file()
+    finally:
+        train_envs.close()
+        eval_envs.close()
+
+    # 准备一份第一组无锁 [6,6,4] 权重，验证 model_scenario 区分、1v1 对端到端及 KeepHold vs Keep 同场对战。
+    hold_actor = hold_dir / "actor_latest.pt"
+    assert model_scenario(hold_actor) == HOLD_SCENARIO
+
+    base_dir = tmp_path / "keep_base_run"
+    base_dir.mkdir()
+    base_args = get_config().parse_args(SMALL)
+    from envs.JSBSim.tasks.singlecombat_task import load_lowlevel_policy
+    base_args.keep_interface = metadata(parse_config(SCENARIO), load_lowlevel_policy(low))
+    base_policy = PPOPolicy(base_args, spaces.Box(-10.0, 10.0, (21,)), spaces.MultiDiscrete([6, 6, 4]))
+    base_policy.save_model_config(base_dir)
+    base_actor = base_dir / "actor_latest.pt"
+    torch.save(base_policy.actor.state_dict(), base_actor)
+    assert model_scenario(base_actor) == SCENARIO
+
+    module = load_base_eval_module()
+    monkeypatch.setattr(module, "SAVE_ACMI", False)
+    monkeypatch.setattr(module, "SAVE_PLOTS", False)
+    ev = short_env()
+    try:
+        frozen = module.load_lowlevel_policy(CPU, actor_path=low)
+        a_hold = module.load_controller("actor_a", hold_actor, HOLD_SCENARIO, frozen, CPU)
+        b_direct = module.load_controller("actor_b", ref / "actor_latest.pt", "1v1/NoWeapon/Selfplay", None, CPU)
+        b_base = module.load_controller("actor_b", base_actor, SCENARIO, frozen, CPU)
+        assert a_hold.obs_dim == 22 and a_hold.keep_altitude_hold_s == pytest.approx(3.0)
+        assert a_hold.actor._keep_alt_lock_obs_index == ALTITUDE_LOCK_OBS_INDEX
+
+        # 1) KeepHold vs 端到端
+        module.validate_setup(ev, [a_hold, b_direct])
+        rows_direct = [module.run_episode(i, ev, a_hold, b_direct, tmp_path) for i in range(2)]
+        assert len(rows_direct) == 2
+
+        # 2) KeepHold（第二组）vs Keep（第一组）直接同场对照
+        module.validate_setup(ev, [a_hold, b_base])
+        rows_h2h = [module.run_episode(i, ev, a_hold, b_base, tmp_path) for i in range(2)]
+        report_h2h = module.build_summary(rows_h2h, tmp_path, controllers={"actor_a": a_hold, "actor_b": b_base})
+        assert report_h2h["keep_comparison"]["pairs"] == 1
+    finally:
+        ev.close()
+
+    # 3) Astra 离线仿真直接识别并加载 KeepHold 模型
+    astra_out = tmp_path / "astra_keep_hold"
+    assert app.main([
+        "--actor-path", str(hold_actor), "--lowlevel-actor-path", str(low),
+        "--local", "--offline", "--duration-sec", "1", "--output-dir", str(astra_out),
+    ]) == 0
+    assert len((astra_out / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 5

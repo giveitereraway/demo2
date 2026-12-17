@@ -74,6 +74,8 @@ def build_actor_args_from_checkpoint(
     args.activation_id = config["activation_id"]
     args.use_feature_normalization = config["use_feature_normalization"]
     args.use_prior = config["use_prior"]
+    if "keep_interface" in config:
+        args.keep_interface = config["keep_interface"]
 
     if args.memory_encoder in {"mlp", "gru"}:
         args.use_recurrent_policy = args.memory_encoder == "gru"
@@ -249,7 +251,7 @@ class HierarchicalSubgoalPolicy:
                 if cfg_path.is_file():
                     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                     obs_text = str(cfg.get("observation_space", ""))
-                    obs_dim = 21 if "(21,)" in obs_text else 15
+                    obs_dim = 22 if "(22,)" in obs_text else 21 if "(21,)" in obs_text else 15
                 else:
                     obs_dim = 15
 

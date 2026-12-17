@@ -45,8 +45,30 @@ class PPOActor(nn.Module):
             input_size = self.rnn.output_size
         # (3) act module 动作输出层，根据特征输出动作分布
         self.act = ACTLayer(act_space, input_size, self.act_hidden_size, self.activation_id, self.gain)
+        # 若 KEEP 接口启用了高度轴保持锁，在采样与评估阶段均基于原始观测最后一维施加严格一致的合法动作掩码。
+        self._keep_alt_lock_obs_index = None
+        self._keep_alt_keep_index = None
+        self._keep_alt_num_actions = None
+        keep_interface = getattr(args, "keep_interface", None)
+        if keep_interface is not None and float(keep_interface.get("altitude_hold_seconds", 0.0)) > 0.0:
+            lock_idx = int(keep_interface["altitude_lock_obs_index"])
+            if lock_idx < 0 or lock_idx >= int(obs_space.shape[0]):
+                raise ValueError(f"KEEP 高度锁定观测索引越界: index={lock_idx}, obs_shape={obs_space.shape}")
+            self._keep_alt_lock_obs_index = lock_idx
+            self._keep_alt_keep_index = int(keep_interface["keep"][0])
+            self._keep_alt_num_actions = int(act_space.nvec[0])
         # 顺序：观测值obs_space→MLP特征提取→（GRU可选）→act动作输出层→动作分布
         self.to(device)
+
+    def _keep_available_actions(self, obs):
+        if self._keep_alt_lock_obs_index is None:
+            return None
+        locked = obs[:, self._keep_alt_lock_obs_index] > 1e-6
+        alt_mask = torch.ones((obs.shape[0], self._keep_alt_num_actions), dtype=torch.bool, device=obs.device)
+        if torch.any(locked):
+            alt_mask[locked] = False
+            alt_mask[locked, self._keep_alt_keep_index] = True
+        return (alt_mask, None, None)
 
     def forward(self, obs, rnn_states, masks, deterministic=False):
         # obs: (T*N,obs_space); rnn_states: (T*N,num_layers,hidden_size); masks: (T*N, 1)
@@ -76,7 +98,8 @@ class PPOActor(nn.Module):
         if self.use_prior: # 最后通过动作输出层
             actions, action_log_probs = self.act(actor_features, deterministic=True, alpha0=alpha0, beta0=beta0)
         else:
-            actions, action_log_probs = self.act(actor_features, deterministic)
+            available_actions = self._keep_available_actions(obs)
+            actions, action_log_probs = self.act(actor_features, deterministic, available_actions=available_actions)
         #print("ACT OK")
 
         return actions, action_log_probs, rnn_states
@@ -113,7 +136,10 @@ class PPOActor(nn.Module):
         if self.use_prior:
             action_log_probs, dist_entropy = self.act.evaluate_actions(actor_features, action, active_masks, alpha0=alpha0, beta0=beta0)
         else:
-            action_log_probs, dist_entropy = self.act.evaluate_actions(actor_features, action, active_masks)
+            available_actions = self._keep_available_actions(obs)
+            action_log_probs, dist_entropy = self.act.evaluate_actions(
+                actor_features, action, active_masks, available_actions=available_actions
+            )
 
         return action_log_probs, dist_entropy # 动作的对数概率（用于PPO损失计算），分布的熵（用于正则化）
 

@@ -452,6 +452,8 @@ def build_actor_args_from_checkpoint(
     args.activation_id = config["activation_id"]
     args.use_feature_normalization = config["use_feature_normalization"]
     args.use_prior = config["use_prior"]
+    if "keep_interface" in config:
+        args.keep_interface = config["keep_interface"]
     if args.memory_encoder in {"mlp", "gru"}:
         args.recurrent_hidden_layers, args.recurrent_hidden_size = config["state_shape"]
     elif args.memory_encoder == "temporal_attention":
@@ -513,6 +515,7 @@ class ActorController(TacticalMissileAwareMixin):
     lowlevel_actor_path: Optional[Path] = None
     lowlevel_encoder: Optional[str] = None
     keep_levels: Optional[tuple] = None
+    keep_altitude_hold_s: float = 0.0
     keep_reference: Optional[dict] = None
     norm_delta_altitude: np.ndarray = field(
         default_factory=lambda: np.array([0.1, 0.0, -0.1], dtype=np.float32)
@@ -539,7 +542,9 @@ class ActorController(TacticalMissileAwareMixin):
                 raise ValueError("KEEP 控制器需要本机状态")
             sim = env.agents[agent_id]
             if self.target_state is None:
-                self.target_state = keep_targets.TargetState(self.keep_levels, sim)
+                self.target_state = keep_targets.TargetState(
+                    self.keep_levels, sim, altitude_hold_s=self.keep_altitude_hold_s
+                )
             obs = self.target_state.observation(obs, sim)
         obs_batch = np.expand_dims(obs, axis=0)
         if SUPPRESS_POLICY_DEBUG_PRINT:
@@ -722,7 +727,7 @@ def load_controller(
         raise FileNotFoundError(f"{name} actor 文件不存在: {actor_path}")
 
     # 用 actor 自己的训练场景读取 observation/action space 与分层子目标网格。
-    keep = scenario_name == keep_targets.SCENARIO
+    keep = keep_targets.is_keep_scenario(scenario_name)
     keep_config = {}
     if keep:
         keep_config = json.loads(actor_path.with_name("model_config.json").read_text(encoding="utf-8"))
@@ -846,6 +851,7 @@ def load_controller(
         norm_delta_heading=norm_delta_heading,
         norm_delta_velocity=norm_delta_velocity,
         keep_levels=keep_targets.grid(actor_env.config) if keep else None,
+        keep_altitude_hold_s=keep_targets.altitude_hold_seconds(actor_env.config) if keep else 0.0,
         keep_reference=keep_config.get("keep_reference"),
     )
     controller.reset()
@@ -857,9 +863,10 @@ def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController])
     keep = [c for c in controllers if getattr(c, "keep_levels", None) is not None]
     if keep:
         direct = [c for c in controllers if not c.is_hierarchical]
-        if (len(keep) != 1 or len(direct) != 1 or not SWAP_ACTOR_ORDER
+        valid_matchup = (len(keep) == 1 and len(direct) == 1) or len(keep) == 2
+        if (not valid_matchup or not SWAP_ACTOR_ORDER
                 or NUM_EPISODES < 2 or NUM_EPISODES % 2 or INITIAL_STATE_MODE != "random"):
-            raise ValueError("KEEP 评估需要一名无武器端到端对手、随机初态、交替换边及偶数局")
+            raise ValueError("KEEP 评估需要无武器端到端对手或双 KEEP 对战、随机初态、交替换边及偶数局")
     eval_task = getattr(env.config, "task", "")
     if eval_task not in DIRECT_EVAL_TASKS:
         raise ValueError(
@@ -889,8 +896,15 @@ def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController])
                 f"但评估环境需要 {eval_act_dim}。"
             )
 
-        # 两端共享基础观测，KEEP 的六维额外反馈由分层控制器自行构造。
-        extra = 6 if getattr(controller, "keep_levels", None) is not None else 0
+        # 两端共享基础观测，KEEP 的额外反馈（无锁 6 维 / 高度保持锁 7 维）由分层控制器自行构造。
+        if getattr(controller, "keep_levels", None) is not None:
+            extra = (
+                len(keep_targets.HOLD_FEEDBACK)
+                if getattr(controller, "keep_altitude_hold_s", 0.0) > 0.0
+                else len(keep_targets.FEEDBACK)
+            )
+        else:
+            extra = 0
         if controller.obs_dim != eval_obs_dim + extra:
             raise ValueError(
                 f"{controller.name} 观测维度与评估环境不一致: "
@@ -2607,7 +2621,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         parser.error("--workers 必须为正整数。")
     if not args.plot_only_result_dir:
         for side in ("a", "b"):
-            if getattr(args, f"actor_{side}_scenario_name") != keep_targets.SCENARIO:
+            if not keep_targets.is_keep_scenario(getattr(args, f"actor_{side}_scenario_name")):
                 continue
             if args.use_artillery is None:
                 args.use_artillery = False

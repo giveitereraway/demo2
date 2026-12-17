@@ -10,7 +10,7 @@ import yaml
 from gymnasium import spaces
 
 from algorithms.ppo.ppo_actor import PPOActor
-from envs.JSBSim.tasks.keep_targets import KEEP, fingerprint, random_fraction
+from envs.JSBSim.tasks.keep_targets import ALTITUDE_LOCK_OBS_INDEX, KEEP, fingerprint, random_fraction
 from envs.JSBSim.tasks.singlecombat_task import LOWLEVEL_ACT_SPACE, build_lowlevel_actor_args
 
 # 线性滑窗采样常量：前 20% 进度不混入，后 80% 进度将 20% 宽滑窗从 [20%, 40%] 匀速推至 [60%, 80%]。
@@ -191,4 +191,9 @@ class DirectPool:
             stats[f"keep_{name}_run_steps"] = float(hold.sum() / max(1, starts.sum()))
             stats[f"keep_{name}_change"] = float(change[i])
             stats[f"keep_{name}_error"] = float(np.abs(feedback[:, :, i]).mean())
+            if i == 0 and buffer.obs.shape[-1] > ALTITUDE_LOCK_OBS_INDEX:
+                locked = buffer.obs[:-1, :, 0, ALTITUDE_LOCK_OBS_INDEX] > 1e-6
+                stats["keep_altitude_locked_rate"] = float(locked.mean())
+                if np.any(~locked):
+                    stats["keep_altitude_unlocked_keep_rate"] = float(hold[~locked].mean())
         return stats

@@ -442,19 +442,23 @@ class KeepSingleCombatTask(HierarchicalSingleCombatTask):
     """无武器专用。目标状态只在 reset 和执行动作时更新。"""
 
     def __init__(self, config):
+        self.altitude_hold_s = keep_targets.altitude_hold_seconds(config)
         super().__init__(config)
         self.levels = keep_targets.grid(config)
         self.interface = keep_targets.metadata(config, self.lowlevel_policy)
 
     def load_observation_space(self):
-        self.observation_space = spaces.Box(-10., 10., shape=(21,))
+        self.observation_space = spaces.Box(-10., 10., shape=(keep_targets.obs_dim(self.config),))
 
     def load_action_space(self):
         self._init_subgoal_grid()
         self.action_space = spaces.MultiDiscrete(np.add(keep_targets.KEEP, 1))
 
     def reset(self, env):
-        self.targets = {uid: keep_targets.TargetState(self.levels, sim) for uid, sim in env.agents.items()}
+        self.targets = {
+            uid: keep_targets.TargetState(self.levels, sim, altitude_hold_s=self.altitude_hold_s)
+            for uid, sim in env.agents.items()
+        }
         return super().reset(env)
 
     def get_obs(self, env, agent_id):

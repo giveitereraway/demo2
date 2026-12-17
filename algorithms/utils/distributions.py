@@ -68,8 +68,11 @@ class Categorical(nn.Module):
 
         self.logits_net = init_(nn.Linear(num_inputs, num_outputs))
 
-    def forward(self, x):
+    def forward(self, x, available_actions=None):
         x = self.logits_net(x)
+        if available_actions is not None:
+            # 将非法动作 logits 压至 -1e9（float32 下概率严格为 0，且避免 0 * -inf 产生 NaN 梯度）。
+            x = x.masked_fill(available_actions == 0, -1e9)
         return FixedCategorical(logits=x)
 
     @property

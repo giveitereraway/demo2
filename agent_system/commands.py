@@ -435,7 +435,7 @@ def build_visualize_command(config: VisualizeConfig) -> CommandSpec:
     model_dir = _path(config.model_dir)
     if model_dir is None:
         raise ValueError("可视化流程需要指定模型目录。")
-    if config.scenario_name == "1v1/NoWeapon/HierarchySelfplayKeep":
+    if config.scenario_name in ("1v1/NoWeapon/HierarchySelfplayKeep", "1v1/NoWeapon/HierarchySelfplayKeepHold"):
         low, errors = _required_existing_path("配套低层飞控", config.lowlevel_actor_path)
         high, missing = _required_existing_path("KEEP 模型", model_dir / f"actor_{config.render_index}.pt")
         command = [_python(), str(REPO_ROOT / "scripts/run_agent_app.py"),

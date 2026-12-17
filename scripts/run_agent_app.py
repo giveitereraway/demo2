@@ -21,9 +21,9 @@ from agent_system.flight_control import FOLLOW_GAP
 from agent_system.flight_plan import RESUME, check_targets, parse_command
 from agent_system.llm import SiliconFlowClient
 from agent_system.settings import AgentSettings, REPO_ROOT
-from dogfight2.follow_simulation import FollowSimulation, LEADER_ALTITUDE_FT
+from dogfight2.follow_simulation import FollowSimulation, LEADER_ALTITUDE_FT, model_scenario
 from dogfight2.run_follow_dogfight import DOGFIGHT_PORT, RENDER_HZ, display
-from envs.JSBSim.tasks.keep_targets import SCENARIO
+from envs.JSBSim.tasks.keep_targets import SCENARIO, is_keep_scenario
 
 
 LEVEL = ((0, 0, LEADER_ALTITUDE_FT * .3048),)
@@ -35,7 +35,12 @@ class Astra(FollowSimulation):
     right_m = 50
 
     def __init__(self, args):
-        super().__init__(args.actor_path, SCENARIO, args.lowlevel_actor_path)
+        try:
+            detected = model_scenario(args.actor_path)
+        except Exception:
+            detected = SCENARIO
+        scenario = detected if is_keep_scenario(detected) else SCENARIO
+        super().__init__(args.actor_path, scenario, args.lowlevel_actor_path)
         self.route = GENTLE if args.route == "gentle" else LEVEL
         self.inbox = SimpleQueue()
         self.client = SiliconFlowClient(timeout=30) if args.llm else None

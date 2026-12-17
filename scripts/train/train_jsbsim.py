@@ -61,6 +61,7 @@ MIX_PFSP_SUPPORTED_TASKS = frozenset({
 })
 SHARED_RADAR_LEVEL_SCENARIOS = frozenset({
     keep_targets.SCENARIO,
+    keep_targets.HOLD_SCENARIO,
     TACTICAL_SELFPLAY_SCENARIO,
     HIERARCHY_SELFPLAY_SCENARIO,
     "1v1/ShootMissile/HierarchySelfplay",
@@ -247,7 +248,7 @@ def parse_args(args, parser):
     elif is_hierarchical_singlecombat:
         all_args.lowlevel_actor_path = str(DEFAULT_LOWLEVEL_ACTOR_PATH)
 
-    if all_args.scenario_name == keep_targets.SCENARIO:
+    if keep_targets.is_keep_scenario(all_args.scenario_name):
         if all_args.use_prior:
             parser.error("KEEP 训练需要按策略概率采样，不支持 --use-prior")
         if all_args.keep_opponent_dir:
@@ -271,7 +272,7 @@ def parse_args(args, parser):
         except (ValueError, OSError, KeyError, RuntimeError) as error:
             parser.error(str(error))
     elif all_args.keep_opponent_dir:
-        parser.error("--keep-opponent-dir 只支持无武器 HierarchySelfplayKeep")
+        parser.error("--keep-opponent-dir 只支持无武器 HierarchySelfplayKeep 或 HierarchySelfplayKeepHold")
     if all_args.heading_measurement_noise and all_args.heading_mixed_degradation:
         parser.error("--heading-measurement-noise 与 --heading-mixed-degradation 互斥，请只传其中之一")
     if all_args.heading_measurement_noise and (

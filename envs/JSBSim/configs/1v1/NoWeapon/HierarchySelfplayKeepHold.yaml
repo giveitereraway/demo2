@@ -1,0 +1,65 @@
+# task config
+task: hierarchical_singlecombat
+subgoal_interface: keep_v1
+
+# 高层三维物理子目标离散网格（[6, 6, 4]）与高度轴 3.0 s Action Mask 保持锁：
+# - 高度 [-900, -450, 0, +450, +900] m + KEEP；任一非 KEEP 写入后锁定 3.0 s（15 步），锁定期间仅允许 KEEP
+# - 航向 [-45, -7, 0, +7, +45] ° + KEEP；速度 [-68, 0, +34] m/s + KEEP（均保持 5 Hz 自由决策）
+subgoal_altitude_levels: [-0.90, -0.45, 0.0, 0.45, 0.90]
+subgoal_heading_levels_deg: [-45.0, -7.0, 0.0, 7.0, 45.0]
+subgoal_velocity_levels: [-0.20, 0.0, 0.10]
+altitude_hold_seconds: 3.0
+use_artillery: false
+
+# simulation config
+sim_freq: 60
+agent_interaction_steps: 12 # step 0.2s
+
+# termination config
+max_steps: 1000             # episode length: 200s
+altitude_limit: 2500
+acceleration_limit_x: 10.0
+acceleration_limit_y: 10.0
+acceleration_limit_z: 10.0
+
+# aircraft config
+aircraft_configs: {
+  A0100: {
+    color: Red,
+    model: f16,
+    init_state: {
+      ic_long_gc_deg: 120.0,
+      ic_lat_geod_deg: 60.0,
+      ic_h_sl_ft: 20000,
+      ic_psi_true_deg: 0.0,
+      ic_u_fps: 800.0,
+    },
+  },
+  B0100: {
+    color: Blue,
+    model: f16,
+    init_state: {
+      ic_lat_geod_deg: 60.05,
+      ic_long_gc_deg: 120.0,
+      ic_h_sl_ft: 20000,
+      ic_psi_true_deg: 180.0,
+      ic_u_fps: 800.0,
+    },
+  }
+}
+# (lontitude, latitude, altitude)
+battle_field_center: [120.0, 60.0, 0.0]
+
+# reward config
+PostureReward_scale: 100.0
+PostureReward_potential: true
+PostureReward_orientation_version: v2
+PostureReward_range_version: v3
+PostureReward_target_dist: 3.0
+
+AltitudeReward_safe_altitude: 4.0
+AltitudeReward_danger_altitude: 3.5
+AltitudeReward_Kv: 0.2
+
+EventDrivenReward_scale: 1
+EventDrivenReward_potential: true

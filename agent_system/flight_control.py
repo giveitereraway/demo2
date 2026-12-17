@@ -386,9 +386,11 @@ class FlightTasks:
         except ValueError as exc:
             event = f"{exc}，终止任务并恢复自主"
             self.steps.clear()
-        # 丢弃接管前与未完成的人工目标，交还后的 KEEP 从此刻开始。
+        # 丢弃接管前与未完成的人工目标，交还后的 KEEP 从此刻开始并解除高度保持锁。
         target.target[:] = current
         target.written[:] = now
+        if hasattr(target, "unlock_altitude"):
+            target.unlock_altitude(own)
         self.started = self.stable = self.wait_since = None
         return _join(f"{branch_note}；{event}" if branch_note else event)
 

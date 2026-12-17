@@ -8,12 +8,37 @@ from ..utils.utils import in_range_deg
 
 
 SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeep"
+HOLD_SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeepHold"
+SCENARIOS = (SCENARIO, HOLD_SCENARIO)
 VERSION = "keep_v1"
 KEEP = (5, 5, 3)
 # 初始单轴 KEEP 先验概率（由 0.70 下调至 0.40，使三轴同时 KEEP 的联合先验从 34.3% 降至 6.4%，提升早期探索与垂直机动活性）
 INITIAL_KEEP_PROB = 0.40
 FEEDBACK = ("altitude_error", "heading_error", "u_error", "altitude_age", "heading_age", "u_age")
+HOLD_FEEDBACK = FEEDBACK + ("altitude_lock_remaining",)
+ALTITUDE_LOCK_OBS_INDEX = 21
+HOLD_TIME_EPS = 1e-6
 SCALE = np.array([1000., 180. / np.pi, 340.])
+
+
+def is_keep_scenario(scenario_name) -> bool:
+    return scenario_name in SCENARIOS
+
+
+def altitude_hold_seconds(config) -> float:
+    raw = getattr(config, "altitude_hold_seconds", 0.0)
+    hold_s = 0.0 if raw is None else float(raw)
+    if not np.isfinite(hold_s) or hold_s < 0.0:
+        raise ValueError(f"altitude_hold_seconds 必须为非负有限数值，当前={raw}")
+    return hold_s
+
+
+def feedback_fields(config):
+    return HOLD_FEEDBACK if altitude_hold_seconds(config) > 0.0 else FEEDBACK
+
+
+def obs_dim(config) -> int:
+    return 15 + len(feedback_fields(config))
 
 
 def fingerprint(weights):
@@ -41,8 +66,13 @@ def grid(config):
 def metadata(config, lowlevel):
     if lowlevel is None:
         raise ValueError("KEEP 需要加载有效的底层飞控策略")
-    return dict(version=VERSION, feedback=list(FEEDBACK), keep=list(KEEP),
+    hold_s = altitude_hold_seconds(config)
+    info = dict(version=VERSION, feedback=list(feedback_fields(config)), keep=list(KEEP),
                 grid=[v.tolist() for v in grid(config)], lowlevel_sha256=fingerprint(lowlevel.state_dict()))
+    if hold_s > 0.0:
+        info["altitude_hold_seconds"] = hold_s
+        info["altitude_lock_obs_index"] = ALTITUDE_LOCK_OBS_INDEX
+    return info
 
 
 def measurements(sim):
@@ -51,10 +81,17 @@ def measurements(sim):
 
 
 class TargetState:
-    def __init__(self, levels, sim):
+    def __init__(self, levels, sim, altitude_hold_s=0.0):
+        hold_s = float(altitude_hold_s)
+        if not np.isfinite(hold_s) or hold_s < 0.0:
+            raise ValueError(f"altitude_hold_s 必须为非负有限数值，当前={altitude_hold_s}")
         self.levels = levels
+        self.altitude_hold_s = hold_s
+        now = float(sim.get_sim_time())
         self.target = measurements(sim)
-        self.written = np.full(3, sim.get_sim_time(), dtype=float)
+        self.written = np.full(3, now, dtype=float)
+        # 首步 t=0 默认未锁定，允许立即下发第一条高度目标指令。
+        self.altitude_unlock_time = now
         self.last_change = np.zeros(3)
 
     def error(self, current):
@@ -62,20 +99,44 @@ class TargetState:
         delta[1] = in_range_deg(delta[1])
         return np.clip(delta / SCALE, -10., 10.).astype(np.float32)
 
+    def altitude_lock_remaining(self, sim) -> float:
+        """返回高度轴剩余锁定比例 [0, 1]，0 表示当前可改写，>0 表示处于 3 s 保持期内。"""
+        if self.altitude_hold_s <= 0.0:
+            return 0.0
+        remaining = self.altitude_unlock_time - float(sim.get_sim_time())
+        if remaining <= HOLD_TIME_EPS:
+            return 0.0
+        return float(min(1.0, remaining / self.altitude_hold_s))
+
+    def is_altitude_locked(self, sim) -> bool:
+        return self.altitude_lock_remaining(sim) > 0.0
+
+    def unlock_altitude(self, sim) -> None:
+        self.altitude_unlock_time = float(sim.get_sim_time())
+
     def observation(self, raw, sim):
         elapsed = np.maximum(0., sim.get_sim_time() - self.written)
-        return np.concatenate((raw[:15], self.error(measurements(sim)), elapsed / (1. + elapsed))).astype(np.float32)
+        parts = [raw[:15], self.error(measurements(sim)), elapsed / (1. + elapsed)]
+        if self.altitude_hold_s > 0.0:
+            parts.append(np.array([self.altitude_lock_remaining(sim)], dtype=float))
+        return np.concatenate(parts).astype(np.float32)
 
     def update(self, action, sim):
         current = measurements(sim)
         previous = self.target.copy()
+        now = float(sim.get_sim_time())
+        if self.is_altitude_locked(sim) and int(action[0]) != len(self.levels[0]):
+            raise ValueError(f"高度轴处于保持锁定期，只能执行 KEEP，收到动作 {action}")
         for axis, (index, levels) in enumerate(zip(action, self.levels)):
             if index == len(levels):
                 continue
             if not 0 <= index < len(levels) or int(index) != index:
                 raise ValueError(f"子目标索引越界 {action}")
             self.target[axis] = current[axis] + levels[int(index)]
-            self.written[axis] = sim.get_sim_time()
+            self.written[axis] = now
+            # 所有非 KEEP 高度写入（含 0 m 改平）均触发高度保持锁定。
+            if axis == 0 and self.altitude_hold_s > 0.0:
+                self.altitude_unlock_time = now + self.altitude_hold_s
         self.target[1] %= 360.
         self.last_change = self.target - previous
         self.last_change[1] = in_range_deg(self.last_change[1])

@@ -21,10 +21,11 @@
 # 自定义底层控制器权重（优先级：--lowlevel-actor-path > 第 4 位置参数 > LOWLEVEL_ACTOR_PATH > 默认 actor_heading.pt）：
 #   sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 --lowlevel-actor-path path/to/actor_best.pt --selfplay-algorithm mix_pfsp
 #
-# 切换动作空间（高层子目标网格由场景 YAML 决定，默认 [6, 6, 4] 带 KEEP 保持档）：
-#   默认 [6, 6, 4]：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
-#   历史 [7, 9, 5]： SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
-#   历史 [3, 5, 3]： SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay353 sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+# 切换动作空间与高度保持锁（高层子目标网格由场景 YAML 决定，默认 [6, 6, 4] 无锁 KEEP）：
+#   默认 [6, 6, 4] 无锁：   sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+#   高度 3s Action Mask 锁：sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1 --keep-hold
+#   历史 [7, 9, 5]：        SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
+#   历史 [3, 5, 3]：        SCENARIO_NAME=1v1/NoWeapon/HierarchySelfplay353 sh scripts/train_hierarchy_selfplay.sh spo-igru radar 1
 #
 # 说明：
 # - clean 无退化；mixed 退化高层本机观测；radar 退化雷达航迹；joint 对两者使用同一退化档位。
@@ -33,7 +34,7 @@
 # - 换动作空间续训时不能沿用旧权重直接 --model-dir：model_config.json 会校验观测/动作空间并报错。
 
 usage() {
-    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>] [--keep-opponent-dir <端到端运行目录>] [--model-dir <分层续训目录>]"
+    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>] [--keep-hold] [--keep-opponent-dir <端到端运行目录>] [--model-dir <分层续训目录>]"
 }
 
 caller_pwd="$(pwd)"
@@ -46,6 +47,7 @@ pos3=""
 pos4=""
 cli_lowlevel_actor_path=""
 cli_selfplay_algo=""
+cli_keep_hold=0
 keep_dir=""
 resume_dir=""
 parse_options=1
@@ -56,6 +58,11 @@ while [ $# -gt 0 ]; do
             -h|--help)
                 usage
                 exit 0
+                ;;
+            --keep-hold)
+                cli_keep_hold=1
+                shift
+                continue
                 ;;
             --keep-opponent-dir|--model-dir)
                 if [ -z "${2:-}" ]; then usage >&2; exit 2; fi
@@ -170,8 +177,13 @@ eval_episodes="${EVAL_EPISODES:-32}"
 history_length="${HISTORY_LENGTH:-16}"
 
 env="SingleCombat"
-# 默认 [6, 6, 4] KEEP 场景；SCENARIO_NAME 可切回 [7, 9, 5]（HierarchySelfplay）或 [3, 5, 3]（HierarchySelfplay353）。
-scenario="${SCENARIO_NAME:-1v1/NoWeapon/HierarchySelfplayKeep}"
+# 默认 [6, 6, 4] 无锁 KEEP 场景；--keep-hold 切至高度 3s Action Mask 场景 HierarchySelfplayKeepHold；
+# SCENARIO_NAME 也可显式指定 HierarchySelfplayKeepHold、[7, 9, 5]（HierarchySelfplay）或 [3, 5, 3]（HierarchySelfplay353）。
+if [ "$cli_keep_hold" -eq 1 ]; then
+    scenario="1v1/NoWeapon/HierarchySelfplayKeepHold"
+else
+    scenario="${SCENARIO_NAME:-1v1/NoWeapon/HierarchySelfplayKeep}"
+fi
 algo="ppo"
 
 case "$variant" in
@@ -270,7 +282,13 @@ if [ -n "$lowlevel_actor_path" ]; then
 fi
 
 if [ -n "$keep_dir" ]; then
-    scenario="1v1/NoWeapon/HierarchySelfplayKeep"
+    case "$scenario" in
+        1v1/NoWeapon/HierarchySelfplayKeep|1v1/NoWeapon/HierarchySelfplayKeepHold)
+            ;;
+        *)
+            scenario="1v1/NoWeapon/HierarchySelfplayKeep"
+            ;;
+    esac
     set -- "$@" --keep-opponent-dir "$keep_dir"
 fi
 if [ -n "$resume_dir" ]; then
@@ -282,7 +300,11 @@ if [ "$selfplay_algo" = "fsp" ]; then
 else
     default_exp="1v1_hier_${variant}_${obs_tag}_${selfplay_algo}_${num_env_steps}"
 fi
-if [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeep" ]; then default_exp="keep_${default_exp}"; fi
+if [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeepHold" ]; then
+    default_exp="keep_hold_${default_exp}"
+elif [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeep" ]; then
+    default_exp="keep_${default_exp}"
+fi
 exp="${EXP_NAME:-$default_exp}"
 lowlevel_display="${lowlevel_actor_path:-envs/JSBSim/model/actor_heading.pt (default)}"
 
