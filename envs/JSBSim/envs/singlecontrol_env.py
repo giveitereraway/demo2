@@ -83,10 +83,25 @@ class SingleControlEnv(BaseEnv):
         taskname = getattr(self.config, 'task', None)
         if taskname == 'heading':
             self.task = HeadingTask(self.config)
+        elif taskname == "heading_agile_v2":
+            from ..tasks.heading_agile_v2_task import HeadingAgileV2Task
+            self.task = HeadingAgileV2Task(self.config)
         elif taskname == "HumanFreeFly":
             self.task = HumanFreeFlyTask(self.config)
         else:
             raise NotImplementedError(f'Unknown taskname: {taskname}')
+
+    def seed(self, seed=None):
+        seeds = super().seed(seed)
+        if getattr(self.task, "evaluating", False):
+            self.task.seed_evaluation(seeds[0])
+        return seeds
+
+    def _finish_step(self, info):
+        if self.config.task != "heading_agile_v2":
+            return super()._finish_step(info)
+        reward, done, info = self.task.finish_step(self, info)
+        return self._pack(self.get_obs()), np.array([[reward]]), np.array([[done]]), info
 
     def reset(self):
         self.current_step = 0 # 重置步数计数器
@@ -101,7 +116,11 @@ class SingleControlEnv(BaseEnv):
             self.init_states = [sim.init_state.copy() for sim in self.agents.values()]
         init_heading = self.np_random.uniform(0., 180.)
         init_altitude = self.np_random.uniform(14000., 30000.)
-        init_velocities_u = self.np_random.uniform(400., 1200.)
+        min_u = float(getattr(self.config, "min_init_velocities_u_fps", 400.0))
+        max_u = float(getattr(self.config, "max_init_velocities_u_fps", 1200.0))
+        init_velocities_u = self.np_random.uniform(min_u, max_u)
+        if getattr(self.task, "evaluating", False):
+            init_heading, init_altitude, init_velocities_u = self.task.eval_initial()
         for init_state in self.init_states:
             init_state.update({
                 'ic_psi_true_deg': init_heading,

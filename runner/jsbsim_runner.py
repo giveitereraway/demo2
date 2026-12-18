@@ -38,6 +38,7 @@ class JSBSimRunner(Runner):
     def run(self):
         self.warmup() # warmup() 为后续的 collect() 和 insert() 方法提供基础：collect() 方法会使用 self.buffer.obs[step] 来获取当前观测；insert() 方法会向缓冲区添加新的经验数据
         mix_pfsp = getattr(self, "mix_pfsp", False)
+        v2 = getattr(self.all_args, "scenario_name", None) == "1/heading_agile_v2"
 
         start = time.time()
         self.total_num_steps = 0
@@ -47,6 +48,8 @@ class JSBSimRunner(Runner):
         for episode in range(start_update, episodes):
 
             heading_turns_list = []
+            v2_commands = []
+            v2_stream_mae = []
 
             """PPO算法需要“采集一段轨迹”后,统一进行训练,而不是每一步都立刻更新网络
             只有收集到足够多的经验数据后,才能用这些数据来计算Return、Advantag,并进行批量训练"""
@@ -63,6 +66,10 @@ class JSBSimRunner(Runner):
 
                 # Extra recorded information
                 for info in infos:
+                    if v2 and "v2_errors" in info:
+                        v2_commands.append(info)
+                    if v2 and "v2_stream_mae" in info:
+                        v2_stream_mae.append(info["v2_stream_mae"])
                     if 'heading_turn_counts' in info:
                         heading_turns_list.append(info['heading_turn_counts'])
 
@@ -80,6 +87,19 @@ class JSBSimRunner(Runner):
                 keep_info = self.direct_pool.metrics(self.buffer, self.total_num_steps / self.num_env_steps)
             train_infos = self.train() # 更新策略和价值网络
             train_infos.update(keep_info)
+            if v2:
+                train_infos["v2_train_stream_episodes"] = len(v2_stream_mae)
+                if v2_stream_mae:
+                    means = np.mean(v2_stream_mae, axis=0)
+                    for name, value in zip(("heading_deg", "altitude_m", "speed_mps"), means):
+                        train_infos[f"v2_train_stream_mae_{name}"] = value
+                if v2_commands:
+                    from .heading_agile_v2 import command_metrics
+                    train_infos.update(command_metrics(v2_commands, self.all_args.heading_error_limits))
+                # 在跨过里程碑的首次完整更新后按实际步数另存权重，继续原有训练预算。
+                previous = self.total_num_steps - self.buffer_size * self.n_rollout_threads
+                if any(previous < step <= self.total_num_steps for step in (20_000_000, 50_000_000, 80_000_000)):
+                    self.save_checkpoint(f"steps_{self.total_num_steps}")
 
             # post process
             if mix_pfsp:
@@ -181,13 +201,16 @@ class JSBSimRunner(Runner):
         eval_cumulative_rewards = np.zeros((self.n_eval_rollout_threads, *self.buffer.rewards.shape[2:]), dtype=np.float32)
 
         tracking = getattr(self.all_args, "heading_first_target", False)
+        extra_streams = getattr(self.all_args, "heading_stream_eval_episodes", 0)
+        expected = self.eval_episodes + extra_streams
         if tracking:
             seed = self.all_args.heading_target_eval_seed
             ranks = np.arange(self.n_eval_rollout_threads)
             # 每个环境的回合配额固定，避免按完成先后选择验证场景。
-            remaining = (self.eval_episodes + self.n_eval_rollout_threads - 1 - ranks) // self.n_eval_rollout_threads
+            remaining = (expected + self.n_eval_rollout_threads - 1 - ranks) // self.n_eval_rollout_threads
             episode_ok = np.ones(self.n_eval_rollout_threads, dtype=bool)
             passed = 0
+            v2_episodes, v2_streams = [], []
             limits = np.asarray(self.all_args.heading_error_limits)
             eval_obs = self.eval_envs.reset(seeds=[seed + int(rank) for rank in ranks])
         else:
@@ -200,7 +223,7 @@ class JSBSimRunner(Runner):
             print("reconnect tacview.....")
             self.tacview.reconnect()
         
-        while total_episodes < self.eval_episodes:
+        while total_episodes < expected:
 
             self.policy.prep_rollout()
             eval_actions, eval_rnn_states = self.policy.act(np.concatenate(eval_obs),
@@ -233,19 +256,28 @@ class JSBSimRunner(Runner):
             eval_cumulative_rewards += eval_rewards
             eval_dones_env = np.all(eval_dones.squeeze(axis=-1), axis=-1)
             counted_dones = eval_dones_env
+            reward_dones = counted_dones
             if tracking:
                 counted_dones = eval_dones_env & (remaining > 0)
+                reward_dones = counted_dones.copy()
                 for rank, info in enumerate(eval_infos):
                     errors = info.get("heading_tracking_errors")
                     if errors is not None:
                         episode_ok[rank] &= bool(np.all(np.abs(errors[:limits.size]) <= limits))
                     if counted_dones[rank]:
+                        # 连续验证单独计分，保持 12 秒固定验证的分母和回报口径。
+                        if "v2_stream_errors" in info:
+                            v2_streams.append(info)
+                            reward_dones[rank] = False
+                            continue
+                        if "v2_case" in info:
+                            v2_episodes.append(info)
                         passed += int(episode_ok[rank] and errors is not None
                                       and info.get("heading_tracking_timeout", False))
                 remaining[counted_dones] -= 1
                 episode_ok[eval_dones_env] = True
             total_episodes += np.sum(counted_dones)
-            eval_episode_rewards.append(eval_cumulative_rewards[counted_dones])
+            eval_episode_rewards.append(eval_cumulative_rewards[reward_dones])
             eval_cumulative_rewards[eval_dones_env == True] = 0
 
             eval_masks = np.ones_like(eval_masks, dtype=np.float32)
@@ -254,8 +286,13 @@ class JSBSimRunner(Runner):
 
         eval_infos = {}
         if tracking:
+            if extra_streams and (len(v2_streams) != extra_streams or len(v2_episodes) != self.eval_episodes):
+                raise RuntimeError("V2 固定指令或连续指令的实际验证数量与配置不符")
             eval_infos["heading_tracking_pass_rate"] = passed / self.eval_episodes
             self.record_heading_first_target(total_num_steps, passed)
+            if v2_episodes:
+                from .heading_agile_v2 import record_tracking_best
+                eval_infos.update(record_tracking_best(self, total_num_steps, v2_episodes, v2_streams))
         mean_reward = float(np.concatenate(eval_episode_rewards).mean(axis=1).mean())
         eval_infos['eval_average_episode_rewards'] = mean_reward
         logging.info(" eval average episode rewards: %s", mean_reward)

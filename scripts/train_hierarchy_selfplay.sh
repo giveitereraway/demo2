@@ -34,7 +34,7 @@
 # - 换动作空间续训时不能沿用旧权重直接 --model-dir：model_config.json 会校验观测/动作空间并报错。
 
 usage() {
-    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>] [--keep-hold] [--keep-opponent-dir <端到端运行目录>] [--model-dir <分层续训目录>]"
+    echo "用法：$0 {ppo-mlp|ppo-gru|ppo-igru|ppo-attention|ppo-gru-attention|spo-mlp|spo-gru|spo-igru|spo-attention|spo-gru-attention} [clean|mixed|radar|joint] [seed] [lowlevel_actor_path] [--lowlevel-actor-path <path>] [--selfplay-algorithm <algo>] [--keep-hold|--keep-hold-v2] [--keep-opponent-dir <端到端运行目录>] [--model-dir <分层续训目录>]"
 }
 
 caller_pwd="$(pwd)"
@@ -59,8 +59,9 @@ while [ $# -gt 0 ]; do
                 usage
                 exit 0
                 ;;
-            --keep-hold)
-                cli_keep_hold=1
+            --keep-hold|--keep-hold-v2)
+                if [ "$cli_keep_hold" -ne 0 ]; then usage >&2; exit 2; fi
+                if [ "$1" = "--keep-hold-v2" ]; then cli_keep_hold=2; else cli_keep_hold=1; fi
                 shift
                 continue
                 ;;
@@ -179,7 +180,9 @@ history_length="${HISTORY_LENGTH:-16}"
 env="SingleCombat"
 # 默认 [6, 6, 4] 无锁 KEEP 场景；--keep-hold 切至高度 3s Action Mask 场景 HierarchySelfplayKeepHold；
 # SCENARIO_NAME 也可显式指定 HierarchySelfplayKeepHold、[7, 9, 5]（HierarchySelfplay）或 [3, 5, 3]（HierarchySelfplay353）。
-if [ "$cli_keep_hold" -eq 1 ]; then
+if [ "$cli_keep_hold" -eq 2 ]; then
+    scenario="1v1/NoWeapon/HierarchySelfplayKeepHoldV2"
+elif [ "$cli_keep_hold" -eq 1 ]; then
     scenario="1v1/NoWeapon/HierarchySelfplayKeepHold"
 else
     scenario="${SCENARIO_NAME:-1v1/NoWeapon/HierarchySelfplayKeep}"
@@ -283,7 +286,7 @@ fi
 
 if [ -n "$keep_dir" ]; then
     case "$scenario" in
-        1v1/NoWeapon/HierarchySelfplayKeep|1v1/NoWeapon/HierarchySelfplayKeepHold)
+        1v1/NoWeapon/HierarchySelfplayKeep|1v1/NoWeapon/HierarchySelfplayKeepHold|1v1/NoWeapon/HierarchySelfplayKeepHoldV2)
             ;;
         *)
             scenario="1v1/NoWeapon/HierarchySelfplayKeep"
@@ -300,7 +303,13 @@ if [ "$selfplay_algo" = "fsp" ]; then
 else
     default_exp="1v1_hier_${variant}_${obs_tag}_${selfplay_algo}_${num_env_steps}"
 fi
-if [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeepHold" ]; then
+if [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeepHoldV2" ]; then
+    if [ -z "$lowlevel_actor_path" ]; then
+        echo "KeepHoldV2 须显式提供 --lowlevel-actor-path 指定配套的 V2 底层权重" >&2
+        exit 2
+    fi
+    default_exp="keep_hold_v2_${default_exp}"
+elif [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeepHold" ]; then
     default_exp="keep_hold_${default_exp}"
 elif [ "$scenario" = "1v1/NoWeapon/HierarchySelfplayKeep" ]; then
     default_exp="keep_${default_exp}"

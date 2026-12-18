@@ -443,6 +443,7 @@ class KeepSingleCombatTask(HierarchicalSingleCombatTask):
 
     def __init__(self, config):
         self.altitude_hold_s = keep_targets.altitude_hold_seconds(config)
+        self.target_limits = keep_targets.target_limits(config)
         super().__init__(config)
         self.levels = keep_targets.grid(config)
         self.interface = keep_targets.metadata(config, self.lowlevel_policy)
@@ -456,7 +457,8 @@ class KeepSingleCombatTask(HierarchicalSingleCombatTask):
 
     def reset(self, env):
         self.targets = {
-            uid: keep_targets.TargetState(self.levels, sim, altitude_hold_s=self.altitude_hold_s)
+            uid: keep_targets.TargetState(self.levels, sim, altitude_hold_s=self.altitude_hold_s,
+                                          limits=self.target_limits)
             for uid, sim in env.agents.items()
         }
         return super().reset(env)

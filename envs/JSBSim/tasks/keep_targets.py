@@ -4,12 +4,13 @@ import hashlib
 import numpy as np
 
 from ..core.catalog import Catalog as c
-from ..utils.utils import in_range_deg
+from ..utils.utils import in_range_deg, parse_config
 
 
 SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeep"
 HOLD_SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeepHold"
-SCENARIOS = (SCENARIO, HOLD_SCENARIO)
+V2_SCENARIO = "1v1/NoWeapon/HierarchySelfplayKeepHoldV2"
+SCENARIOS = (SCENARIO, HOLD_SCENARIO, V2_SCENARIO)
 VERSION = "keep_v1"
 KEEP = (5, 5, 3)
 # 初始单轴 KEEP 先验概率（由 0.70 下调至 0.40，使三轴同时 KEEP 的联合先验从 34.3% 降至 6.4%，提升早期探索与垂直机动活性）
@@ -63,6 +64,25 @@ def grid(config):
     return result
 
 
+def target_limits(config):
+    """V2 边界只在单机场景定义，旧 KEEP 与 KeepHold 不限幅。"""
+    if getattr(config, "task", None) != "heading_agile_v2":
+        profile = getattr(config, "target_profile", None)
+        if profile is None:
+            return None
+        if profile != "heading_agile_v2":
+            raise ValueError(f"未知目标边界配置 {profile}")
+        config = parse_config("1/heading_agile_v2")
+    limits = np.asarray([config.v2_altitude_limits_m, config.v2_speed_limits_mps], dtype=float)
+    if limits.shape != (2, 2) or not np.isfinite(limits).all() or np.any(limits[:, 0] >= limits[:, 1]):
+        raise ValueError("高度和前向速度目标边界必须为递增的有限数对")
+    return tuple(map(tuple, limits.tolist()))
+
+
+def bounded(value, limits):
+    return min(max(value, limits[0]), limits[1])
+
+
 def metadata(config, lowlevel):
     if lowlevel is None:
         raise ValueError("KEEP 需要加载有效的底层飞控策略")
@@ -72,6 +92,10 @@ def metadata(config, lowlevel):
     if hold_s > 0.0:
         info["altitude_hold_seconds"] = hold_s
         info["altitude_lock_obs_index"] = ALTITUDE_LOCK_OBS_INDEX
+    limits = target_limits(config)
+    if limits is not None:
+        info["target_profile"] = config.target_profile
+        info["target_limits_m_mps"] = [list(pair) for pair in limits]
     return info
 
 
@@ -81,7 +105,7 @@ def measurements(sim):
 
 
 class TargetState:
-    def __init__(self, levels, sim, altitude_hold_s=0.0):
+    def __init__(self, levels, sim, altitude_hold_s=0.0, *, limits=None):
         hold_s = float(altitude_hold_s)
         if not np.isfinite(hold_s) or hold_s < 0.0:
             raise ValueError(f"altitude_hold_s 必须为非负有限数值，当前={altitude_hold_s}")
@@ -89,10 +113,17 @@ class TargetState:
         self.altitude_hold_s = hold_s
         now = float(sim.get_sim_time())
         self.target = measurements(sim)
+        self.limits = limits
+        self._bound_target()
         self.written = np.full(3, now, dtype=float)
         # 首步 t=0 默认未锁定，允许立即下发第一条高度目标指令。
         self.altitude_unlock_time = now
         self.last_change = np.zeros(3)
+
+    def _bound_target(self):
+        if self.limits is not None:
+            self.target[0] = bounded(self.target[0], self.limits[0])
+            self.target[2] = bounded(self.target[2], self.limits[1])
 
     def error(self, current):
         delta = self.target - current
@@ -138,6 +169,8 @@ class TargetState:
             if axis == 0 and self.altitude_hold_s > 0.0:
                 self.altitude_unlock_time = now + self.altitude_hold_s
         self.target[1] %= 360.
+        # 先限幅绝对目标，再计算实际改写量、策略反馈和底层跟踪误差。
+        self._bound_target()
         self.last_change = self.target - previous
         self.last_change[1] = in_range_deg(self.last_change[1])
         return self.error(current)

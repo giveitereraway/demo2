@@ -516,6 +516,7 @@ class ActorController(TacticalMissileAwareMixin):
     lowlevel_encoder: Optional[str] = None
     keep_levels: Optional[tuple] = None
     keep_altitude_hold_s: float = 0.0
+    keep_target_limits: Optional[tuple] = None
     keep_reference: Optional[dict] = None
     norm_delta_altitude: np.ndarray = field(
         default_factory=lambda: np.array([0.1, 0.0, -0.1], dtype=np.float32)
@@ -543,7 +544,8 @@ class ActorController(TacticalMissileAwareMixin):
             sim = env.agents[agent_id]
             if self.target_state is None:
                 self.target_state = keep_targets.TargetState(
-                    self.keep_levels, sim, altitude_hold_s=self.keep_altitude_hold_s
+                    self.keep_levels, sim, altitude_hold_s=self.keep_altitude_hold_s,
+                    limits=self.keep_target_limits,
                 )
             obs = self.target_state.observation(obs, sim)
         obs_batch = np.expand_dims(obs, axis=0)
@@ -852,6 +854,7 @@ def load_controller(
         norm_delta_velocity=norm_delta_velocity,
         keep_levels=keep_targets.grid(actor_env.config) if keep else None,
         keep_altitude_hold_s=keep_targets.altitude_hold_seconds(actor_env.config) if keep else 0.0,
+        keep_target_limits=keep_targets.target_limits(actor_env.config) if keep else None,
         keep_reference=keep_config.get("keep_reference"),
     )
     controller.reset()

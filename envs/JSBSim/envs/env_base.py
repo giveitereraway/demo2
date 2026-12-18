@@ -150,7 +150,9 @@ class BaseEnv(gymnasium.Env):
                 sim.run() # 导弹的仿真
         #print("simulation ok")
         self.task.step(self)
-        #print('task.step ok')
+        return self._finish_step(info)
+
+    def _finish_step(self, info):
         obs = self.get_obs()
         #print('get_obs ok')
         dones = {}

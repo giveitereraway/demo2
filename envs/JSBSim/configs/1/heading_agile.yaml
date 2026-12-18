@@ -1,0 +1,45 @@
+# 空战敏捷底层飞控场景：保持 12 维观测与 [41,41,41,30] 动作接口不变，解除急转滚转惩罚并加入防失速约束
+task: heading
+agile_heading_reward: true
+min_init_velocities_u_fps: 560.0   # ~171 m/s
+max_init_velocities_u_fps: 1050.0  # ~320 m/s
+
+# simulation config
+sim_freq: 60
+agent_interaction_steps: 12 # step 0.2s
+
+# termination config
+max_steps: 1000             # episode length: 200s
+altitude_limit: 2500
+acceleration_limit_x: 10.0
+acceleration_limit_y: 10.0
+acceleration_limit_z: 10.0
+
+# aircraft config
+aircraft_configs: {
+  A0100: {
+    color: Red,
+    model: f16,
+    max_heading_increment: 180,          # degree
+    max_altitude_increment: 7000,        # feet
+    max_velocities_u_increment: 100,     # m/s
+    min_target_velocities_u_mps: 170.0,  # 避免采样准失速速度目标
+    max_target_velocities_u_mps: 320.0,
+    check_interval: 12,                  # 缩短考核间隔，逼出高转弯率
+    early_retarget_steps: 5,             # |Δψ|<5° 且 |Δh|<100m 连续保持 1.0s 即切下一目标
+    init_state: {
+      ic_long_gc_deg: 120.0,
+      ic_lat_geod_deg: 60.0,
+      ic_h_sl_ft: 20000,
+      ic_psi_true_deg: 0.0,
+      ic_u_fps: 800.0,
+    }
+  }
+}
+# (lontitude, latitude, altitude)
+battle_field_center: [120.0, 60.0, 0.0]
+
+# reward config
+AltitudeReward_safe_altitude: 4.0
+AltitudeReward_danger_altitude: 3.5
+AltitudeReward_Kv: 0.2

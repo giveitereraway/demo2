@@ -1,0 +1,43 @@
+# 独立单机三轴跟踪，观测、动作和保护条件沿用原飞控接口。
+task: heading_agile_v2
+sim_freq: 60
+agent_interaction_steps: 12
+max_steps: 1000
+altitude_limit: 2500
+acceleration_limit_x: 10.0
+acceleration_limit_y: 10.0
+acceleration_limit_z: 10.0
+min_init_velocities_u_fps: 560.0
+max_init_velocities_u_fps: 1050.0
+
+aircraft_configs:
+  A0100:
+    color: Red
+    model: f16
+    init_state:
+      ic_long_gc_deg: 120.0
+      ic_lat_geod_deg: 60.0
+      ic_h_sl_ft: 20000
+      ic_psi_true_deg: 0.0
+      ic_u_fps: 800.0
+battle_field_center: [120.0, 60.0, 0.0]
+AltitudeReward_safe_altitude: 4.0
+AltitudeReward_danger_altitude: 3.5
+AltitudeReward_Kv: 0.2
+
+# 按所有并行环境的累计交互步数推进，只在新指令开始时更新阶段。
+v2_curriculum:
+  - {start: 0,        duration_s: [20, 30], axes: 1, keep_probability: 0.0}
+  - {start: 5000000,  duration_s: [12, 25], axes: 2, keep_probability: 0.0}
+  - {start: 15000000, duration_s: [5, 20],  axes: 3, keep_probability: 0.0}
+  - {start: 20000000, duration_s: [3, 20],  axes: 3, keep_probability: 0.5}
+  - {start: 60000000, duration_s: [3, 30],  axes: 3, keep_probability: 0.5}
+v2_altitude_limits_m: [4000, 10000]
+v2_speed_limits_mps: [170, 320]
+# 从达到门槛后的首次重置起逐局采样。每组固定验证另加一段独立连续指令。
+v2_stream_start: 20000000
+v2_stream_probability: 0.30
+v2_stream_eval_seconds: 30
+v2_fixed_probability: 0.5
+v2_stable_steps: 5
+v2_stable_limits: [5, 50, 10]  # 航向角度、高度米、前向速度米每秒

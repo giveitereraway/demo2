@@ -18,7 +18,19 @@ num_env_steps="${NUM_ENV_STEPS:-1e8}"
 ppo_epoch="${PPO_EPOCH:-8}"
 num_mini_batch="${NUM_MINI_BATCH:-8}"
 history_length="${HISTORY_LENGTH:-16}"
-exp="${EXP_NAME:-heading_${loss}_${encoder}}"
+scenario="${SCENARIO_NAME:-1/heading}"
+default_exp="heading_${loss}_${encoder}"
+eval_episodes=32
+if [ "$scenario" = "1/heading_agile_v2" ]; then
+    loss="${1:-spo}"
+    encoder="${2:-igru}"
+    observation="${3:-clean}"
+    default_exp="heading_agile_v2_${loss}_${encoder}"
+    eval_episodes=576
+elif [ "$scenario" = "1/heading_agile" ]; then
+    default_exp="heading_agile_${loss}_${encoder}"
+fi
+exp="${EXP_NAME:-$default_exp}"
 
 case "$encoder" in
     mlp)
@@ -61,9 +73,15 @@ case "$observation" in
         ;;
 esac
 
+if [ "$scenario" = "1/heading_agile_v2" ]; then
+    set -- "$@" --heading-error-limits 10 100 24
+else
+    set -- "$@" --heading-error-limits 10 200
+fi
+
 . ./train/device.sh || exit 1
 run_jsbsim_training \
-    --env-name SingleControl --scenario-name 1/heading \
+    --env-name SingleControl --scenario-name "$scenario" \
     --algorithm-name ppo --experiment-name "$exp" \
     --policy-loss "$loss" --memory-encoder "$encoder" "$@" \
     --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 \
@@ -73,7 +91,6 @@ run_jsbsim_training \
     --max-grad-norm 2 --entropy-coef 1e-3 \
     --act-hidden-size "128 128" \
     --use-eval --heading-first-target \
-    --eval-interval 10 --eval-episodes 32 --n-eval-rollout-threads 4 \
-    --heading-error-limits 10 200 \
+    --eval-interval 10 --eval-episodes "$eval_episodes" --n-eval-rollout-threads 4 \
     --heading-target-pass-rate 0.75 --heading-target-eval-seed 2026 \
     --user-name sf
