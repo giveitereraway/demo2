@@ -57,16 +57,29 @@ def install_stable_camera() -> None:
     SmartCamera.update_camera_tracking = update_tracking
 
 
-def launch_game() -> None:
+def launch_game(replay_python: str = None, acmi: Path = None) -> None:
     # 官方模块和资源均以安装包的 source 目录为起点。
     sys.path.insert(0, str(Path.cwd()))
-    install_stable_camera()
+    workbench = None
+    if replay_python:
+        from dogfight2.replay_workbench import install_workbench
+
+        workbench = install_workbench(replay_python, acmi)
+    else:
+        from dogfight2.f16_livery import install_network_f16_livery
+
+        install_stable_camera()
+        install_network_f16_livery()
     entrypoint = Path("main.py").resolve()
     sys.argv = [str(entrypoint)]
     # 官方入口会从 sys.argv 中移除脚本名，按脚本入口的方式执行。
-    exec(compile(entrypoint.read_bytes(), str(entrypoint), "exec"), {
-        "__name__": "__main__", "__file__": str(entrypoint), "__package__": None,
-    })
+    try:
+        exec(compile(entrypoint.read_bytes(), str(entrypoint), "exec"), {
+            "__name__": "__main__", "__file__": str(entrypoint), "__package__": None,
+        })
+    finally:
+        if workbench is not None:
+            workbench.close()
 
 
 def main() -> int:
@@ -78,8 +91,13 @@ def main() -> int:
     if sys.argv[1:2] == ["--game-process"]:
         from dogfight2.timing import precise_timer
 
-        with precise_timer(enabled="--precise-timing" in sys.argv[2:]):
-            launch_game()
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--precise-timing", action="store_true")
+        parser.add_argument("--replay-python")
+        parser.add_argument("--acmi", type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        with precise_timer(enabled=args.precise_timing):
+            launch_game(args.replay_python, args.acmi)
         return 0
 
     from project_env import load_dotenv
@@ -89,6 +107,8 @@ def main() -> int:
     parser.add_argument("--dogfight-dir", type=Path, default=os.environ.get("DOGFIGHT2_DIR") or None,
                         help="Dogfight 2 发行包目录，默认读取 .env 中的 DOGFIGHT2_DIR")
     parser.add_argument("--precise-timing", action="store_true", help="为 Windows 游戏进程启用高精度定时")
+    parser.add_argument("--replay-workbench", action="store_true", help="启动人机协同训练仿真平台")
+    parser.add_argument("--acmi", type=Path, help="在仿真平台中预先打开一条 ACMI 轨迹")
     args = parser.parse_args()
     if args.dogfight_dir is None:
         parser.error("请设置 .env 中的 DOGFIGHT2_DIR，或传入 --dogfight-dir")
@@ -102,6 +122,12 @@ def main() -> int:
     command = [str(game_python), "-B", str(SCRIPT_PATH), "--game-process"]
     if args.precise_timing:
         command.append("--precise-timing")
+    if args.replay_workbench or args.acmi is not None:
+        if sys.platform != "win32":
+            parser.error("仿真平台的文件选择器需要 Windows")
+        command += ["--replay-python", sys.executable]
+        if args.acmi is not None:
+            command.extend(["--acmi", str(args.acmi.resolve())])
     return subprocess.run(command, cwd=source).returncode
 
 

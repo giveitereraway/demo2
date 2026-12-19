@@ -53,6 +53,16 @@ class AircraftTrack:
 
 def load_tracks(path: Path) -> list[AircraftTrack]:
     """读取本项目 ACMI 2.1 导出的绝对经纬度、高度和三个姿态角。"""
+    return _load_recordings(path, allow_restarts=False)[0]
+
+
+def load_recordings(path: Path) -> list[list[AircraftTrack]]:
+    """读取单局文件，或将项目旧日志中从零重新计时的多局分开。"""
+    return _load_recordings(path, allow_restarts=True)
+
+
+def _load_recordings(path: Path, *, allow_restarts: bool) -> list[list[AircraftTrack]]:
+    recordings = []
     samples = {}
     colors = {}
     timestamp = None
@@ -65,6 +75,10 @@ def load_tracks(path: Path) -> list[AircraftTrack]:
             try:
                 if line.startswith("#"):
                     next_time = float(line[1:])
+                    if allow_restarts and next_time == 0.0 and timestamp and timestamp > 0.0:
+                        recordings.append(_build_tracks(samples, colors))
+                        samples, colors = {}, {}
+                        timestamp = None
                     if not math.isfinite(next_time) or next_time < (timestamp or 0.0):
                         raise ValueError("时间戳必须是非负有限值，且按时间顺序排列")
                     timestamp = next_time
@@ -91,6 +105,11 @@ def load_tracks(path: Path) -> list[AircraftTrack]:
             except ValueError as error:
                 raise ValueError(f"ACMI 第 {line_number} 行：{error}") from error
 
+    recordings.append(_build_tracks(samples, colors))
+    return recordings
+
+
+def _build_tracks(samples, colors) -> list[AircraftTrack]:
     if not 1 <= len(samples) <= 2:
         raise ValueError(f"读到 {len(samples)} 条飞机轨迹。首版支持 1 条或 2 条飞机轨迹")
 

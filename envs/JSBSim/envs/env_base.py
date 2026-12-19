@@ -143,11 +143,7 @@ class BaseEnv(gymnasium.Env):
         # run simulation
         #print("开始仿真")
         for _ in range(self.agent_interaction_steps):
-            for sim in self._jsbsims.values(): # self._jsbsims.values()有2个
-                sim.run() # 飞行仿真，根据刚才写入的动作发生实际运动
-            for sim in self._tempsims.values():
-                #print(self._tempsims.keys())
-                sim.run() # 导弹的仿真
+            self._run_physics_substep()
         #print("simulation ok")
         self.task.step(self)
         #print('task.step ok')
@@ -168,6 +164,12 @@ class BaseEnv(gymnasium.Env):
             #print(info)
         #print(rewards)
         return self._pack(obs), self._pack(rewards), self._pack(dones), info
+
+    def _run_physics_substep(self):
+        for sim in self._jsbsims.values():
+            sim.run()
+        for sim in self._tempsims.values():
+            sim.run()
 
     def get_obs(self):
         """Returns all agent observations in a list. 收集并返回环境中所有智能体的观测数据

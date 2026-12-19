@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from dogfight2 import replay_acmi_dogfight as player
+from dogfight2.replay_clock import ReplayClock
 
 
 ACMI_HEADER = "FileType=text/acmi/tacview\nFileVersion=2.1\n0,ReferenceTime=2020-04-01T00:00:00Z\n"
@@ -47,6 +48,41 @@ def test_report_invalid_pose_with_line_number(tmp_path):
     path.write_text(ACMI_HEADER + "#0\nA0100,T=120|60|NaN|0|0|0,Name=F16\n", encoding="utf-8")
     with pytest.raises(ValueError, match="第 5 行.*6 个有限数值"):
         player.load_tracks(path)
+
+
+def test_workbench_separates_recordings_appended_by_legacy_exporter(tmp_path):
+    path = tmp_path / "recordings.acmi"
+    path.write_text(
+        ACMI_HEADER + "#0\nA0100,T=120|60|5000|0|0|0\n"
+        "#2\nA0100,T=120|60|5200|0|0|0\n"
+        "#0\nA0100,T=120|60|6000|0|0|0\n"
+        "#1\nA0100,T=120|60|6100|0|0|0\n",
+        encoding="utf-8",
+    )
+    first, second = player.load_recordings(path)
+    assert first[0].times.tolist() == [0.0, 2.0]
+    assert second[0].times.tolist() == [0.0, 1.0]
+    assert second[0].pose_at(0.5).position[1] == 6050.0
+    with pytest.raises(ValueError, match="时间戳"):
+        player.load_tracks(path)
+
+
+def test_workbench_clock_seeks_while_paused_then_resumes_at_selected_speed():
+    clock = ReplayClock(10.0)
+    clock.toggle()
+    clock.advance(2.0)
+    clock.toggle()
+    clock.seek(5.0)
+    clock.advance(20.0)
+    assert clock.position == 5.0
+    clock.speed = 2.0
+    clock.toggle()
+    clock.advance(1.0)
+    assert clock.position == 7.0
+    clock.advance(3.0)
+    assert (clock.position, clock.playing) == (10.0, False)
+    clock.toggle()
+    assert (clock.position, clock.playing) == (0.0, True)
 
 
 def test_replay_sends_both_poses_and_labels_before_updating_scene(tmp_path, monkeypatch):

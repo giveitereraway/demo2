@@ -121,6 +121,33 @@ python scripts/run_agent_app.py --offline --local --route gentle --instruction "
 
 #### 用 Dogfight 2 回放 ACMI
 
+**人机协同训练仿真平台**在同一个 DogFight 2 原生窗口中提供 ACMI 2.1 回放和三种实时演示。Windows 下双击仓库根目录的 `启动人机协同训练仿真平台.cmd` 即可启动。脚本从 PATH 查找 Conda，并激活已安装项目依赖的 `jsbsim` 环境。也可以在仓库根目录运行以下命令。
+
+```powershell
+conda activate jsbsim
+python dogfight2/launch_dogfight2.py --replay-workbench
+```
+
+`.env` 中的 `DOGFIGHT2_DIR` 指向已解压的 DogFight 2 目录。点击 `Open ACMI...` 选择文件，通过 `Play` / `Pause`、底部时间轴和 `Speed` 控制回放，通过 `Follow aircraft` 切换跟随对象。包含多局的旧文件会显示 `Recording` 选项。也可以传入 `--acmi "hierarchy1_follow_hierarchy2.txt.acmi"`，启动时预先加载双机样例。
+
+同一窗口的 `Mode` 可以切换到 `Single-aircraft demo`。点击 `Select model...` 选择与 Heading 场景兼容的 `actor_*.pt`，权重带有 `model_config.json` 时将两者保存在同一目录。点击 `Run preset` 运行平飞保持、转弯爬升、反向转弯减速和恢复平飞四个阶段，每阶段 30 个仿真秒。
+
+飞行中可编辑绝对航向、高度和机体前向速度，单位为度、米和米每秒。点击 `Apply targets` 后，模型从下一次决策起跟踪新目标，同时暂停预设阶段计时。点击 `Resume preset` 会恢复该阶段原目标，并继续剩余时间。面板中的 `Error` 为目标减当前值，航向误差按最短角度计算。
+
+单机演示在 `experiments/results/dogfight_heading_live/` 下为每次飞行保存 `flight.txt.acmi`、三轴目标值、实际值和误差的 `telemetry.csv`，以及会话信息 `session.json`。预设结束或点击 `Stop flight` 后，可以点击 `Replay this flight` 在当前窗口回放本次飞行。
+
+在 `Mode` 选择 `Two-aircraft demo` 可运行无武器双机演示。红方选择 `1v1/NoWeapon/Selfplay` 的端到端 actor 权重，蓝方可选择同类权重或 `Rule baseline`。点击 `Run match` 从场景固定初态开始。`Camera` 提供红方跟随、蓝方跟随和双机同框，面板显示两机距离、航向、高度、前向速度和终局得分。
+
+双机演示在 `experiments/results/dogfight_dual_live/` 下保存每局的 ACMI、遥测和会话信息。对局结束或手动停止后，点击 `Replay this match` 可以在原窗口打开本局轨迹。
+
+在 `Mode` 选择 `Human vs AI`，点击 `Select blue model...` 选择同类端到端权重，再点击 `Run match`。红机由玩家操纵，蓝机由模型操纵，沿用无武器双机演示的固定开局。W/S 抬头和低头，A/D 左右滚转，Q/E 左右偏航，R/F 增减油门。松开方向键后舵量平滑回中，油门保持。按 P 或点击 `Pause (P)` 可暂停，窗口失去焦点也会暂停。回到窗口后按 P 或点击 `Resume (P)` 继续。
+
+人机模式显示两机状态和红机的舵量、油门。结束或点击 `Stop match` 后，点击 `Replay this match` 可在同一个窗口打开本局 ACMI。轨迹、遥测和会话信息保存在 `experiments/results/dogfight_human_live/` 的本局目录。
+
+通过 `launch_dogfight2.py` 启动的仿真平台和 `Network mode` 会自动用 `dogfight2/assets/f16/` 下的极简蓝/红中性涂装覆盖原版 F-16 贴图（单机默认蓝方冷灰，双机按阵营色自动区分），不修改外部 DogFight 2 发行包文件。
+
+原有 Network mode 命令行入口如下。
+
 1. 双击 Dogfight 2 发行包里的 `start.bat`，在主菜单选中 `Network mode`，按空格进入。
 2. 在仓库根目录打开终端，激活 `jsbsim` 环境，运行下方命令。把示例文件名换成自己的 `.acmi` 文件路径。
 

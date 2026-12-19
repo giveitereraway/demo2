@@ -363,10 +363,21 @@ def set_command_target(
         reference_heading_deg = reference["initial_heading_deg"]
         reference_altitude_m = reference["initial_altitude_m"]
         reference_speed_mps = reference["initial_speed_mps"]
-    target_heading_deg = (reference_heading_deg + command.delta_heading_deg) % 360.0
-    target_altitude_m = reference_altitude_m + command.delta_altitude_m
-    target_speed_mps = reference_speed_mps + command.delta_velocity_mps
+    target_info = set_absolute_target(
+        env,
+        reference_heading_deg + command.delta_heading_deg,
+        reference_altitude_m + command.delta_altitude_m,
+        reference_speed_mps + command.delta_velocity_mps,
+    )
+    if reference is None:
+        target_info["actual_delta_heading_deg"] = command.delta_heading_deg
+    return target_info
 
+
+def set_absolute_target(
+    env: SingleControlEnv, target_heading_deg: float, target_altitude_m: float, target_speed_mps: float,
+) -> dict[str, float]:
+    """写入三轴绝对目标，保留评估场景的目标范围和检查时间设置。"""
     if CLAMP_TARGETS_TO_SAFE_RANGE:
         target_altitude_m = _clip_target(
             target_altitude_m, MIN_TARGET_ALTITUDE_M, MAX_TARGET_ALTITUDE_M
@@ -375,16 +386,13 @@ def set_command_target(
             target_speed_mps, MIN_TARGET_SPEED_MPS, MAX_TARGET_SPEED_MPS
         )
 
-    target_altitude_ft = target_altitude_m / FT_TO_M
-    sim.set_property_value(c.target_heading_deg, target_heading_deg)
-    sim.set_property_value(c.target_altitude_ft, target_altitude_ft)
+    sim = env.agents[AGENT_ID]
+    sim.set_property_value(c.target_heading_deg, target_heading_deg % 360.0)
+    sim.set_property_value(c.target_altitude_ft, target_altitude_m / FT_TO_M)
     sim.set_property_value(c.target_velocities_u_mps, target_speed_mps)
     sim.set_property_value(c.heading_check_time, FIXED_HEADING_CHECK_TIME_SEC)
 
-    target_info = read_command_target(env)
-    if reference is None:
-        target_info["actual_delta_heading_deg"] = command.delta_heading_deg
-    return target_info
+    return read_command_target(env)
 
 
 def read_command_target(env: SingleControlEnv) -> dict[str, float]:
