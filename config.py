@@ -72,6 +72,8 @@ def _get_prepare_config(parser: argparse.ArgumentParser):
                        help='Number of environment steps to train (default: 1e7)')
     group.add_argument("--model-dir", type=str, default=None,
                        help="By default None. set the path to pretrained model.")
+    group.add_argument("--restore-tag", type=str, default="latest",
+                       help="使用 --model-dir 恢复或热启动时加载的权重标签（默认 latest，可选 best、tracking_best 等）")
     group.add_argument("--swanlab-mode", choices=SWANLAB_MODES,
                        help=f"SwanLab 记录模式，训练默认 {DEFAULT_TRAIN_SWANLAB_MODE}，可通过 SWANLAB_MODE 覆盖。")
     group.add_argument("--user-name", type=str, default='liuqh',

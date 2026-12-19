@@ -21,7 +21,16 @@ history_length="${HISTORY_LENGTH:-16}"
 scenario="${SCENARIO_NAME:-1/heading}"
 default_exp="heading_${loss}_${encoder}"
 eval_episodes=32
-if [ "$scenario" = "1/heading_agile_v2" ]; then
+lr="${LR:-3e-4}"
+if [ "$scenario" = "1/heading_agile_v2_1" ]; then
+    loss="${1:-spo}"
+    encoder="${2:-igru}"
+    observation="${3:-clean}"
+    num_env_steps="${NUM_ENV_STEPS:-3e7}"
+    lr="${LR:-1.5e-4}"
+    default_exp="heading_agile_v2_1_${loss}_${encoder}"
+    eval_episodes=576
+elif [ "$scenario" = "1/heading_agile_v2" ]; then
     loss="${1:-spo}"
     encoder="${2:-igru}"
     observation="${3:-clean}"
@@ -73,10 +82,13 @@ case "$observation" in
         ;;
 esac
 
-if [ "$scenario" = "1/heading_agile_v2" ]; then
+if [ "$scenario" = "1/heading_agile_v2" ] || [ "$scenario" = "1/heading_agile_v2_1" ]; then
     set -- "$@" --heading-error-limits 10 100 24
 else
     set -- "$@" --heading-error-limits 10 200
+fi
+if [ -n "${MODEL_DIR:-}" ]; then
+    set -- "$@" --model-dir "$MODEL_DIR" --restore-tag "${RESTORE_TAG:-latest}"
 fi
 
 . ./train/device.sh || exit 1
@@ -87,7 +99,7 @@ run_jsbsim_training \
     --seed "$seed" --n-training-threads 1 --n-rollout-threads 32 \
     --log-interval 1 --save-interval 1 \
     --num-mini-batch "$num_mini_batch" --buffer-size 3000 --num-env-steps "$num_env_steps" \
-    --lr 3e-4 --gamma 0.99 --ppo-epoch "$ppo_epoch" --clip-param 0.2 \
+    --lr "$lr" --gamma 0.99 --ppo-epoch "$ppo_epoch" --clip-param 0.2 \
     --max-grad-norm 2 --entropy-coef 1e-3 \
     --act-hidden-size "128 128" \
     --use-eval --heading-first-target \

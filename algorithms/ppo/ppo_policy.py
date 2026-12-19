@@ -33,6 +33,9 @@ class PPOPolicy:
             "use_feature_normalization": args.use_feature_normalization,
             "use_prior": args.use_prior,
         }
+        mt_interface = getattr(args, "mt_interface", None)
+        if mt_interface is not None:
+            self.model_config["mt_interface"] = mt_interface
         interface = getattr(args, "keep_interface", None)
         if interface is not None:
             from envs.JSBSim.tasks.keep_targets import INITIAL_KEEP_PROB

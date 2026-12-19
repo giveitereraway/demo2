@@ -5,10 +5,12 @@ from collections import deque
 from .singlecombat_task import (
     SingleCombatTask,
     HierarchicalSingleCombatTask,
+    MTSingleCombatTask,
     TacticalActionTranslator,
     TacticalHierarchicalSingleCombatTask,
     _get_enemy_radar_track,
 )
+from . import mt_guidance_targets
 from ..reward_functions import AltitudeReward, PostureReward, MissilePostureReward, EventDrivenReward, ShootPenaltyReward
 from ..core.simulatior import MissileSimulator
 from ..utils.utils import LLA2NEU, get_AO_TA_R
@@ -498,3 +500,67 @@ class TacticalHierarchicalSingleCombatShootTask(
 
     def step(self, env):
         SingleCombatShootMissileTask.step(self, env)
+
+
+class MTSingleCombatShootTask(MTSingleCombatTask, SingleCombatShootMissileTask):
+    """第四章双时间尺度制导-飞控分层任务（MT-SPO-IGRU，带导弹 1v1）。"""
+
+    def __init__(self, config: str, lowlevel_actor_path=None):
+        MTSingleCombatTask.__init__(self, config, lowlevel_actor_path=lowlevel_actor_path)
+        self.max_attack_angle = getattr(self.config, "max_attack_angle", 180)
+        self.max_attack_distance = getattr(self.config, "max_attack_distance", np.inf)
+        self.min_attack_interval = getattr(self.config, "min_attack_interval", 125)
+        self.reward_functions = [
+            PostureReward(self.config),
+            AltitudeReward(self.config),
+            EventDrivenReward(self.config),
+            ShootPenaltyReward(self.config),
+        ]
+
+    def load_observation_space(self):
+        # 21 维原版外部观测（本机 9 + 敌机 6 + 导弹告警 6）+ 3 维层间闭环剩余跟踪误差 = 24 维
+        self.observation_space = spaces.Box(low=-10.0, high=10.0, shape=(24,), dtype=np.float32)
+
+    def load_action_space(self):
+        spec = mt_guidance_targets.parse_mt_spec(self.config)
+        subgoal_space = spaces.MultiDiscrete([
+            len(spec["altitude_levels_m"]),
+            len(spec["heading_levels_deg"]),
+            len(spec["speed_levels_mps"]),
+        ])
+        self.action_space = spaces.Tuple([subgoal_space, spaces.Discrete(2)])
+
+    def get_obs(self, env, agent_id):
+        base_obs = SingleCombatShootMissileTask.get_obs(self, env, agent_id)
+        return self.mt_targets[agent_id].observation(base_obs, env.agents[agent_id])
+
+    def latch_macro_action(self, env, unpacked_action):
+        MTSingleCombatTask.latch_macro_action(self, env, unpacked_action)
+        for agent_id, act in unpacked_action.items():
+            if self.use_baseline and agent_id in env.enm_ids:
+                self._shoot_action[agent_id] = 0
+            else:
+                self._shoot_action[agent_id] = int(np.asarray(act).reshape(-1)[-1])
+
+    def normalize_action(self, env, agent_id, action):
+        if self.use_baseline and agent_id in env.enm_ids:
+            self._shoot_action[agent_id] = 0
+            return self.baseline_agent.get_action(env.agents[agent_id])
+        if not self._latched_this_macro:
+            arr = np.asarray(action).reshape(-1)
+            self._shoot_action[agent_id] = int(arr[-1])
+            self.mt_targets[agent_id].latch(arr[:3], env.agents[agent_id])
+        delta = self.mt_targets[agent_id].normalized_error(env.agents[agent_id])
+        return self._run_mt_lowlevel_policy(env, agent_id, delta)
+
+    def reset(self, env):
+        self.mt_targets = {
+            uid: mt_guidance_targets.MTGuidanceTargetState(self.mt_spec, sim)
+            for uid, sim in env.agents.items()
+        }
+        self._latched_this_macro = False
+        self._inner_rnn_states = self._init_inner_rnn_states(env)
+        return SingleCombatShootMissileTask.reset(self, env)
+
+    def step(self, env):
+        return SingleCombatShootMissileTask.step(self, env)

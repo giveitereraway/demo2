@@ -67,6 +67,7 @@ try:
     from envs.JSBSim.core.catalog import Catalog as c
     from envs.JSBSim.envs import SingleCombatEnv
     from envs.JSBSim.tasks import keep_targets
+    from envs.JSBSim.tasks import mt_guidance_targets
     from experiments.keep_pairing import paired_summary
     from envs.JSBSim.envs.singlecombat_env import RadarTrackDegrader, extract_true_enemy_track
     from envs.JSBSim.tasks.singlecombat_task import TacticalActionTranslator, _get_enemy_radar_track
@@ -400,12 +401,14 @@ def apply_cli_args(args: argparse.Namespace) -> None:
 TASK_FAMILY = {
     "singlecombat": "NoWeapon",
     "hierarchical_singlecombat": "NoWeapon",
+    "mt_hierarchical_singlecombat": "NoWeapon",
     "tactical_hierarchical_singlecombat": "NoWeapon",
     "singlecombat_dodge_missile": "DodgeMissile",
     "hierarchical_singlecombat_dodge_missile": "DodgeMissile",
     "tactical_hierarchical_singlecombat_dodge_missile": "DodgeMissile",
     "singlecombat_shoot": "ShootMissile",
     "hierarchical_singlecombat_shoot": "ShootMissile",
+    "mt_hierarchical_singlecombat_shoot": "ShootMissile",
     "tactical_hierarchical_singlecombat_shoot": "ShootMissile",
 }
 
@@ -454,6 +457,8 @@ def build_actor_args_from_checkpoint(
     args.use_prior = config["use_prior"]
     if "keep_interface" in config:
         args.keep_interface = config["keep_interface"]
+    if "mt_interface" in config:
+        args.mt_interface = config["mt_interface"]
     if args.memory_encoder in {"mlp", "gru"}:
         args.recurrent_hidden_layers, args.recurrent_hidden_size = config["state_shape"]
     elif args.memory_encoder == "temporal_attention":
@@ -518,6 +523,7 @@ class ActorController(TacticalMissileAwareMixin):
     keep_altitude_hold_s: float = 0.0
     keep_target_limits: Optional[tuple] = None
     keep_reference: Optional[dict] = None
+    mt_spec: Optional[dict] = None
     norm_delta_altitude: np.ndarray = field(
         default_factory=lambda: np.array([0.1, 0.0, -0.1], dtype=np.float32)
     )
@@ -530,6 +536,9 @@ class ActorController(TacticalMissileAwareMixin):
 
     def reset(self) -> None:
         self.target_state = None
+        self.mt_state = None
+        self._mt_substep = 0
+        self._mt_shoot_cmd = 0
         # 根据策略实际 state_shape 清空记忆状态，兼容 GRU、注意力与门控递归注意力。
         self.rnn_states = np.zeros((1, *self.actor.state_shape), dtype=np.float32)
         lowlevel_shape = self.lowlevel_policy.state_shape if self.lowlevel_policy is not None else (1, 128)
@@ -538,6 +547,51 @@ class ActorController(TacticalMissileAwareMixin):
 
     @torch.no_grad()
     def act(self, obs: np.ndarray, env: Optional[SingleCombatEnv] = None, agent_id: Optional[str] = None) -> np.ndarray:
+        if self.mt_spec is not None:
+            if env is None or agent_id is None:
+                raise ValueError("MT-SPO-IGRU 分层控制器需要 env 和 agent_id 以维护锁存目标和闭环误差")
+            if self.lowlevel_policy is None:
+                raise RuntimeError(f"{self.name} 是 MT 分层 actor，但未加载低层控制器。")
+            sim = env.agents[agent_id]
+            if self.mt_state is None:
+                self.mt_state = mt_guidance_targets.MTGuidanceTargetState(self.mt_spec, sim)
+            macro_k = int(self.mt_spec["macro_steps"])
+            if self._mt_substep % macro_k == 0:
+                mt_obs = self.mt_state.observation(obs, sim)
+                mt_obs_batch = np.expand_dims(mt_obs, axis=0)
+                if SUPPRESS_POLICY_DEBUG_PRINT:
+                    stream = io.StringIO()
+                    with contextlib.redirect_stdout(stream):
+                        actor_action, _, self.rnn_states = self.actor(
+                            mt_obs_batch, self.rnn_states, self.masks, deterministic=DETERMINISTIC
+                        )
+                else:
+                    actor_action, _, self.rnn_states = self.actor(
+                        mt_obs_batch, self.rnn_states, self.masks, deterministic=DETERMINISTIC
+                    )
+                raw_action = np.asarray(_t2n(actor_action).squeeze(0)).reshape(-1)
+                self.rnn_states = _t2n(self.rnn_states)
+                self.mt_state.latch(raw_action[:3], sim)
+                if self.is_shoot:
+                    self._mt_shoot_cmd = int(raw_action[-1])
+            self._mt_substep += 1
+
+            delta = self.mt_state.normalized_error(sim)
+            lowlevel_obs = np.zeros(12, dtype=np.float32)
+            lowlevel_obs[0:3] = delta
+            lowlevel_obs[3:12] = mt_guidance_targets.clean_lowlevel_ownship_obs(sim)
+            lowlevel_action, _, self.lowlevel_rnn_states = self.lowlevel_policy(
+                np.expand_dims(lowlevel_obs, axis=0),
+                self.lowlevel_rnn_states,
+                self.masks,
+                deterministic=True,
+            )
+            self.lowlevel_rnn_states = _t2n(self.lowlevel_rnn_states)
+            low_act = _t2n(lowlevel_action).squeeze(0)
+            if self.is_shoot:
+                return np.concatenate([low_act, np.array([self._mt_shoot_cmd], dtype=low_act.dtype)], axis=0)
+            return low_act
+
         if self.keep_levels is not None:
             if env is None or agent_id is None:
                 raise ValueError("KEEP 控制器需要本机状态")
@@ -677,10 +731,15 @@ def scenario_is_hierarchical(scenario_name: str) -> bool:
         try:
             task_name = str(getattr(parse_config(scenario_name), "task", ""))
             if task_name:
-                return task_name.startswith("hierarchical_") or task_name.startswith("tactical_hierarchical_")
+                return (
+                    task_name.startswith("hierarchical_")
+                    or task_name.startswith("mt_hierarchical_")
+                    or task_name.startswith("tactical_hierarchical_")
+                )
         except Exception:
             pass
-    return "hierarchy" in str(scenario_name).lower()
+    lowered = str(scenario_name).lower()
+    return "hierarchy" in lowered or "mtselfplay" in lowered
 
 
 def resolve_effective_use_artillery(
@@ -731,10 +790,23 @@ def load_controller(
     # 用 actor 自己的训练场景读取 observation/action space 与分层子目标网格。
     keep = keep_targets.is_keep_scenario(scenario_name)
     keep_config = {}
+    parsed_scn_cfg = parse_config(scenario_name)
+    is_mt = mt_guidance_targets.is_mt_task(getattr(parsed_scn_cfg, "task", None))
     if keep:
         keep_config = json.loads(actor_path.with_name("model_config.json").read_text(encoding="utf-8"))
-        if keep_config.get("keep_interface") != keep_targets.metadata(parse_config(scenario_name), lowlevel_policy):
+        if keep_config.get("keep_interface") != keep_targets.metadata(parsed_scn_cfg, lowlevel_policy):
             raise ValueError("KEEP 接口版本、子目标网格、反馈顺序或底层权重指纹不匹配")
+        actor_env = SingleCombatEnv(scenario_name, lowlevel_actor_path=lowlevel_policy._actor_path)
+    elif is_mt:
+        if lowlevel_policy is None:
+            raise ValueError(f"{name} 使用 MT 分层场景 {scenario_name}，必须加载配套底层控制器")
+        cfg_file = actor_path.with_name("model_config.json")
+        if cfg_file.is_file():
+            saved_mt_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if "mt_interface" in saved_mt_cfg and saved_mt_cfg["mt_interface"] != mt_guidance_targets.mt_metadata(
+                parsed_scn_cfg, lowlevel_policy
+            ):
+                raise ValueError("MT-SPO-IGRU 接口配置、宏步长、三维网格或底层飞控权重指纹不匹配")
         actor_env = SingleCombatEnv(scenario_name, lowlevel_actor_path=lowlevel_policy._actor_path)
     else:
         actor_env = SingleCombatEnv(scenario_name)
@@ -827,7 +899,8 @@ def load_controller(
         actor_env.close()
 
     is_tactical = task_name.startswith("tactical_hierarchical_")
-    is_hierarchical = task_name.startswith("hierarchical_") or is_tactical
+    is_mt_task = mt_guidance_targets.is_mt_task(task_name)
+    is_hierarchical = task_name.startswith("hierarchical_") or is_mt_task or is_tactical
     effective_lowlevel = lowlevel_policy if is_hierarchical else None
     controller = ActorController(
         name=name,
@@ -856,6 +929,7 @@ def load_controller(
         keep_altitude_hold_s=keep_targets.altitude_hold_seconds(actor_env.config) if keep else 0.0,
         keep_target_limits=keep_targets.target_limits(actor_env.config) if keep else None,
         keep_reference=keep_config.get("keep_reference"),
+        mt_spec=mt_guidance_targets.parse_mt_spec(actor_env.config) if is_mt_task else None,
     )
     controller.reset()
     return controller
@@ -899,8 +973,10 @@ def validate_setup(env: SingleCombatEnv, controllers: Iterable[ActorController])
                 f"但评估环境需要 {eval_act_dim}。"
             )
 
-        # 两端共享基础观测，KEEP 的额外反馈（无锁 6 维 / 高度保持锁 7 维）由分层控制器自行构造。
-        if getattr(controller, "keep_levels", None) is not None:
+        # 两端共享基础观测，KEEP（6/7 维）与 MT-SPO-IGRU（3 维闭环残差）的额外反馈由分层控制器自行构造。
+        if getattr(controller, "mt_spec", None) is not None:
+            extra = 3
+        elif getattr(controller, "keep_levels", None) is not None:
             extra = (
                 len(keep_targets.HOLD_FEEDBACK)
                 if getattr(controller, "keep_altitude_hold_s", 0.0) > 0.0
@@ -2116,7 +2192,15 @@ def run_episode(
     actor_a.reset()
     actor_b.reset()
     keep = next((c for c in (actor_a, actor_b) if getattr(c, "keep_levels", None) is not None), None)
-    if keep:
+    mt_paired = (
+        any(getattr(c, "mt_spec", None) is not None for c in (actor_a, actor_b))
+        and SWAP_ACTOR_ORDER
+        and NUM_EPISODES >= 2
+        and NUM_EPISODES % 2 == 0
+        and INITIAL_STATE_MODE == "random"
+    )
+    use_paired_seed = bool(keep or mt_paired)
+    if use_paired_seed:
         # 每对换边和所有条件复用同一初态，避免随机流随回合时长漂移。
         pair_seed = int(np.random.SeedSequence([SEED, 9901, episode // 2]).generate_state(1, dtype=np.uint64)[0])
         env.seed(pair_seed)
@@ -2136,11 +2220,11 @@ def run_episode(
 
     radar_degraders = {}
     if radar_condition is not None and radar_condition.radar_level > 0:
-        # KEEP 按初始位置复用随机流，旧版沿用按模型身份分配的规则。
-        base_seed = RADAR_SENSOR_SEED + radar_condition.sensor_seed_group * 100000 + (episode // 2 if keep else episode)
+        # 成对换边评估按初始位置槽位复用雷达随机流，保证同初态换边严格对称。
+        base_seed = RADAR_SENSOR_SEED + radar_condition.sensor_seed_group * 100000 + (episode // 2 if use_paired_seed else episode)
         for actor_index, actor_name in enumerate(("actor_a", "actor_b")):
             agent_id = actor_to_agent_id[actor_name]
-            stream = actor_to_slot[actor_name] if keep else actor_index
+            stream = actor_to_slot[actor_name] if use_paired_seed else actor_index
             rng = np.random.default_rng(base_seed + stream * 1000003)
             degrader = RadarTrackDegrader(radar_condition.degradation, rng)
             degrader.reset(extract_true_enemy_track(env, agent_id))

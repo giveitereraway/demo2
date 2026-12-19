@@ -133,10 +133,16 @@ class Runner(object):
     def restore(self):
         if hasattr(self.policy, "validate_model_config"):
             self.policy.validate_model_config(self.model_dir)
-        policy_actor_state_dict = torch.load(str(self.model_dir) + '/actor_latest.pt')
+        tag = str(getattr(self.all_args, "restore_tag", "latest") or "latest").strip()
+        actor_file = Path(self.model_dir) / f"actor_{tag}.pt"
+        critic_file = Path(self.model_dir) / f"critic_{tag}.pt"
+        if not actor_file.is_file() or not critic_file.is_file():
+            raise FileNotFoundError(f"未找到指定恢复权重文件: {actor_file} 或 {critic_file}")
+        policy_actor_state_dict = torch.load(str(actor_file), map_location=self.device, weights_only=True)
         self.policy.actor.load_state_dict(policy_actor_state_dict)
-        policy_critic_state_dict = torch.load(str(self.model_dir) + '/critic_latest.pt')
+        policy_critic_state_dict = torch.load(str(critic_file), map_location=self.device, weights_only=True)
         self.policy.critic.load_state_dict(policy_critic_state_dict)
+        logging.info("已从 %s 恢复权重标签 '%s'", self.model_dir, tag)
 
     def log_info(self, infos, total_num_steps):
         metrics = {name: float(value) for name, value in infos.items()

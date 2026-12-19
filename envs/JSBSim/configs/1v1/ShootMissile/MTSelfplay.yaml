@@ -1,0 +1,69 @@
+# 第四章带导弹 1v1 双时间尺度分层空战场景（MT-SPO-IGRU, K=4）
+# 外部初态、导弹约束、奖励与终止条件与 1v1/ShootMissile/Selfplay.yaml 100% 严格对齐。
+task: mt_hierarchical_singlecombat_shoot
+
+# simulation config
+sim_freq: 60
+agent_interaction_steps: 12  # 底层单步 0.2s，高层宏步 K=4 即 0.8s
+
+# termination config
+max_steps: 1000              # 1000 个 0.2s 物理步 = 200s（对应 250 个高层 K=4 宏步）
+altitude_limit: 2500
+acceleration_limit_x: 10.0
+acceleration_limit_y: 10.0
+acceleration_limit_z: 10.0
+
+# aircraft config
+aircraft_configs: {
+  A0100: {
+    color: Red,
+    model: f16,
+    init_state: {
+      ic_long_gc_deg: 120.0,
+      ic_lat_geod_deg: 60.0,
+      ic_h_sl_ft: 20000,
+      ic_psi_true_deg: 0,
+      ic_u_fps: 800.0,
+    },
+    missile: 2
+  },
+  B0100: {
+    color: Blue,
+    model: f16,
+    init_state: {
+      ic_h_sl_ft: 20000,
+      ic_lat_geod_deg: 60.2,
+      ic_long_gc_deg: 120.0,
+      ic_psi_true_deg: 180.0,
+      ic_u_fps: 800.0,
+    },
+    missile: 2,
+  }
+}
+max_attack_angle: 45         # unit: degree
+max_attack_distance: 14000   # unit: m
+min_attack_interval: 25      # unit: 0.2s physical step (= 5.0s)
+battle_field_center: [120.0, 60.0, 0.0]
+
+# MT-SPO-IGRU 双时间尺度与非均匀精细三维制导参数
+mt_macro_steps: 4
+mt_altitude_levels_m: [-800.0, -400.0, -150.0, 0.0, 150.0, 400.0, 800.0]
+mt_heading_levels_deg: [-135.0, -90.0, -60.0, -35.0, -20.0, -10.0, -4.0, 0.0, 4.0, 10.0, 20.0, 35.0, 60.0, 90.0, 135.0]
+mt_speed_levels_mps: [-60.0, -25.0, 0.0, 25.0, 60.0]
+mt_altitude_limits_m: [3800.0, 10000.0]
+mt_speed_limits_mps: [175.0, 315.0]
+
+# reward config
+MissilePostureReward_scale: 30
+
+PostureReward_scale: 15.0
+PostureReward_potential: true
+PostureReward_orientation_version: v2
+PostureReward_range_version: v3
+
+AltitudeReward_safe_altitude: 4.0
+AltitudeReward_danger_altitude: 3.5
+AltitudeReward_Kv: 0.2
+
+EventDrivenReward_scale: 1
+EventDrivenReward_potential: true

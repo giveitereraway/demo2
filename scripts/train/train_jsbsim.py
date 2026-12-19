@@ -37,7 +37,9 @@ from envs.JSBSim.tasks.singlecombat_task import (
 )
 from envs.JSBSim.utils.utils import get_root_dir, parse_config
 from envs.JSBSim.tasks import keep_targets
+from envs.JSBSim.tasks import mt_guidance_targets
 from envs.JSBSim.tasks.heading_agile_v2_task import CASES as V2_CASES, SCENARIO as V2_SCENARIO
+from envs.JSBSim.tasks.heading_agile_v2_1_task import CASES_V2_1, SCENARIO_V2_1
 from envs.JSBSim.envs.singlecontrol_env import (
     HEADING_MEASUREMENT_NOISE_PROBABILITIES,
     HEADING_MEASUREMENT_NOISE_STD,
@@ -55,15 +57,19 @@ HEADING_EVAL_NOISE_LEVEL = 2
 MIX_PFSP_SUPPORTED_TASKS = frozenset({
     "singlecombat",
     "hierarchical_singlecombat",
+    "mt_hierarchical_singlecombat",
     "tactical_hierarchical_singlecombat",
     "singlecombat_shoot",
     "hierarchical_singlecombat_shoot",
+    "mt_hierarchical_singlecombat_shoot",
     "tactical_hierarchical_singlecombat_shoot",
 })
 SHARED_RADAR_LEVEL_SCENARIOS = frozenset({
     keep_targets.SCENARIO,
     keep_targets.HOLD_SCENARIO,
     keep_targets.V2_SCENARIO,
+    mt_guidance_targets.MT_UNARMED_SCENARIO,
+    mt_guidance_targets.MT_SHOOT_SCENARIO,
     TACTICAL_SELFPLAY_SCENARIO,
     HIERARCHY_SELFPLAY_SCENARIO,
     "1v1/ShootMissile/HierarchySelfplay",
@@ -116,7 +122,7 @@ def make_train_env(all_args):
                 else:
                     env_type = SingleControlEnv
                 env = env_type(all_args.scenario_name)
-                if all_args.scenario_name == V2_SCENARIO:
+                if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1}:
                     env.task.step_stride = all_args.n_rollout_threads
             elif all_args.env_name == "MultipleCombat":
                 env = MultipleCombatEnv(all_args.scenario_name)
@@ -169,14 +175,15 @@ def make_eval_env(all_args):
                         lowlevel_actor_path=lowlevel_actor_path,
                     )
             elif all_args.env_name == "SingleControl":
-                if all_args.scenario_name == V2_SCENARIO:
-                    # 固定初态与指令由 V2 管理，避免旧验证环境逐局重置样本编号。
+                if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1}:
+                    # 固定初态与指令由 V2 / V2.1 管理，避免旧验证环境逐局重置样本编号。
+                    target_scn = all_args.scenario_name
                     if all_args.heading_mixed_degradation:
-                        env = HeadingMixedDegradationEnv(V2_SCENARIO, degradation_level=HEADING_EVAL_NOISE_LEVEL)
+                        env = HeadingMixedDegradationEnv(target_scn, degradation_level=HEADING_EVAL_NOISE_LEVEL)
                     elif all_args.heading_measurement_noise:
-                        env = HeadingMeasurementNoiseEnv(V2_SCENARIO, noise_level=HEADING_EVAL_NOISE_LEVEL)
+                        env = HeadingMeasurementNoiseEnv(target_scn, noise_level=HEADING_EVAL_NOISE_LEVEL)
                     else:
-                        env = SingleControlEnv(V2_SCENARIO)
+                        env = SingleControlEnv(target_scn)
                     env.task.configure_evaluation(env, rank, all_args.n_eval_rollout_threads, all_args.eval_episodes)
                 elif all_args.heading_mixed_degradation:
                     if all_args.heading_first_target:
@@ -253,6 +260,8 @@ def parse_args(args, parser):
     is_hierarchical_singlecombat = scenario_task in HIERARCHICAL_SINGLECOMBAT_TASKS
     if all_args.scenario_name == keep_targets.V2_SCENARIO and not all_args.lowlevel_actor_path:
         parser.error("KeepHoldV2 须通过 --lowlevel-actor-path 显式指定配套的 V2 底层权重")
+    if mt_guidance_targets.is_mt_task(scenario_task) and not all_args.lowlevel_actor_path:
+        parser.error("MT-SPO-IGRU 分层场景须通过 --lowlevel-actor-path 显式指定配套的底层飞控权重")
     if all_args.lowlevel_actor_path is not None:
         if not is_hierarchical_singlecombat:
             parser.error("--lowlevel-actor-path 仅支持分层 SingleCombat 场景")
@@ -262,6 +271,13 @@ def parse_args(args, parser):
             parser.error(str(error))
     elif is_hierarchical_singlecombat:
         all_args.lowlevel_actor_path = str(DEFAULT_LOWLEVEL_ACTOR_PATH)
+
+    if mt_guidance_targets.is_mt_task(scenario_task):
+        try:
+            low = load_lowlevel_policy(all_args.lowlevel_actor_path)
+            all_args.mt_interface = mt_guidance_targets.mt_metadata(scenario_cfg, low)
+        except (ValueError, OSError, KeyError, RuntimeError) as error:
+            parser.error(str(error))
 
     if keep_targets.is_keep_scenario(all_args.scenario_name):
         if all_args.use_prior:
@@ -290,22 +306,24 @@ def parse_args(args, parser):
         parser.error("--keep-opponent-dir 只支持无武器 KEEP、KeepHold 或 KeepHoldV2")
     if all_args.heading_measurement_noise and all_args.heading_mixed_degradation:
         parser.error("--heading-measurement-noise 与 --heading-mixed-degradation 互斥，请只传其中之一")
-    heading_scenarios = {"1/heading", "1/heading_agile", V2_SCENARIO}
-    if all_args.scenario_name == V2_SCENARIO:
+    heading_scenarios = {"1/heading", "1/heading_agile", V2_SCENARIO, SCENARIO_V2_1}
+    if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1}:
+        v2_cases = CASES_V2_1 if all_args.scenario_name == SCENARIO_V2_1 else V2_CASES
+        v2_groups = 48 if all_args.scenario_name == SCENARIO_V2_1 else 64
         if all_args.env_name != "SingleControl" or all_args.algorithm_name != "ppo" or all_args.use_selfplay:
-            parser.error("heading_agile_v2 仅支持 SingleControl 的非自博弈 PPO 训练")
+            parser.error(f"{all_args.scenario_name} 仅支持 SingleControl 的非自博弈 PPO 训练")
         # 未启用周期验证时，训练指令统计也要用到完整三轴阈值。
         if len(all_args.heading_error_limits) != 3 or not all(
                 np.isfinite(limit) and limit > 0 for limit in all_args.heading_error_limits):
-            parser.error("V2 需要三个有限正数作为航向、高度和速度误差阈值")
+            parser.error("V2/V2.1 需要三个有限正数作为航向、高度和速度误差阈值")
         if all_args.use_eval:
             all_args.heading_first_target = True
             options = sys.argv[1:] if args is None else args
             if not any(arg.split("=")[0] == "--eval-episodes" for arg in options):
-                all_args.eval_episodes = 64 * len(V2_CASES)
-            if all_args.eval_episodes % len(V2_CASES):
-                parser.error("V2 验证局数须为 9 的倍数")
-            all_args.heading_stream_eval_episodes = all_args.eval_episodes // len(V2_CASES)
+                all_args.eval_episodes = v2_groups * len(v2_cases)
+            if all_args.eval_episodes % len(v2_cases):
+                parser.error(f"{all_args.scenario_name} 验证局数须为 {len(v2_cases)} 的倍数")
+            all_args.heading_stream_eval_episodes = all_args.eval_episodes // len(v2_cases)
     if all_args.heading_measurement_noise and (
         all_args.env_name != "SingleControl" or all_args.scenario_name not in heading_scenarios
         or all_args.algorithm_name != "ppo" or all_args.use_selfplay

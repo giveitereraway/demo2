@@ -73,7 +73,13 @@ def record_tracking_best(runner, steps, episodes, streams=()):
     if "v2_eval_altitude_mae_m" not in metrics or not np.isfinite(list(metrics.values())).all():
         return metrics
     failures = sum(not info.get("heading_tracking_timeout", False) for info in (*episodes, *streams))
-    fixed_score = 0.5 * (metrics["v2_eval_joint_rate"] + metrics["v2_eval_HAV_joint_rate"])
+    break_keys = [f"v2_eval_{k}_joint_rate" for k in ("H90", "H135", "H175") if f"v2_eval_{k}_joint_rate" in metrics]
+    if break_keys:
+        break_rate = float(np.mean([metrics[k] for k in break_keys]))
+        metrics["v2_eval_break_joint_rate"] = break_rate
+        fixed_score = float((metrics["v2_eval_joint_rate"] + metrics["v2_eval_HAV_joint_rate"] + break_rate) / 3.0)
+    else:
+        fixed_score = 0.5 * (metrics["v2_eval_joint_rate"] + metrics["v2_eval_HAV_joint_rate"])
     combined = 0.75 * fixed_score + 0.25 * metrics["v2_stream_score"] if streams else fixed_score
     metrics["v2_tracking_score"] = combined
     score = [-failures / (len(episodes) + len(streams)), combined, -metrics["v2_eval_altitude_mae_m"]]

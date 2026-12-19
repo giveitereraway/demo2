@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..tasks.keep_targets import V2_SCENARIO as HIERARCHY_KEEP_HOLD_V2_SCENARIO
+from ..tasks.mt_guidance_targets import MT_UNARMED_SCENARIO, MT_UNARMED_TASK
 from .singlecombat_env import (
     RADAR_DEGRADATION_SPECS,
     RadarTrackDegrader,
@@ -23,6 +24,7 @@ UNARMED_SELFPLAY_TASKS = {
     HIERARCHY_KEEP_SELFPLAY_SCENARIO: "hierarchical_singlecombat",
     HIERARCHY_KEEP_HOLD_SELFPLAY_SCENARIO: "hierarchical_singlecombat",
     HIERARCHY_KEEP_HOLD_V2_SCENARIO: "hierarchical_singlecombat",
+    MT_UNARMED_SCENARIO: MT_UNARMED_TASK,
     TACTICAL_SELFPLAY_SCENARIO: "tactical_hierarchical_singlecombat",
 }
 OWN_SHIP_STATE = slice(0, 9)

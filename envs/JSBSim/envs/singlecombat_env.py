@@ -9,6 +9,7 @@ from ..utils.initial_states import DEFAULT_INITIAL_CONFIG, sample_random_initial
 from ..utils.utils import get_AO_TA_R
 from ..tasks import SingleCombatTask, SingleCombatDodgeMissileTask, HierarchicalSingleCombatDodgeMissileTask, \
     HierarchicalSingleCombatShootTask, SingleCombatShootMissileTask, HierarchicalSingleCombatTask, \
+    MTSingleCombatTask, MTSingleCombatShootTask, \
     TacticalHierarchicalSingleCombatTask, TacticalHierarchicalSingleCombatDodgeMissileTask, \
     TacticalHierarchicalSingleCombatShootTask
 from ..human_task.HumanSingleCombatTask import HumanSingleCombatTask, HumanSingleCombat_shoot_Task
@@ -148,9 +149,11 @@ class RadarTrackDegrader:
 
 HIERARCHICAL_SINGLECOMBAT_TASKS = frozenset({
     "hierarchical_singlecombat",
+    "mt_hierarchical_singlecombat",
     "tactical_hierarchical_singlecombat",
     "hierarchical_singlecombat_dodge_missile",
     "hierarchical_singlecombat_shoot",
+    "mt_hierarchical_singlecombat_shoot",
     "tactical_hierarchical_singlecombat_dodge_missile",
     "tactical_hierarchical_singlecombat_shoot",
 })
@@ -219,6 +222,8 @@ class SingleCombatEnv(BaseEnv):
             self.task = KeepSingleCombatTask(self.config)
         elif taskname == 'hierarchical_singlecombat':
             self.task = HierarchicalSingleCombatTask(self.config)
+        elif taskname == 'mt_hierarchical_singlecombat':
+            self.task = MTSingleCombatTask(self.config)
         elif taskname == 'tactical_hierarchical_singlecombat':
             self.task = TacticalHierarchicalSingleCombatTask(self.config)
         elif taskname == 'singlecombat_dodge_missile':
@@ -229,6 +234,8 @@ class SingleCombatEnv(BaseEnv):
             self.task = HierarchicalSingleCombatDodgeMissileTask(self.config)
         elif taskname == 'hierarchical_singlecombat_shoot':
             self.task = HierarchicalSingleCombatShootTask(self.config)
+        elif taskname == 'mt_hierarchical_singlecombat_shoot':
+            self.task = MTSingleCombatShootTask(self.config)
         elif taskname == 'tactical_hierarchical_singlecombat_dodge_missile':
             self.task = TacticalHierarchicalSingleCombatDodgeMissileTask(self.config)
         elif taskname == 'tactical_hierarchical_singlecombat_shoot':
@@ -250,7 +257,7 @@ class SingleCombatEnv(BaseEnv):
         obs = self.get_obs()
         return self._pack(obs)
 
-    def step(self, action: np.ndarray):
+    def _step_once(self, action: np.ndarray):
         obs, rewards, dones, info = super().step(action)
         if isinstance(self.task, KeepSingleCombatTask):
             if hasattr(self, "course_steps"):
@@ -297,6 +304,24 @@ class SingleCombatEnv(BaseEnv):
             }
         return obs, rewards, dones, info
 
+    def step(self, action: np.ndarray):
+        macro_k = int(getattr(self.task, "macro_steps", 1))
+        if macro_k <= 1 or not hasattr(self.task, "latch_macro_action"):
+            return self._step_once(action)
+
+        unpacked = self._unpack(action)
+        self.task.latch_macro_action(self, unpacked)
+        cum_rewards = None
+        try:
+            for _ in range(macro_k):
+                obs, step_rewards, dones, info = self._step_once(action)
+                cum_rewards = step_rewards.copy() if cum_rewards is None else (cum_rewards + step_rewards)
+                if np.all(dones):
+                    break
+        finally:
+            self.task._latched_this_macro = False
+        return obs, cum_rewards, dones, info
+
     def set_initial_course(self, start, budget):
         """进度按单个并行环境累计步数计算，自动重置和手动重置都只在开局采样。"""
         self.course_steps = start
@@ -341,7 +366,9 @@ class SingleCombatRadarDegradationEnv(SingleCombatEnv):
             and self.config.task in {
                 "tactical_hierarchical_singlecombat",
                 "hierarchical_singlecombat",
+                "mt_hierarchical_singlecombat",
                 "hierarchical_singlecombat_shoot",
+                "mt_hierarchical_singlecombat_shoot",
             }
             and not self.task.use_artillery
         )

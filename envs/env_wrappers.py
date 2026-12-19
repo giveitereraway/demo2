@@ -206,6 +206,12 @@ def worker(remote: Connection, parent_remote: Connection, env_fn_wrappers):
         return obs, reward, done, info
 
     parent_remote.close()
+    # 限制子进程内 PyTorch CPU 推理为单线程，避免 32 路并行环境触发 OpenMP 线程争用
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:
+        pass
     envs = [env_fn_wrapper() for env_fn_wrapper in env_fn_wrappers.x]
     try:
         while True:
@@ -402,6 +408,12 @@ def shareworker(remote: Connection, parent_remote: Connection, env_fn_wrappers):
         return obs, share_obs, reward, done, info
 
     parent_remote.close()
+    # 限制子进程内 PyTorch CPU 推理为单线程，避免 32 路并行环境触发 OpenMP 线程争用
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:
+        pass
     envs = [env_fn_wrapper() for env_fn_wrapper in env_fn_wrappers.x]
     try:
         while True:

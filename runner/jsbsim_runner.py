@@ -38,7 +38,9 @@ class JSBSimRunner(Runner):
     def run(self):
         self.warmup() # warmup() 为后续的 collect() 和 insert() 方法提供基础：collect() 方法会使用 self.buffer.obs[step] 来获取当前观测；insert() 方法会向缓冲区添加新的经验数据
         mix_pfsp = getattr(self, "mix_pfsp", False)
-        v2 = getattr(self.all_args, "scenario_name", None) == "1/heading_agile_v2"
+        scenario_name = getattr(self.all_args, "scenario_name", None)
+        v2 = scenario_name in {"1/heading_agile_v2", "1/heading_agile_v2_1"}
+        v2_milestones = (10_000_000, 20_000_000, 30_000_000) if scenario_name == "1/heading_agile_v2_1" else (20_000_000, 50_000_000, 80_000_000)
 
         start = time.time()
         self.total_num_steps = 0
@@ -98,7 +100,7 @@ class JSBSimRunner(Runner):
                     train_infos.update(command_metrics(v2_commands, self.all_args.heading_error_limits))
                 # 在跨过里程碑的首次完整更新后按实际步数另存权重，继续原有训练预算。
                 previous = self.total_num_steps - self.buffer_size * self.n_rollout_threads
-                if any(previous < step <= self.total_num_steps for step in (20_000_000, 50_000_000, 80_000_000)):
+                if any(previous < step <= self.total_num_steps for step in v2_milestones):
                     self.save_checkpoint(f"steps_{self.total_num_steps}")
 
             # post process

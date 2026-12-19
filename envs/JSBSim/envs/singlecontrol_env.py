@@ -86,6 +86,9 @@ class SingleControlEnv(BaseEnv):
         elif taskname == "heading_agile_v2":
             from ..tasks.heading_agile_v2_task import HeadingAgileV2Task
             self.task = HeadingAgileV2Task(self.config)
+        elif taskname == "heading_agile_v2_1":
+            from ..tasks.heading_agile_v2_1_task import HeadingAgileV2_1Task
+            self.task = HeadingAgileV2_1Task(self.config)
         elif taskname == "HumanFreeFly":
             self.task = HumanFreeFlyTask(self.config)
         else:
@@ -98,7 +101,7 @@ class SingleControlEnv(BaseEnv):
         return seeds
 
     def _finish_step(self, info):
-        if self.config.task != "heading_agile_v2":
+        if self.config.task not in {"heading_agile_v2", "heading_agile_v2_1"}:
             return super()._finish_step(info)
         reward, done, info = self.task.finish_step(self, info)
         return self._pack(self.get_obs()), np.array([[reward]]), np.array([[done]]), info
@@ -114,13 +117,16 @@ class SingleControlEnv(BaseEnv):
     def reset_simulators(self):
         if self.init_states is None:
             self.init_states = [sim.init_state.copy() for sim in self.agents.values()]
-        init_heading = self.np_random.uniform(0., 180.)
-        init_altitude = self.np_random.uniform(14000., 30000.)
-        min_u = float(getattr(self.config, "min_init_velocities_u_fps", 400.0))
-        max_u = float(getattr(self.config, "max_init_velocities_u_fps", 1200.0))
-        init_velocities_u = self.np_random.uniform(min_u, max_u)
-        if getattr(self.task, "evaluating", False):
-            init_heading, init_altitude, init_velocities_u = self.task.eval_initial()
+        if hasattr(self.task, "sample_initial_state"):
+            init_heading, init_altitude, init_velocities_u = self.task.sample_initial_state(self)
+        else:
+            init_heading = self.np_random.uniform(0., 180.)
+            init_altitude = self.np_random.uniform(14000., 30000.)
+            min_u = float(getattr(self.config, "min_init_velocities_u_fps", 400.0))
+            max_u = float(getattr(self.config, "max_init_velocities_u_fps", 1200.0))
+            init_velocities_u = self.np_random.uniform(min_u, max_u)
+            if getattr(self.task, "evaluating", False):
+                init_heading, init_altitude, init_velocities_u = self.task.eval_initial()
         for init_state in self.init_states:
             init_state.update({
                 'ic_psi_true_deg': init_heading,

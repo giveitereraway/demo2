@@ -14,6 +14,7 @@ from ..utils.utils import get_AO_TA_R, get2d_AO_TA_R, in_range_rad, LLA2NEU, get
 from ..model.baseline_actor import BaselineActor
 from algorithms.ppo.ppo_actor import PPOActor
 from . import keep_targets
+from . import mt_guidance_targets
 
 
 DEFAULT_LOWLEVEL_ACTOR_PATH = (Path(get_root_dir()) / "model" / "actor_heading.pt").resolve()
@@ -479,6 +480,78 @@ class KeepSingleCombatTask(HierarchicalSingleCombatTask):
             raise ValueError("KEEP 动作必须包含三个索引")
         delta = self.targets[agent_id].update(action, env.agents[agent_id])
         return self._run_lowlevel_policy(env, agent_id, delta)
+
+
+class MTSingleCombatTask(HierarchicalSingleCombatTask):
+    """第四章双时间尺度制导-飞控分层任务（MT-SPO-IGRU，无武器 1v1）。"""
+
+    def __init__(self, config, lowlevel_actor_path=None):
+        self.mt_spec = mt_guidance_targets.parse_mt_spec(config)
+        self.macro_steps = int(self.mt_spec["macro_steps"])
+        self._latched_this_macro = False
+        super().__init__(config, lowlevel_actor_path=lowlevel_actor_path)
+        self.mt_interface = mt_guidance_targets.mt_metadata(config, self.lowlevel_policy)
+
+    def load_observation_space(self):
+        # 15 维原版外部观测 + 3 维层间闭环剩余跟踪误差 [e_h, e_ψ, e_u] = 18 维
+        self.observation_space = spaces.Box(low=-10.0, high=10.0, shape=(18,), dtype=np.float32)
+
+    def load_action_space(self):
+        spec = mt_guidance_targets.parse_mt_spec(self.config)
+        self.action_space = spaces.MultiDiscrete([
+            len(spec["altitude_levels_m"]),
+            len(spec["heading_levels_deg"]),
+            len(spec["speed_levels_mps"]),
+        ])
+
+    def reset(self, env):
+        self.mt_targets = {
+            uid: mt_guidance_targets.MTGuidanceTargetState(self.mt_spec, sim)
+            for uid, sim in env.agents.items()
+        }
+        self._latched_this_macro = False
+        return super().reset(env)
+
+    def get_obs(self, env, agent_id):
+        base_obs = SingleCombatTask.get_obs(self, env, agent_id)
+        return self.mt_targets[agent_id].observation(base_obs, env.agents[agent_id])
+
+    def latch_macro_action(self, env, unpacked_action):
+        """在宏步起点为所有 RL 智能体锁存新的惯性系三维参考目标。"""
+        for agent_id, act in unpacked_action.items():
+            if self.use_baseline and agent_id in env.enm_ids:
+                continue
+            self.mt_targets[agent_id].latch(act[:3], env.agents[agent_id])
+        self._latched_this_macro = True
+
+    def _run_mt_lowlevel_policy(self, env, agent_id, delta_control):
+        if self.use_baseline and agent_id in env.enm_ids:
+            return self.baseline_agent.get_action(env.agents[agent_id])
+
+        input_obs = np.zeros(12, dtype=np.float32)
+        input_obs[0:3] = np.asarray(delta_control, dtype=np.float32)
+        input_obs[3:12] = mt_guidance_targets.clean_lowlevel_ownship_obs(env.agents[agent_id])
+        input_obs = np.expand_dims(input_obs, axis=0)
+
+        masks = np.ones((1, 1), dtype=np.float32)
+        with torch.no_grad():
+            _action, _, _rnn_states = self.lowlevel_policy(
+                input_obs,
+                self._inner_rnn_states[agent_id],
+                masks,
+                deterministic=True,
+            )
+        action = _action.detach().cpu().numpy().squeeze(0)
+        self._inner_rnn_states[agent_id] = _rnn_states.detach().cpu().numpy()
+        return self._normalize_lowlevel_action(action)
+
+    def normalize_action(self, env, agent_id, action):
+        if self.use_baseline and agent_id in env.enm_ids:
+            return self.baseline_agent.get_action(env.agents[agent_id])
+        if not self._latched_this_macro:
+            self.mt_targets[agent_id].latch(np.asarray(action).reshape(-1)[:3], env.agents[agent_id])
+        delta = self.mt_targets[agent_id].normalized_error(env.agents[agent_id])
+        return self._run_mt_lowlevel_policy(env, agent_id, delta)
 
 
 class TacticalActionTranslator:
