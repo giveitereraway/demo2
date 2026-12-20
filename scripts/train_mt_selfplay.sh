@@ -1,14 +1,14 @@
 #!/bin/sh
 # 第四章无武器 1v1 双时间尺度分层空战训练脚本（MT-SPO-IGRU, K=4）
 # 用法：
-#   LOWLEVEL_ACTOR_PATH="scripts/results/SingleControl/1/heading_agile_v2_1/ppo/heading_agile_v2_1_spo_igru/run1/actor_tracking_best.pt" \
+#   LOWLEVEL_ACTOR_PATH="scripts/results/SingleControl/1/heading_agile_v2_2/ppo/heading_agile_v2_2_spo_igru/run1/actor_tracking_best.pt" \
 #   USE_CUDA=1 sh scripts/train_mt_selfplay.sh spo-igru radar
 #
 # 说明：
 # - K=4 时 1 个高层宏步 = 4 个 0.2s 底层物理仿真步；
 # - 默认 NUM_ENV_STEPS=25056000（1044 批 × 32 × 750 = 25,056,000 宏步，等价约 1e8 个 0.2s 物理仿真步）；
 # - 默认 BUFFER_SIZE=750（每线程每次更新覆盖 750 × 0.8s = 600s 物理时长，与端到端 3000 × 0.2s 严格一致）；
-# - 默认 GAMMA=0.98（0.8s 宏步下对应 40s 物理战术视野），SELFPLAY_ALGO=fsp。
+# - 默认 GAMMA=0.96（严格对齐端到端 0.99^4 的 20s 物理折扣视野），ENTROPY_COEF=3e-3，SELFPLAY_ALGO=fsp。
 
 cd "$(dirname "$0")" || exit 1
 
@@ -82,7 +82,8 @@ observation="${pos2:-radar}"
 seed="${SEED:-1}"
 num_env_steps="${NUM_ENV_STEPS:-25056000}"
 buffer_size="${BUFFER_SIZE:-750}"
-gamma="${GAMMA:-0.98}"
+gamma="${GAMMA:-0.96}"
+entropy_coef="${ENTROPY_COEF:-3e-3}"
 selfplay_algo="${cli_selfplay_algo:-${SELFPLAY_ALGO:-fsp}}"
 n_choose_opponents="${N_CHOOSE_OPPONENTS:-4}"
 
@@ -137,7 +138,7 @@ run_jsbsim_training \
     --use-eval --n-eval-rollout-threads 8 --eval-interval 10 --eval-episodes 32 \
     --num-mini-batch 5 --buffer-size "$buffer_size" --num-env-steps "$num_env_steps" \
     --policy-loss "$policy_loss" \
-    --lr 3e-4 --gamma "$gamma" --ppo-epoch 4 --clip-param 0.2 --max-grad-norm 2 --entropy-coef 1e-3 \
+    --lr 3e-4 --gamma "$gamma" --ppo-epoch 4 --clip-param 0.2 --max-grad-norm 2 --entropy-coef "$entropy_coef" \
     "$@" \
     --act-hidden-size "128 128" \
     --user-name "sf"

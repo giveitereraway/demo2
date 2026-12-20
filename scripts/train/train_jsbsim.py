@@ -40,6 +40,7 @@ from envs.JSBSim.tasks import keep_targets
 from envs.JSBSim.tasks import mt_guidance_targets
 from envs.JSBSim.tasks.heading_agile_v2_task import CASES as V2_CASES, SCENARIO as V2_SCENARIO
 from envs.JSBSim.tasks.heading_agile_v2_1_task import CASES_V2_1, SCENARIO_V2_1
+from envs.JSBSim.tasks.heading_agile_v2_2_task import CASES_V2_2, SCENARIO_V2_2
 from envs.JSBSim.envs.singlecontrol_env import (
     HEADING_MEASUREMENT_NOISE_PROBABILITIES,
     HEADING_MEASUREMENT_NOISE_STD,
@@ -122,7 +123,7 @@ def make_train_env(all_args):
                 else:
                     env_type = SingleControlEnv
                 env = env_type(all_args.scenario_name)
-                if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1}:
+                if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1, SCENARIO_V2_2}:
                     env.task.step_stride = all_args.n_rollout_threads
             elif all_args.env_name == "MultipleCombat":
                 env = MultipleCombatEnv(all_args.scenario_name)
@@ -175,7 +176,7 @@ def make_eval_env(all_args):
                         lowlevel_actor_path=lowlevel_actor_path,
                     )
             elif all_args.env_name == "SingleControl":
-                if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1}:
+                if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1, SCENARIO_V2_2}:
                     # 固定初态与指令由 V2 / V2.1 管理，避免旧验证环境逐局重置样本编号。
                     target_scn = all_args.scenario_name
                     if all_args.heading_mixed_degradation:
@@ -306,10 +307,10 @@ def parse_args(args, parser):
         parser.error("--keep-opponent-dir 只支持无武器 KEEP、KeepHold 或 KeepHoldV2")
     if all_args.heading_measurement_noise and all_args.heading_mixed_degradation:
         parser.error("--heading-measurement-noise 与 --heading-mixed-degradation 互斥，请只传其中之一")
-    heading_scenarios = {"1/heading", "1/heading_agile", V2_SCENARIO, SCENARIO_V2_1}
-    if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1}:
-        v2_cases = CASES_V2_1 if all_args.scenario_name == SCENARIO_V2_1 else V2_CASES
-        v2_groups = 48 if all_args.scenario_name == SCENARIO_V2_1 else 64
+    heading_scenarios = {"1/heading", "1/heading_agile", V2_SCENARIO, SCENARIO_V2_1, SCENARIO_V2_2}
+    if all_args.scenario_name in {V2_SCENARIO, SCENARIO_V2_1, SCENARIO_V2_2}:
+        v2_cases = CASES_V2_1 if all_args.scenario_name in {SCENARIO_V2_1, SCENARIO_V2_2} else V2_CASES
+        v2_groups = 48 if all_args.scenario_name in {SCENARIO_V2_1, SCENARIO_V2_2} else 64
         if all_args.env_name != "SingleControl" or all_args.algorithm_name != "ppo" or all_args.use_selfplay:
             parser.error(f"{all_args.scenario_name} 仅支持 SingleControl 的非自博弈 PPO 训练")
         # 未启用周期验证时，训练指令统计也要用到完整三轴阈值。

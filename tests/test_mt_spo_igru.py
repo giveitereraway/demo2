@@ -53,8 +53,11 @@ def test_mt_unarmed_macro_step_bounds_and_radar_clock():
         for uid in env.agents:
             assert env._degraders[uid].transform_count - before_counts[uid] == 4
             tgt = env.task.mt_targets[uid]
-            assert 3800.0 <= tgt.h_ref <= 10000.0
-            assert 175.0 <= tgt.u_ref <= 315.0
+            np.testing.assert_array_equal(tgt.spd_levels, [-80.0, -30.0, 0.0, 25.0, 60.0])
+            assert (tgt.alt_low, tgt.alt_high) == (3000.0, 10000.0)
+            assert (tgt.spd_low, tgt.spd_high) == (160.0, 315.0)
+            assert 3000.0 <= tgt.h_ref <= 10000.0
+            assert 160.0 <= tgt.u_ref <= 315.0
     finally:
         env.close()
 

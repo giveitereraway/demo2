@@ -1,0 +1,54 @@
+# 第四章底层高机动飞控 V2.2 微调场景：保持 12 维观测、[41, 41, 41, 30] 动作与 0.2s 控制周期不变。
+# 支持从 V2.1 actor_tracking_best.pt 热启动，去除侧滑惩罚、解锁 118°/145° 斜扣切半径与 3000m/160m/s 格斗包线。
+task: heading_agile_v2_2
+sim_freq: 60
+agent_interaction_steps: 12
+max_steps: 1000
+altitude_limit: 2500
+acceleration_limit_x: 10.0
+acceleration_limit_y: 10.0
+acceleration_limit_z: 10.0
+min_init_velocities_u_fps: 525.0   # ~160 m/s
+max_init_velocities_u_fps: 1033.0  # ~315 m/s
+
+aircraft_configs:
+  A0100:
+    color: Red
+    model: f16
+    init_state:
+      ic_long_gc_deg: 120.0
+      ic_lat_geod_deg: 60.0
+      ic_h_sl_ft: 20000
+      ic_psi_true_deg: 0.0
+      ic_u_fps: 800.0
+battle_field_center: [120.0, 60.0, 0.0]
+# 安全边界下移至 3.1km/2.8km，使底层忠实执行 [3000, 10000]m 高度指令同时严防 2500m 触地
+AltitudeReward_safe_altitude: 3.1
+AltitudeReward_danger_altitude: 2.8
+AltitudeReward_Kv: 0.2
+
+# 与第四章校准后高层锁存目标边界完全对齐
+v2_altitude_limits_m: [3000, 10000]
+v2_speed_limits_mps: [160, 315]
+
+# 单段指令与提前换令规则
+v2_1_duration_s: [2.4, 14.0]
+v2_1_keep_probability: 0.35
+v2_fixed_probability: 0.45
+v2_stable_steps: 5
+v2_stable_limits: [5, 50, 10]
+
+# 常规初态高度覆盖 3200~9144m，完整训练 [3000, 3800]m 低空防倒扣急转；近地改出初态覆盖 2620~3150m
+v2_1_normal_alt_init_m: [3200, 9144]
+v2_1_low_alt_prob: 0.20
+v2_1_low_alt_init_m: [2620, 3150]
+v2_1_low_alt_target_m: [3300, 4800]
+
+# 第四章高层 K=4 (0.8s) 制导网格连续流训练与验证参数
+v2_1_stream_probability: 0.30
+v2_1_stream_macro_k: 4
+v2_1_eval_seconds: 16
+v2_1_stream_eval_seconds: 24
+v2_1_grid_altitude_m: [-800, -400, -150, 0, 150, 400, 800]
+v2_1_grid_heading_deg: [-135, -90, -60, -35, -20, -10, -4, 0, 4, 10, 20, 35, 60, 90, 135]
+v2_1_grid_speed_mps: [-80, -30, 0, 25, 60]

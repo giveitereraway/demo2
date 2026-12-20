@@ -22,7 +22,15 @@ scenario="${SCENARIO_NAME:-1/heading}"
 default_exp="heading_${loss}_${encoder}"
 eval_episodes=32
 lr="${LR:-3e-4}"
-if [ "$scenario" = "1/heading_agile_v2_1" ]; then
+if [ "$scenario" = "1/heading_agile_v2_2" ]; then
+    loss="${1:-spo}"
+    encoder="${2:-igru}"
+    observation="${3:-clean}"
+    num_env_steps="${NUM_ENV_STEPS:-3e7}"
+    lr="${LR:-1.5e-4}"
+    default_exp="heading_agile_v2_2_${loss}_${encoder}"
+    eval_episodes=576
+elif [ "$scenario" = "1/heading_agile_v2_1" ]; then
     loss="${1:-spo}"
     encoder="${2:-igru}"
     observation="${3:-clean}"
@@ -82,7 +90,7 @@ case "$observation" in
         ;;
 esac
 
-if [ "$scenario" = "1/heading_agile_v2" ] || [ "$scenario" = "1/heading_agile_v2_1" ]; then
+if [ "$scenario" = "1/heading_agile_v2" ] || [ "$scenario" = "1/heading_agile_v2_1" ] || [ "$scenario" = "1/heading_agile_v2_2" ]; then
     set -- "$@" --heading-error-limits 10 100 24
 else
     set -- "$@" --heading-error-limits 10 200

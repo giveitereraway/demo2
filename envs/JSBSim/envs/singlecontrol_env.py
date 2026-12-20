@@ -89,6 +89,9 @@ class SingleControlEnv(BaseEnv):
         elif taskname == "heading_agile_v2_1":
             from ..tasks.heading_agile_v2_1_task import HeadingAgileV2_1Task
             self.task = HeadingAgileV2_1Task(self.config)
+        elif taskname == "heading_agile_v2_2":
+            from ..tasks.heading_agile_v2_2_task import HeadingAgileV2_2Task
+            self.task = HeadingAgileV2_2Task(self.config)
         elif taskname == "HumanFreeFly":
             self.task = HumanFreeFlyTask(self.config)
         else:
@@ -101,7 +104,7 @@ class SingleControlEnv(BaseEnv):
         return seeds
 
     def _finish_step(self, info):
-        if self.config.task not in {"heading_agile_v2", "heading_agile_v2_1"}:
+        if self.config.task not in {"heading_agile_v2", "heading_agile_v2_1", "heading_agile_v2_2"}:
             return super()._finish_step(info)
         reward, done, info = self.task.finish_step(self, info)
         return self._pack(self.get_obs()), np.array([[reward]]), np.array([[done]]), info

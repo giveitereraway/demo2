@@ -39,8 +39,8 @@ class JSBSimRunner(Runner):
         self.warmup() # warmup() 为后续的 collect() 和 insert() 方法提供基础：collect() 方法会使用 self.buffer.obs[step] 来获取当前观测；insert() 方法会向缓冲区添加新的经验数据
         mix_pfsp = getattr(self, "mix_pfsp", False)
         scenario_name = getattr(self.all_args, "scenario_name", None)
-        v2 = scenario_name in {"1/heading_agile_v2", "1/heading_agile_v2_1"}
-        v2_milestones = (10_000_000, 20_000_000, 30_000_000) if scenario_name == "1/heading_agile_v2_1" else (20_000_000, 50_000_000, 80_000_000)
+        v2 = scenario_name in {"1/heading_agile_v2", "1/heading_agile_v2_1", "1/heading_agile_v2_2"}
+        v2_milestones = (10_000_000, 20_000_000, 30_000_000) if scenario_name in {"1/heading_agile_v2_1", "1/heading_agile_v2_2"} else (20_000_000, 50_000_000, 80_000_000)
 
         start = time.time()
         self.total_num_steps = 0
