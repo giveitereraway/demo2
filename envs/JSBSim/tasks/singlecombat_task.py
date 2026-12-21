@@ -488,6 +488,7 @@ class MTSingleCombatTask(HierarchicalSingleCombatTask):
     def __init__(self, config, lowlevel_actor_path=None):
         self.mt_spec = mt_guidance_targets.parse_mt_spec(config)
         self.macro_steps = int(self.mt_spec["macro_steps"])
+        self.smdp_step_gamma = float(self.mt_spec.get("smdp_gamma", 1.0))
         self._latched_this_macro = False
         super().__init__(config, lowlevel_actor_path=lowlevel_actor_path)
         self.mt_interface = mt_guidance_targets.mt_metadata(config, self.lowlevel_policy)
@@ -521,7 +522,7 @@ class MTSingleCombatTask(HierarchicalSingleCombatTask):
         for agent_id, act in unpacked_action.items():
             if self.use_baseline and agent_id in env.enm_ids:
                 continue
-            self.mt_targets[agent_id].latch(act[:3], env.agents[agent_id])
+            self.mt_targets[agent_id].latch(act[:3], env.agents[agent_id], env=env, agent_id=agent_id)
         self._latched_this_macro = True
 
     def _run_mt_lowlevel_policy(self, env, agent_id, delta_control):
@@ -549,7 +550,9 @@ class MTSingleCombatTask(HierarchicalSingleCombatTask):
         if self.use_baseline and agent_id in env.enm_ids:
             return self.baseline_agent.get_action(env.agents[agent_id])
         if not self._latched_this_macro:
-            self.mt_targets[agent_id].latch(np.asarray(action).reshape(-1)[:3], env.agents[agent_id])
+            self.mt_targets[agent_id].latch(
+                np.asarray(action).reshape(-1)[:3], env.agents[agent_id], env=env, agent_id=agent_id
+            )
         delta = self.mt_targets[agent_id].normalized_error(env.agents[agent_id])
         return self._run_mt_lowlevel_policy(env, agent_id, delta)
 

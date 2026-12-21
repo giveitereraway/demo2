@@ -311,11 +311,15 @@ class SingleCombatEnv(BaseEnv):
 
         unpacked = self._unpack(action)
         self.task.latch_macro_action(self, unpacked)
+        smdp_gamma = float(getattr(self.task, "smdp_step_gamma", 1.0))
+        discount = 1.0
         cum_rewards = None
         try:
             for _ in range(macro_k):
                 obs, step_rewards, dones, info = self._step_once(action)
-                cum_rewards = step_rewards.copy() if cum_rewards is None else (cum_rewards + step_rewards)
+                weighted = step_rewards * discount if smdp_gamma != 1.0 else step_rewards.copy()
+                cum_rewards = weighted if cum_rewards is None else (cum_rewards + weighted)
+                discount *= smdp_gamma
                 if np.all(dones):
                     break
         finally:

@@ -571,7 +571,7 @@ class ActorController(TacticalMissileAwareMixin):
                     )
                 raw_action = np.asarray(_t2n(actor_action).squeeze(0)).reshape(-1)
                 self.rnn_states = _t2n(self.rnn_states)
-                self.mt_state.latch(raw_action[:3], sim)
+                self.mt_state.latch(raw_action[:3], sim, env=env, agent_id=agent_id)
                 if self.is_shoot:
                     self._mt_shoot_cmd = int(raw_action[-1])
             self._mt_substep += 1
@@ -790,6 +790,7 @@ def load_controller(
     # 用 actor 自己的训练场景读取 observation/action space 与分层子目标网格。
     keep = keep_targets.is_keep_scenario(scenario_name)
     keep_config = {}
+    saved_mt_interface = None
     parsed_scn_cfg = parse_config(scenario_name)
     is_mt = mt_guidance_targets.is_mt_task(getattr(parsed_scn_cfg, "task", None))
     if keep:
@@ -803,10 +804,14 @@ def load_controller(
         cfg_file = actor_path.with_name("model_config.json")
         if cfg_file.is_file():
             saved_mt_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if "mt_interface" in saved_mt_cfg and saved_mt_cfg["mt_interface"] != mt_guidance_targets.mt_metadata(
-                parsed_scn_cfg, lowlevel_policy
-            ):
-                raise ValueError("MT-SPO-IGRU 接口配置、宏步长、三维网格或底层飞控权重指纹不匹配")
+            if "mt_interface" in saved_mt_cfg:
+                saved_mt_interface = saved_mt_cfg["mt_interface"]
+                expected_mt = mt_guidance_targets.mt_metadata(parsed_scn_cfg, lowlevel_policy)
+                if saved_mt_interface.get("lowlevel_fingerprint") != expected_mt["lowlevel_fingerprint"]:
+                    raise ValueError("MT-SPO-IGRU 接口配置、宏步长、三维网格或底层飞控权重指纹不匹配")
+                for dim_key in ("altitude_levels_m", "heading_levels_deg", "speed_levels_mps"):
+                    if len(saved_mt_interface.get(dim_key, ())) != len(expected_mt[dim_key]):
+                        raise ValueError(f"MT-SPO-IGRU 动作维度 {dim_key} 与场景不匹配")
         actor_env = SingleCombatEnv(scenario_name, lowlevel_actor_path=lowlevel_policy._actor_path)
     else:
         actor_env = SingleCombatEnv(scenario_name)
@@ -929,7 +934,7 @@ def load_controller(
         keep_altitude_hold_s=keep_targets.altitude_hold_seconds(actor_env.config) if keep else 0.0,
         keep_target_limits=keep_targets.target_limits(actor_env.config) if keep else None,
         keep_reference=keep_config.get("keep_reference"),
-        mt_spec=mt_guidance_targets.parse_mt_spec(actor_env.config) if is_mt_task else None,
+        mt_spec=(saved_mt_interface or mt_guidance_targets.parse_mt_spec(actor_env.config)) if is_mt_task else None,
     )
     controller.reset()
     return controller

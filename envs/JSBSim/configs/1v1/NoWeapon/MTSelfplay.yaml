@@ -43,8 +43,10 @@ battle_field_center: [120.0, 60.0, 0.0]
 # 与端到端无武器自博弈训练完全一致，训练期间关闭火炮，评估可分别考核火炮关与开。
 use_artillery: false
 
-# MT-SPO-IGRU 双时间尺度与非均匀精细三维制导参数
+# MT-SPO-IGRU v2 双时间尺度、退化雷达视线（LOS）制导参考系与精确 SMDP 子步折扣
 mt_macro_steps: 4
+mt_heading_frame: los
+mt_smdp_gamma: 0.99
 mt_altitude_levels_m: [-800.0, -400.0, -150.0, 0.0, 150.0, 400.0, 800.0]
 mt_heading_levels_deg: [-135.0, -90.0, -60.0, -35.0, -20.0, -10.0, -4.0, 0.0, 4.0, 10.0, 20.0, 35.0, 60.0, 90.0, 135.0]
 mt_speed_levels_mps: [-80.0, -30.0, 0.0, 25.0, 60.0]

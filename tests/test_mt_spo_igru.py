@@ -49,10 +49,12 @@ def test_mt_unarmed_macro_step_bounds_and_radar_clock():
         assert obs_next.shape == (2, 18)
         assert rewards.shape == (2, 1) and dones.shape == (2, 1)
 
-        # K=4 宏步内雷达退化器必须按 0.2s 物理步推进恰好 4 次
+        # K=4 宏步内雷达退化器必须按 0.2s 物理步推进恰好 4 次，且默认启用 LOS 视线制导与 0.99 SMDP 折扣
+        assert env.task.smdp_step_gamma == pytest.approx(0.99)
         for uid in env.agents:
             assert env._degraders[uid].transform_count - before_counts[uid] == 4
             tgt = env.task.mt_targets[uid]
+            assert tgt.heading_frame == "los"
             np.testing.assert_array_equal(tgt.spd_levels, [-80.0, -30.0, 0.0, 25.0, 60.0])
             assert (tgt.alt_low, tgt.alt_high) == (3000.0, 10000.0)
             assert (tgt.spd_low, tgt.spd_high) == (160.0, 315.0)
@@ -153,14 +155,14 @@ def test_train_macro_env_matches_1v1_eval_controller_bit_for_bit(tmp_path):
 
         ctrl_a.reset()
         ctrl_b.reset()
-        d_rew_total = np.zeros((2, 1), dtype=np.float64)
-        for _ in range(12):
+        d_rew_smdp = np.zeros((2, 1), dtype=np.float64)
+        for sub_idx in range(12):
             act_0 = ctrl_a.act(d_obs[0], env=direct_env, agent_id="A0100")
             act_1 = ctrl_b.act(d_obs[1], env=direct_env, agent_id="B0100")
             d_obs, r_step, _, _ = direct_env.step(np.stack([act_0, act_1], axis=0))
-            d_rew_total += r_step
+            d_rew_smdp += (0.99 ** (sub_idx % 4)) * r_step
 
-        np.testing.assert_allclose(mt_rew_total, d_rew_total, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(mt_rew_total, d_rew_smdp, rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(
             mt_env.agents["A0100"].get_position(),
             direct_env.agents["A0100"].get_position(),
@@ -224,6 +226,28 @@ def test_mt_vs_end_to_end_mixed_timescale_and_fingerprint_check(tmp_path):
             b_act = ctrl_e2e.act(obs[1], env=e2e_env, agent_id="B0100")
             assert a_act.shape == (5,) and b_act.shape == (5,)
             obs, _, _, _ = e2e_env.step(np.stack([a_act, b_act], axis=0))
+
+        # 验证退化雷达视线隔离（绝不泄漏真值）以及旧版 mt_v1 权重向后兼容加载
+        e2e_env._radar_track_overrides = {
+            "A0100": np.array([1000.0, 1000.0, 6000.0, 6000.0, 0.0, 0.0, 0.0, 200.0], dtype=np.float64)
+        }
+        try:
+            ego_p = e2e_env.agents["A0100"].get_position()
+            e2e_env._radar_track_overrides["A0100"][:2] = [ego_p[0], ego_p[1] + 5000.0]  # 正东方 90°
+            ctrl_mt.mt_state.latch([3, 7, 2], e2e_env.agents["A0100"], env=e2e_env, agent_id="A0100")
+            assert ctrl_mt.mt_state.psi_ref == pytest.approx(90.0, abs=1e-4)
+        finally:
+            e2e_env._radar_track_overrides = None
+
+        legacy_cfg = json.loads((mt_dir / "model_config.json").read_text(encoding="utf-8"))
+        legacy_cfg["mt_interface"]["version"] = "mt_v1"
+        legacy_cfg["mt_interface"].pop("heading_frame", None)
+        legacy_cfg["mt_interface"].pop("smdp_gamma", None)
+        (mt_dir / "model_config.json").write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        ctrl_legacy = eval_1v1.load_controller("actor_a", mt_dir / "actor_latest.pt", mt_guidance_targets.MT_SHOOT_SCENARIO, ll_pol, device)
+        assert ctrl_legacy.mt_spec.get("heading_frame") is None
+        ctrl_legacy.act(obs[0], env=e2e_env, agent_id="A0100")
+        assert ctrl_legacy.mt_state.heading_frame == "ego"
 
         # 篡改保存的底层指纹后加载必须拒绝，防止误传不匹配底层权重
         bad_cfg = json.loads((mt_dir / "model_config.json").read_text(encoding="utf-8"))
