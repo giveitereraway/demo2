@@ -113,6 +113,36 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         if self.model_dir is not None:
             if not self.mix_pfsp or not self.restore_mix_state():
                 self.restore()
+                self._seed_fsp_anchors_from_model_dir()
+
+    def _seed_fsp_anchors_from_model_dir(self) -> None:
+        """从热启动目录抽取最多 5 个历史里程碑快照注入 FSP 对手池，兼顾防遗忘与新阶段策略快速演化。"""
+        if getattr(self, "mix_pfsp", False) or self.model_dir is None:
+            return
+        model_path = Path(self.model_dir)
+        save_path = Path(self.save_dir)
+        if model_path.resolve() == save_path.resolve():
+            return
+        tag = str(getattr(self.all_args, "restore_tag", "latest") or "latest").strip()
+        max_ep = int(tag) if tag.isdecimal() else None
+        numeric_snaps = []
+        for f in model_path.glob("actor_*.pt"):
+            stem_id = f.stem[len("actor_"):]
+            if stem_id.isdecimal():
+                ep = int(stem_id)
+                if max_ep is None or ep <= max_ep:
+                    numeric_snaps.append((ep, f))
+        if not numeric_snaps:
+            return
+        numeric_snaps.sort(key=lambda item: item[0])
+        indices = np.linspace(0, len(numeric_snaps) - 1, num=min(5, len(numeric_snaps)), dtype=int)
+        chosen = [numeric_snaps[idx] for idx in sorted(set(indices.tolist()))]
+        for ep, src in chosen:
+            anchor_key = f"prev_{ep}"
+            dst = save_path / f"actor_{anchor_key}.pt"
+            shutil.copy2(src, dst)
+            self.policy_pool[anchor_key] = float(self.init_elo)
+        logging.info("已向 FSP 对手池注入 %d 个热启动历史锚点快照: %s", len(chosen), [f"prev_{ep}" for ep, _ in chosen])
 
     def warmup(self):
         if getattr(self, "mix_pfsp", False):

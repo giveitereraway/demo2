@@ -299,3 +299,72 @@ def test_mt_selfplay_runner_smoke(tmp_path):
     finally:
         eval_envs.close()
         envs.close()
+
+
+def test_mt_artillery_zero_sum_reward_and_fsp_milestone_warmstart(tmp_path):
+    env = SingleCombatEnv(mt_guidance_targets.MT_UNARMED_SCENARIO, lowlevel_actor_path=str(LOWLEVEL_PATH))
+    try:
+        env.reset()
+        assert env.task.use_artillery is True
+        art_rf = env.task.reward_functions[-1]
+        assert art_rf.__class__.__name__ == "ArtilleryCombatReward"
+
+        # 模拟 A0100 对 B0100 造成 25 点机炮伤害并最终机炮击落：奖励必须严格零和且补齐 +200 机炮击杀分
+        env.agents["B0100"].bloods = 75.0
+        r_a = art_rf.get_reward(env.task, env, "A0100")
+        r_b = art_rf.get_reward(env.task, env, "B0100")
+        assert r_a == pytest.approx(25.0)
+        assert r_b == pytest.approx(-25.0)
+
+        env.agents["B0100"].bloods = 0.0
+        env.agents["B0100"].shotdown()
+        r_a_kill = art_rf.get_reward(env.task, env, "A0100")
+        assert r_a + r_a_kill == pytest.approx(300.0)
+    finally:
+        env.close()
+
+    # 验证从仅含 actor_10.pt（无 critic_10.pt）的自博弈里程碑热启动可自动回退 critic_latest.pt 并注入历史锚点池
+    stage1_dir = tmp_path / "stage1"
+    stage2_dir = tmp_path / "stage2"
+    stage1_dir.mkdir()
+    stage2_dir.mkdir()
+
+    base_cli = [
+        "--env-name", "SingleCombat",
+        "--scenario-name", mt_guidance_targets.MT_UNARMED_SCENARIO,
+        "--algorithm-name", "ppo",
+        "--policy-loss", "spo",
+        "--memory-encoder", "igru",
+        "--use-selfplay",
+        "--selfplay-algorithm", "fsp",
+        "--n-choose-opponents", "1",
+        "--lowlevel-actor-path", str(LOWLEVEL_PATH),
+        "--n-rollout-threads", "1",
+        "--n-eval-rollout-threads", "1",
+        "--buffer-size", "4",
+        "--data-chunk-length", "2",
+        "--ppo-epoch", "1",
+        "--num-mini-batch", "1",
+        "--num-env-steps", "4",
+    ]
+    args1 = parse_args(base_cli, get_config())
+    envs1 = make_train_env(args1)
+    try:
+        pol = PPOPolicy(args1, envs1.observation_space, envs1.action_space, device=torch.device("cpu"))
+        pol.save_model_config(stage1_dir)
+        torch.save(pol.actor.state_dict(), stage1_dir / "actor_0.pt")
+        torch.save(pol.actor.state_dict(), stage1_dir / "actor_10.pt")
+        torch.save(pol.critic.state_dict(), stage1_dir / "critic_latest.pt")
+    finally:
+        envs1.close()
+
+    args2 = parse_args(base_cli + ["--model-dir", str(stage1_dir), "--restore-tag", "10"], get_config())
+    envs2 = make_train_env(args2)
+    try:
+        runner2 = SelfplayJSBSimRunner(
+            dict(all_args=args2, envs=envs2, eval_envs=None, device="cpu", render_mode="txt", run_dir=stage2_dir)
+        )
+        assert "prev_0" in runner2.policy_pool and "prev_10" in runner2.policy_pool
+        assert (stage2_dir / "actor_prev_10.pt").is_file()
+    finally:
+        envs2.close()

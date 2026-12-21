@@ -82,6 +82,7 @@ observation="${pos2:-radar}"
 seed="${SEED:-1}"
 num_env_steps="${NUM_ENV_STEPS:-25056000}"
 buffer_size="${BUFFER_SIZE:-750}"
+save_interval="${SAVE_INTERVAL:-10}"
 gamma="${GAMMA:-0.96059601}"
 entropy_coef="${ENTROPY_COEF:-3e-3}"
 selfplay_algo="${cli_selfplay_algo:-${SELFPLAY_ALGO:-fsp}}"
@@ -133,7 +134,7 @@ echo "env=${env}, scenario=${scenario}, algo=${algo}, selfplay=${selfplay_algo},
 run_jsbsim_training \
     --env-name "$env" --algorithm-name "$algo" --scenario-name "$scenario" --experiment-name "$exp" \
     --seed "$seed" --n-training-threads 4 --n-rollout-threads 32 \
-    --log-interval 1 --save-interval 10 \
+    --log-interval 1 --save-interval "$save_interval" \
     --use-selfplay --selfplay-algorithm "$selfplay_algo" --n-choose-opponents "$n_choose_opponents" \
     --use-eval --n-eval-rollout-threads 8 --eval-interval 10 --eval-episodes 32 \
     --num-mini-batch 5 --buffer-size "$buffer_size" --num-env-steps "$num_env_steps" \

@@ -136,8 +136,17 @@ class Runner(object):
         tag = str(getattr(self.all_args, "restore_tag", "latest") or "latest").strip()
         actor_file = Path(self.model_dir) / f"actor_{tag}.pt"
         critic_file = Path(self.model_dir) / f"critic_{tag}.pt"
-        if not actor_file.is_file() or not critic_file.is_file():
-            raise FileNotFoundError(f"未找到指定恢复权重文件: {actor_file} 或 {critic_file}")
+        if not actor_file.is_file():
+            raise FileNotFoundError(f"未找到指定恢复 actor 权重文件: {actor_file}")
+        if not critic_file.is_file():
+            for fallback_tag in ("latest", "best"):
+                candidate = Path(self.model_dir) / f"critic_{fallback_tag}.pt"
+                if candidate.is_file():
+                    logging.info("未找到 %s，回退使用同目录 %s 恢复 critic", critic_file.name, candidate.name)
+                    critic_file = candidate
+                    break
+        if not critic_file.is_file():
+            raise FileNotFoundError(f"未找到指定恢复 critic 权重文件: {critic_file}")
         policy_actor_state_dict = torch.load(str(actor_file), map_location=self.device, weights_only=True)
         self.policy.actor.load_state_dict(policy_actor_state_dict)
         policy_critic_state_dict = torch.load(str(critic_file), map_location=self.device, weights_only=True)

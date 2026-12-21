@@ -9,7 +9,7 @@ from .task_base import BaseTask
 from ..core.simulatior import AircraftSimulator
 from ..core.catalog import Catalog as c
 from ..termination_conditions import ExtremeState, LowAltitude, Overload, Timeout, SafeReturn
-from ..reward_functions import AltitudeReward, PostureReward, EventDrivenReward
+from ..reward_functions import AltitudeReward, PostureReward, EventDrivenReward, ArtilleryCombatReward
 from ..utils.utils import get_AO_TA_R, get2d_AO_TA_R, in_range_rad, LLA2NEU, get_root_dir
 from ..model.baseline_actor import BaselineActor
 from algorithms.ppo.ppo_actor import PPOActor
@@ -491,6 +491,8 @@ class MTSingleCombatTask(HierarchicalSingleCombatTask):
         self.smdp_step_gamma = float(self.mt_spec.get("smdp_gamma", 1.0))
         self._latched_this_macro = False
         super().__init__(config, lowlevel_actor_path=lowlevel_actor_path)
+        if self.use_artillery:
+            self.reward_functions.append(ArtilleryCombatReward(self.config))
         self.mt_interface = mt_guidance_targets.mt_metadata(config, self.lowlevel_policy)
 
     def load_observation_space(self):

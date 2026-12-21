@@ -339,7 +339,10 @@ class SingleCombatEnv(BaseEnv):
         #     'ic_psi_true_deg': (self.np_random.uniform(270, 540))%360,
         #     'ic_h_sl_ft': self.np_random.uniform(17000, 23000),
         # })
-        if hasattr(self, "course_steps") and self.np_random.random() < random_fraction(
+        mt_rand_prob = float(getattr(self.config, "mt_random_init_prob", 0.0))
+        if mt_rand_prob > 0.0 and self.np_random.random() < mt_rand_prob:
+            init_states, _ = sample_random_initial_states(self, self.init_states, DEFAULT_INITIAL_CONFIG)
+        elif hasattr(self, "course_steps") and self.np_random.random() < random_fraction(
                 self.course_steps / self.course_budget):
             init_states, _ = sample_random_initial_states(self, self.init_states, DEFAULT_INITIAL_CONFIG)
         else:
