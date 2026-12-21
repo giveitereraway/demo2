@@ -123,7 +123,7 @@ $$\beta_\psi = \operatorname{clip}\left(\frac{|e_\psi| - 15^\circ}{25^\circ},\; 
 | 导弹发射先验 | `USE_PRIOR=0`（策略概率采样探索） | `USE_PRIOR=0`（策略概率采样探索） | 避免 `--use-prior` 强制确定性贪心阻塞探索 |
 | 并行环境与批长 | `32` 线程 × `buffer_size=3000` (`0.2 s` 步) | `32` 线程 × `buffer_size=750` (`0.8 s` 宏步) | 每轮更新均严格覆盖每线程 `600 s` 物理时长 |
 | 总训练预算 | `1e8` 物理步（`NoWeapon` 另含已有 `2e8` 权重） | `2.5e7` 宏步（等价 **`1e8` 物理仿真步**，可续训至 `2e8`） | 相同 JSBSim 物理仿真交互总步数 |
-| 优化器与折扣/熵标定 | `lr=3e-4, epoch=4, chunk=10, gamma=0.99, ent=1e-3` | `lr=3e-4, epoch=4, chunk=10, gamma=0.96, ent=3e-3` | `0.8 s` 宏步下 `gamma=0.96 ≈ 0.99^4` 精确对齐 `20 s` 物理折扣视野，`ent=3e-3` 防止 `K=4` 离散空间过早熵坍缩 |
+| 优化器与折扣/熵标定 | `lr=3e-4, epoch=4, chunk=10, gamma=0.99, ent=1e-3` | `lr=3e-4, epoch=4, chunk=10, gamma=0.9606, ent=1e-3` | `0.8 s` 宏步下 `gamma=0.99^4=0.96059601` 结合 SMDP 子步精确折扣对齐 `20 s` 物理视野；无武器训练启用反对称零和进攻角态势 `v3_gun` + 机炮/机动击杀零和奖励 `ArtilleryCombatReward` |
 
 ### 4.2 第四章完整实验矩阵
 

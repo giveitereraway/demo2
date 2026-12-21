@@ -56,6 +56,11 @@ class PostureReward(BaseRewardFunction):
         x = np.clip(x, -1. + eps, 1. - eps)
         return np.arctanh(x) / (2 * np.pi)
 
+    @staticmethod
+    def _offensive_angle_score(angle_rad):
+        # 兼顾全向盘旋角速度梯度 (0.5*cos) 与 30° 火炮杀伤锥尖峰对准激励
+        return 0.5 * np.cos(angle_rad) + 0.35 / (25.0 * angle_rad / np.pi + 1.0)
+
     def get_orientation_function(self, version): # AO表示己方飞机朝向与敌机连线的夹角,TA表示敌机朝向与己方连线的夹角
         if version == 'v0': # 严格精确控制
             return lambda AO, TA: (1. - np.tanh(9 * (AO - np.pi / 9))) / 3. + 1 / 3. \
@@ -66,6 +71,8 @@ class PostureReward(BaseRewardFunction):
         elif version == 'v2': # 宽松控制
             return lambda AO, TA: 1 / (50 * AO / np.pi + 2) + 1 / 2 \
                 + min(self._safe_ta_term(TA), 0.) + 0.5
+        elif version == 'v3_gun': # 反对称零和格斗角态势 + 近距闭合保持项，消除 TA->pi 侧闪刷分
+            return lambda AO, TA: 0.25 + self._offensive_angle_score(AO) - self._offensive_angle_score(np.pi - TA)
         else:
             raise NotImplementedError(f"Unknown orientation function version: {version}")
 

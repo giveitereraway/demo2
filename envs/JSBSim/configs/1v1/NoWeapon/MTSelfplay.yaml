@@ -44,8 +44,9 @@ battle_field_center: [120.0, 60.0, 0.0]
 use_artillery: true
 mt_random_init_prob: 0.5
 ArtilleryCombatReward_potential: true
-ArtilleryCombatReward_hp_weight: 1.0
+ArtilleryCombatReward_hp_weight: 2.0
 ArtilleryCombatReward_kill_bonus: 200.0
+ArtilleryCombatReward_include_enemy_crash: true
 
 # MT-SPO-IGRU v2 双时间尺度、退化雷达视线（LOS）制导参考系与精确 SMDP 子步折扣
 mt_macro_steps: 4
@@ -57,15 +58,15 @@ mt_speed_levels_mps: [-80.0, -30.0, 0.0, 25.0, 60.0]
 mt_altitude_limits_m: [3000.0, 10000.0]
 mt_speed_limits_mps: [160.0, 315.0]
 
-# reward config
+# reward config（采用反对称零和进攻角态势 v3_gun，并将高度安全护栏对齐底层 V2.2 的 3.1/2.8km 格斗包线）
 PostureReward_scale: 100.0
 PostureReward_potential: true
-PostureReward_orientation_version: v2
+PostureReward_orientation_version: v3_gun
 PostureReward_range_version: v3
 PostureReward_target_dist: 3.0
 
-AltitudeReward_safe_altitude: 4.0
-AltitudeReward_danger_altitude: 3.5
+AltitudeReward_safe_altitude: 3.1
+AltitudeReward_danger_altitude: 2.8
 AltitudeReward_Kv: 0.2
 
 EventDrivenReward_scale: 1

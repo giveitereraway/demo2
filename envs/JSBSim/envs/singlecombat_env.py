@@ -289,8 +289,16 @@ class SingleCombatEnv(BaseEnv):
             use_artillery = bool(getattr(self.task, "use_artillery", False))
             if alive[0] != alive[1]:
                 score = float(alive[0])
-            elif use_artillery or not all(alive):
+            elif not any(alive):
                 score = 0.5
+            elif use_artillery:
+                hp_margin = (
+                    max(0.0, float(aircraft[0].bloods)) - max(0.0, float(aircraft[1].bloods))
+                ) / 100.0
+                if abs(hp_margin) > 1e-6:
+                    score = float(0.5 + 0.35 * np.tanh(2.5 * hp_margin + 0.5 * posture_margin_mean))
+                else:
+                    score = selfplay_posture_score(self.posture_margin_sum, self.score_steps)
             else:
                 score = selfplay_posture_score(self.posture_margin_sum, self.score_steps)
             info["selfplay_result"] = {

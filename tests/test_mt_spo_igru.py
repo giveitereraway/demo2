@@ -129,6 +129,12 @@ def test_train_macro_env_matches_1v1_eval_controller_bit_for_bit(tmp_path):
         init_a = mt_env.agents["A0100"].init_state.copy()
         init_b = mt_env.agents["B0100"].init_state.copy()
 
+        # 同步 direct_env 的奖励配置与火炮开关，精确检验 K=4 宏步 SMDP 折扣累加与 4 步逐帧推进 100% 等价
+        direct_env.task.use_artillery = mt_env.task.use_artillery
+        direct_env.task.reward_functions = [
+            rf.__class__(mt_env.config) for rf in mt_env.task.reward_functions
+        ]
+
         mt_env.reset()
         mt_env.agents["A0100"].reload(init_a)
         mt_env.agents["B0100"].reload(init_b)
@@ -309,17 +315,43 @@ def test_mt_artillery_zero_sum_reward_and_fsp_milestone_warmstart(tmp_path):
         art_rf = env.task.reward_functions[-1]
         assert art_rf.__class__.__name__ == "ArtilleryCombatReward"
 
-        # 模拟 A0100 对 B0100 造成 25 点机炮伤害并最终机炮击落：奖励必须严格零和且补齐 +200 机炮击杀分
+        # 模拟 A0100 对 B0100 造成 25 点机炮伤害（hp_weight=2.0）并最终机炮击落：奖励必须严格零和且补齐 +200 机炮击杀分
         env.agents["B0100"].bloods = 75.0
         r_a = art_rf.get_reward(env.task, env, "A0100")
         r_b = art_rf.get_reward(env.task, env, "B0100")
-        assert r_a == pytest.approx(25.0)
-        assert r_b == pytest.approx(-25.0)
+        assert r_a == pytest.approx(50.0)
+        assert r_b == pytest.approx(-50.0)
 
         env.agents["B0100"].bloods = 0.0
         env.agents["B0100"].shotdown()
         r_a_kill = art_rf.get_reward(env.task, env, "A0100")
-        assert r_a + r_a_kill == pytest.approx(300.0)
+        assert r_a + r_a_kill == pytest.approx(400.0)
+
+        # 验证 v3_gun 角态势函数严格反对称，且正对瞄准（AO=2°, TA=179.8°）严格高于 -90° 侧闪（AO=90°, TA=155°）
+        posture_rf = next(rf for rf in env.task.reward_functions if rf.__class__.__name__ == "PostureReward")
+        orn_fn = posture_rf.orientation_fn
+        ao_test, ta_test = np.deg2rad(22.0), np.deg2rad(145.0)
+        assert (orn_fn(ao_test, ta_test) - 0.25) + (orn_fn(np.pi - ta_test, np.pi - ao_test) - 0.25) == pytest.approx(0.0, abs=1e-7)
+        nose_on = orn_fn(np.deg2rad(2.0), np.deg2rad(179.8)) * 100.0
+        broadside = orn_fn(np.deg2rad(90.0), np.deg2rad(155.0)) * 100.0
+        assert nose_on > 0.0 > broadside
+        assert nose_on - broadside > 40.0
+
+        # 验证敌机机动超载/触地坠毁而本机存活时，ArtilleryCombatReward 对称补偿 +200
+        env.reset()
+        env.agents["B0100"].crash()
+        r_a_cr = art_rf.get_reward(env.task, env, "A0100")
+        assert r_a_cr == pytest.approx(200.0)
+
+        # 验证 use_artillery=true 超时双活平局时按净血量严格零和破平局
+        env.reset()
+        env.current_step = env.max_steps - 1
+        env.agents["A0100"].bloods = 95.0
+        env.agents["B0100"].bloods = 35.0
+        _, _, dones, info = env._step_once(np.array([[3, 7, 2], [3, 7, 2]]))
+        assert np.all(dones)
+        score_ab = info["selfplay_result"]["score"]
+        assert 0.70 < score_ab < 0.85
     finally:
         env.close()
 

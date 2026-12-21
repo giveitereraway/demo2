@@ -84,7 +84,7 @@ num_env_steps="${NUM_ENV_STEPS:-25056000}"
 buffer_size="${BUFFER_SIZE:-750}"
 save_interval="${SAVE_INTERVAL:-10}"
 gamma="${GAMMA:-0.96059601}"
-entropy_coef="${ENTROPY_COEF:-3e-3}"
+entropy_coef="${ENTROPY_COEF:-1e-3}"
 selfplay_algo="${cli_selfplay_algo:-${SELFPLAY_ALGO:-fsp}}"
 n_choose_opponents="${N_CHOOSE_OPPONENTS:-4}"
 
