@@ -326,7 +326,7 @@ class FlightTasks:
                         self.fixed = _fixed_goal(step, current)
                         change = self.fixed - current
                         change[1] = in_range_deg(change[1])
-                        self.tolerance = np.where(change == 0, [80, 5, 15],
+                        self.tolerance = np.where(change == 0, [80, 5, 20],
                                                   np.clip(abs(change) * 0.15, [2, .5, 1], [50, 3, 5]))
                     goal = self.fixed
                     pure_until = not (step.keys() - {"when", "until"})

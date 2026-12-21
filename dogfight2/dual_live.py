@@ -107,7 +107,7 @@ def run(args):
     env = FixedStartEnv(scenario)
     try:
         if env.task.use_artillery or env.num_agents != len(controllers):
-            raise ValueError("The 1v1 scene does not match the selected no-weapon setup.")
+            raise ValueError("1v1 场景与所选无武器配置不匹配。")
         output = create_recording_dir(args.output_root)
         flight = DualFlight(env, controllers, output / "flight.txt.acmi")
         reason = "interrupted"

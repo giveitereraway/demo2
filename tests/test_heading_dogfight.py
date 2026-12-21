@@ -1,4 +1,5 @@
 import csv
+from io import StringIO
 import json
 import math
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 
 from dogfight2.heading_live import HeadingFlight, heading, record_flight
+from dogfight2.live_flight_client import LiveFlightClient
 from dogfight2.replay_acmi_dogfight import load_tracks
 from dogfight2.run_heading_dogfight import DogfightClient, Pose, dogfight_quaternion
 
@@ -146,3 +148,31 @@ def test_heading_live_recording_can_replay_after_stop_or_completion(tmp_path, mo
     assert summary["simulation_sec"] == env.time_interval
     assert summary["end_reason"] == frames[-1]["end_reason"] == end_reason
     assert frames[-1]["recording"] == str(tmp_path / summary["recording"])
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_live_client_preserves_recording_when_worker_exits_after_finish(returncode):
+    class Worker:
+        def __init__(self):
+            self.stdin = StringIO()
+            self.returncode = None
+
+        def wait(self, timeout):
+            self.returncode = returncode
+            return self.returncode
+
+    client = LiveFlightClient(None, "worker")
+    process = client.process = Worker()
+    client.finish(1.0)
+    assert process.stdin.closed
+    assert not client.send({})
+
+    frame = {"type": "frame", "time": 2.0, "interval": 0.2, "notice": None,
+             "end_reason": None, "recording": "flight.txt.acmi"}
+    client.messages.put(frame)
+    client.messages.put(None)
+    client.poll(1.1)
+
+    assert not client.active
+    assert client.frame == frame
+    assert bool(client.notice) == bool(returncode)

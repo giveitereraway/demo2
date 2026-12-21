@@ -74,6 +74,7 @@ class LiveFlightClient:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        return process.returncode
 
     def finish(self, now):
         if not self.active or self.finishing:
@@ -84,7 +85,7 @@ class LiveFlightClient:
         try:
             self.process.stdin.close()
         except OSError:
-            self.notice = "Could not finish the recording."
+            self.notice = "未能保存轨迹。"
             self.stop()
 
     def poll(self, now):
@@ -93,8 +94,14 @@ class LiveFlightClient:
                 message = self.messages.get_nowait()
             except Empty:
                 break
-            if message is None or message["type"] == "error":
-                self.notice = message["message"] if message is not None else "The flight process closed early."
+            if message is None:
+                finishing = self.finishing
+                code = self.stop()
+                if not finishing or code != 0:
+                    self.notice = "仿真进程提前退出。"
+                return
+            if message["type"] == "error":
+                self.notice = message["message"]
                 self.stop()
                 return
             if self.frame is None:
@@ -113,7 +120,7 @@ class LiveFlightClient:
             return
         if self.awaiting_since is not None:
             if now - self.awaiting_since >= REPLY_TIMEOUT_SEC:
-                self.notice = "The flight process timed out."
+                self.notice = "仿真进程响应超时。"
                 self.stop()
         elif not self.streaming and now >= self.next_step:
             request = self.pending or {}
@@ -123,13 +130,13 @@ class LiveFlightClient:
                 self.next_step = max(self.next_step + self.frame["interval"], now)
 
     def send(self, request):
-        if not self.active:
+        if not self.active or self.finishing:
             return False
         try:
             self.process.stdin.write(json.dumps(request) + "\n")
             self.process.stdin.flush()
         except OSError:
-            self.notice = "The flight process closed early."
+            self.notice = "仿真进程提前退出。"
             self.stop()
             return False
         return True

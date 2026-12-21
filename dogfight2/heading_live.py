@@ -50,11 +50,11 @@ class HeadingFlight:
     def set_targets(self, targets):
         heading_deg, altitude_m, speed_mps = map(float, targets)
         if not all(map(math.isfinite, (heading_deg, altitude_m, speed_mps))):
-            raise ValueError("Enter finite values for all three targets.")
+            raise ValueError("航向、高度和速度目标均须为有限数值。")
         if not heading.MIN_TARGET_ALTITUDE_M <= altitude_m <= heading.MAX_TARGET_ALTITUDE_M:
-            raise ValueError(f"Altitude must be {heading.MIN_TARGET_ALTITUDE_M:g}–{heading.MAX_TARGET_ALTITUDE_M:g} m.")
+            raise ValueError(f"高度目标须在 {heading.MIN_TARGET_ALTITUDE_M:g} 至 {heading.MAX_TARGET_ALTITUDE_M:g} m 之间。")
         if not heading.MIN_TARGET_SPEED_MPS <= speed_mps <= heading.MAX_TARGET_SPEED_MPS:
-            raise ValueError(f"Forward speed must be {heading.MIN_TARGET_SPEED_MPS:g}–{heading.MAX_TARGET_SPEED_MPS:g} m/s.")
+            raise ValueError(f"前向速度目标须在 {heading.MIN_TARGET_SPEED_MPS:g} 至 {heading.MAX_TARGET_SPEED_MPS:g} m/s 之间。")
         heading.set_absolute_target(self.env, heading_deg, altitude_m, speed_mps)
         self.manual = True
 

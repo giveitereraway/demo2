@@ -57,12 +57,17 @@ def test_default_llm_and_local_fallback(tmp_path, monkeypatch):
         raise TimeoutError
 
     model = SimpleNamespace(chat=unavailable)
+    # 交还口令、规范句与硬约束违规均在本地完成，不触发 LLM 调用。
     assert parse_plan("恢复自主", model) == [] and not calls
-    with pytest.warns(UserWarning, match="本地解析"):
-        assert parse_plan("稍微加速，同时向左转一点", model) == [{"accelerate_mps": 5, "turn_deg": -5}]
-    with pytest.warns(UserWarning), pytest.raises(ValueError):
+    assert parse_plan("稍微加速，同时向左转一点", model) == [{"accelerate_mps": 5, "turn_deg": -5}] and not calls
+    for hard_invalid in ("爬升200度", "左转30度同时右转20度", "如果A高度超过6000度，就加速10米每秒", "向右转270度"):
+        with pytest.raises(ValueError):
+            parse_command(hard_invalid, model)
+    assert not calls
+    # 仅本地语法未覆盖的口语句转交 LLM；服务不可用时保留本地解析提示。
+    with pytest.warns(UserWarning, match="本地解析"), pytest.raises(ValueError):
         parse_plan("先稍微加速，再做些别的", model)
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def test_llm_conditions_levels_and_targets():
@@ -70,25 +75,28 @@ def test_llm_conditions_levels_and_targets():
               "climb_m": "small", "turn_deg": "-medium"},
              {"follow": "A"}, {"follow": "B"}]
     client = SimpleNamespace(chat=lambda *a, **kw: json.dumps(reply))
-    text = "如果A的高度超过6500米，就飞高一点，同时适度左转，然后跟随A，再跟随B"
+    # 使用自然口语句触发 LLM 路径，同时校验本地模糊换算、整队目标预检与遗漏拦截。
+    text = "要是A海拔突破6500米了，就稍微抬高一点并适度往左偏，完了跟A再跟B"
     plan = parse_plan(text, client)
-    assert plan == parse_plan(text)
     assert plan[0]["climb_m"] == 100 and plan[0]["turn_deg"] == -15
     assert plan[1:] == [{"follow": "A", "seconds": 10}, {"follow": "B"}]
     check_targets(plan, {"A", "B"})
     with pytest.raises(ValueError, match="领机 B"):
         check_targets(plan, {"A"})
-    assert parse_plan("大幅减速") == [{"accelerate_mps": -30}]
-    assert parse_plan("先跟随A再跟随B3秒")[-1]["seconds"] == 3
+    # 规范句直接本地命中，不依赖 LLM 返回内容。
+    bad_client = SimpleNamespace(chat=lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应调用 LLM")))
+    assert parse_plan("大幅减速", bad_client) == [{"accelerate_mps": -30}]
+    assert parse_plan("先跟随A再跟随B3秒", bad_client)[-1]["seconds"] == 3
     reply.pop()
     with pytest.raises(ValueError, match="遗漏"):
         parse_plan(text, client)
-    with pytest.raises(ValueError, match="不一致"):
-        parse_plan("稍微加速", SimpleNamespace(chat=lambda *a, **k: '[{"accelerate_mps":35}]'))
-    for condition in (None, {}, dict(reply[0]["when"], op="=="), dict(reply[0]["when"], value=True)):
-        reply[0]["when"] = condition
+    with pytest.raises(ValueError, match="条件"):
+        parse_plan("要是A海拔突破6500米了，就抬高一点", SimpleNamespace(chat=lambda *a, **k: '[{"when":null,"climb_m":"small"}]'))
+    for condition in ({}, {"subject": "A", "field": "altitude_m", "op": "==", "value": 6500},
+                      {"subject": "A", "field": "altitude_m", "op": ">", "value": True}):
+        reply_bad = [{"when": condition, "climb_m": "small"}]
         with pytest.raises(ValueError, match="条件"):
-            parse_plan("如果A的高度超过6500米，就飞高一点", client)
+            parse_plan("要是A海拔突破6500米了，就抬高一点", SimpleNamespace(chat=lambda *a, r=reply_bad, **k: json.dumps(r)))
 
 
 def test_hold_relative_params_json_extract_and_colloquial():
@@ -109,11 +117,11 @@ def test_hold_relative_params_json_extract_and_colloquial():
     assert parse_plan("在A后方两公里跟随") == [{"follow": "A", "distance_m": 2000.0}]
     with pytest.raises(ValueError, match="领机 B"):
         check_targets(parse_plan("远离B到三公里"), {"A"})
-    # 4. LLM 返回代码块或附带说明文字的 JSON 容错
+    # 4. LLM 返回代码块或附带说明文字的 JSON 容错（使用口语句触发 LLM）
     fenced = SimpleNamespace(chat=lambda *a, **k: '```json\n[{"heading_deg": 90}]\n```')
-    assert parse_plan("朝东飞", fenced) == [{"heading_deg": 90}]
+    assert parse_plan("把机头对准正东边", fenced) == [{"heading_deg": 90}]
     wrapped = SimpleNamespace(chat=lambda *a, **k: '好的，指令如下：[{"turn_deg": 180}]，请执行')
-    assert parse_plan("掉头", wrapped) == [{"turn_deg": 180}]
+    assert parse_plan("把飞机调个方向往回飞", wrapped) == [{"turn_deg": 180}]
     # 5. 单字母形态词防误判 + 方向词 + 公里 + 模糊词“一点”不被中文数字误改
     s_turn = SimpleNamespace(chat=lambda *a, **k: '[{"turn_deg": -15}, {"turn_deg": 20}]')
     assert parse_plan("向左飞个S弯再右转二十度", s_turn) == [{"turn_deg": -15}, {"turn_deg": 20}]
@@ -202,7 +210,7 @@ def test_compound_relative_if_else_until_and_command_parsing():
         "when": {"subject": "A", "compare_to": "SELF", "field": "speed_mps", "op": ">", "value": 20},
         "accelerate_mps": 20,
     }]))
-    assert parse_plan("如果我比A慢20米每秒，就加速20米每秒", equiv_llm)[0]["when"]["subject"] == "A"
+    assert parse_plan("发现咱自己比A慢了二十米每秒时，赶紧加速二十米每秒", equiv_llm)[0]["when"]["subject"] == "A"
 
     # 条件分支 if-else 与 过程终止 until
     p_branch = parse_plan("如果A比我高200米，就爬升300米，否则右转20度")
@@ -234,6 +242,85 @@ def test_compound_relative_if_else_until_and_command_parsing():
     assert parse_command("汇报当前状态") == {"op": "query", "topic": "all"}
     assert parse_command("高度调整到6000米") == {"op": "replace", "steps": [{"altitude_m": 6000.0}]}
     assert parse_command("高度6000米") == {"op": "replace", "steps": [{"altitude_m": 6000.0}]}
+
+    # 单元素 [{"op": ...}] 数组解包兼容（使用口语句触发 LLM，含完整内层校验，多元素或非法 op 仍拒绝）
+    wrapped_append = SimpleNamespace(chat=lambda *a, **k: '[{"op":"append","steps":[{"turn_deg":-30}]}]')
+    assert parse_command("在计划最后面再补一个左转三十度", wrapped_append) == {"op": "append", "steps": [{"turn_deg": -30.0}]}
+    wrapped_modify = SimpleNamespace(chat=lambda *a, **k: '[{"op":"modify","patch":{"seconds":20}}]')
+    assert parse_command("把眼前这一步的稳飞时长换到二十秒", wrapped_modify) == {"op": "modify", "patch": {"seconds": 20.0}}
+    wrapped_query = SimpleNamespace(chat=lambda *a, **k: '[{"op":"query","topic":"leader","target":"A"}]')
+    assert parse_command("帮我瞅瞅A眼下高度和速度啥情况？", wrapped_query) == {"op": "query", "topic": "leader", "target": "A"}
+    wrapped_bad_target = SimpleNamespace(chat=lambda *a, **k: '[{"op":"append","steps":[{"follow":"B"}]}]')
+    with pytest.raises(ValueError, match="领机 B"):
+        check_targets(parse_command("给队列末尾补上跟B飞", wrapped_bad_target), {"A"})
+    wrapped_bad_limit = SimpleNamespace(chat=lambda *a, **k: '[{"op":"modify","patch":{"altitude_m":14000}}]')
+    with pytest.raises(ValueError, match="altitude_m"):
+        parse_command("把眼前这一步的海拔调到一万四千米", wrapped_bad_limit)
+    for bad_reply in ('[{"op":"unknown"}]', '[{"op":"skip"},{"turn_deg":10}]'):
+        with pytest.raises(ValueError):
+            parse_command("给我随便整点复杂的操作", SimpleNamespace(chat=lambda *a, r=bad_reply, **k: r))
+
+
+def test_post_llm_sequential_omission_guard():
+    def mock_client(payload):
+        return SimpleNamespace(chat=lambda *a, p=payload, **k: json.dumps(p))
+
+    # 1. 半合法混合指令被 LLM 静默丢步时必须拦截（覆盖 然后/再/；/含保持前缀/三步丢中段/append/if-else/超16步截断）
+    dropped_cases = [
+        ("先左转20度，然后随便飞飞", [{"turn_deg": -20}]),
+        ("先左转20度，再帮我写首诗", [{"turn_deg": -20}]),
+        ("先左转20度；发射两枚中距导弹", [{"turn_deg": -20}]),
+        ("先左转20度保持10秒，然后随便飞飞", [{"turn_deg": -20, "seconds": 10}]),
+        ("先爬升200米，然后随便飞飞，最后右转10度", [{"climb_m": 200}, {"turn_deg": 10}]),
+        ("给当前队列末尾添两步：先左转20度，然后随便飞飞", {"op": "append", "steps": [{"turn_deg": -20}]}),
+        ("要是A海拔比咱高200米，就先左转20度，然后随便飞飞，否则右转20度", [{
+            "if": {"subject": "A", "compare_to": "SELF", "field": "altitude_m", "op": ">", "value": 200},
+            "then": [{"turn_deg": -20}],
+            "else": [{"turn_deg": 20}],
+        }]),
+        ("先往右拐10度" + "，再往左拐10度，再往右拐10度" * 8, [{"turn_deg": 10}] * 16),
+    ]
+    for text, reply in dropped_cases:
+        with pytest.raises(ValueError, match="遗漏后续步骤"):
+            parse_command(text, mock_client(reply))
+
+    # 1b. LLM 为凑步数凭空捏造原文未提及的条件（如 until speed > 0）也必须拦截
+    hallucinated_cond = [{"turn_deg": -20}, {"until": {"subject": "SELF", "field": "speed_mps", "op": ">", "value": 0}}]
+    with pytest.raises(ValueError, match="条件不一致"):
+        parse_command("先左转20度，然后随便飞飞", mock_client(hallucinated_cond))
+
+    # 2. 合法口语边界场景不得误杀（保持/终止合并、条件再、最后面再补、不再、if-else 分支内多步）
+    assert parse_plan("先往左拐20度，然后稳飞10秒", mock_client([{"turn_deg": -20, "seconds": 10}])) == [
+        {"turn_deg": -20, "seconds": 10}
+    ]
+    assert parse_plan(
+        "先稳着平飞，然后直到A海拔超过6200米",
+        mock_client([{"until": {"subject": "A", "field": "altitude_m", "op": ">", "value": 6200}}]),
+    ) == [{"until": {"subject": "A", "field": "altitude_m", "op": ">", "value": 6200}}]
+    assert parse_plan(
+        "等到A海拔突破6500米再往左拐20度",
+        mock_client([{"when": {"subject": "A", "field": "altitude_m", "op": ">", "value": 6500}, "turn_deg": -20}]),
+    )[0]["turn_deg"] == -20
+    assert parse_command(
+        "在现有计划最后面再补一个左转三十度",
+        mock_client({"op": "append", "steps": [{"turn_deg": -30}]}),
+    ) == {"op": "append", "steps": [{"turn_deg": -30}]}
+    assert parse_plan(
+        "如果A不再往下掉，就顺手稍微提一点速度",
+        mock_client([{"when": {"not": {"subject": "A", "field": "vertical_mps", "op": "<", "value": -1}}, "accelerate_mps": "small"}]),
+    )[0]["accelerate_mps"] == 5
+    branch = parse_plan(
+        "要是A高度超过6500米且离咱不到两公里，就拉高两百米再跟A十秒，否则直接左转二十度",
+        mock_client([{
+            "if": {"all": [
+                {"subject": "A", "field": "altitude_m", "op": ">", "value": 6500},
+                {"subject": "A", "field": "distance_m", "op": "<", "value": 2000},
+            ]},
+            "then": [{"climb_m": 200}, {"follow": "A", "seconds": 10}],
+            "else": [{"turn_deg": -20}],
+        }]),
+    )
+    assert len(branch[0]["then"]) == 2 and len(branch[0]["else"]) == 1
 
 
 def test_compound_branch_until_queue_edit_and_query_execution():
@@ -433,7 +520,7 @@ def test_default_llm_in_simulation(models, tmp_path, monkeypatch):
     monkeypatch.setenv("SILICONFLOW_API_KEY", "test-only")
     monkeypatch.setattr(app.SiliconFlowClient, "chat", mock_chat)
     dst = tmp_path / "mock"
-    text = "如果A高度超过6000米，就飞高一点"
+    text = "要是A海拔突破6000米了，就稍微抬高一点"
     assert app.main(["--actor-path", str(high), "--lowlevel-actor-path", str(low), "--offline",
                      "--instruction", text, "--duration-sec", "1", "--output-dir", str(dst)]) == 0
     rows = [json.loads(row) for row in (dst / "steps.jsonl").read_text(encoding="utf-8").splitlines()]

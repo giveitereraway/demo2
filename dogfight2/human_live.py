@@ -48,7 +48,7 @@ class PilotInput:
                 keys = tuple(packet["keys"])
                 paused = packet["paused"]
                 if len(keys) != 4 or any(key not in (-1, 0, 1) for key in keys) or type(paused) is not bool:
-                    raise ValueError("Invalid keyboard input.")
+                    raise ValueError("无法读取键盘操纵量。")
                 with self.condition:
                     self.keys = NEUTRAL_KEYS if paused else keys
                     self.paused = paused
@@ -136,7 +136,7 @@ def run(args):
     env = HumanFlightEnv(controls)
     try:
         if env.task.use_artillery or env.num_agents != 2:
-            raise ValueError("Human vs AI requires the two-aircraft no-weapon scene.")
+            raise ValueError("人机对抗需要双机无武器场景。")
         output = create_recording_dir(args.output_root)
         flight = HumanFlight(env, [model], output / "flight.txt.acmi")
         env.after_substep = flight.display_substep

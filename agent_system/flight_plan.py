@@ -14,19 +14,19 @@ PROMPT = """将中文飞行指令转换为 JSON，只输出 JSON（不加解释�
 turn_deg、accelerate_mps（下降/左转/减速为负），同一轴只写一个字段，公里换算为米。
 朝北/东/南/西（含四斜向）转 heading_deg（0/90/180/270 等），掉头转 {"turn_deg":180}。
 固定步骤可带 seconds（到达后保持秒数）；纯保持/等待用 {"seconds":20}；纯保持/平飞直到某条件只写 {"until":条件}（不写 seconds），例：“保持平飞直到A高度超过6200米”输出 [{"until":{"subject":"A","field":"altitude_m","op":">","value":6200}}]。
-2. 模糊相对量只能输出 small（稍微/一点）、medium（适度/一些）、large（大幅/很多），反方向加负号。
+2. 模糊相对量只能输出 small（稍微/一点）、medium（适度/一些）、large（大幅/很多）；左转/下降/减速必须加负号（"-small"/"-medium"/"-large"），例：“左转一点，同时稍微降一点”输出 [{"turn_deg":"-small","climb_m":"-small"}]。
 3. 相对机动目标为单个大写字母，未说明的可选字段省略：
 - 跟随：{"follow":"A"}，可选 seconds、distance_m（后距米）、lateral_m（侧偏米，左负右正）。
 - 超越：{"overtake":"A"}，可选 side（"left" 或 "right"）。
 - 远离/脱离：{"leave":"A"}，可选 distance_m（拉开距离米）或 seconds。
 4. 条件（用于 when 等待触发、until 过程终止、if 即时分支）：
-- 原子条件：{"subject":"A"|"SELF","field":"altitude_m"|"speed_mps"|"heading_deg"|"vertical_mps"|"distance_m","op":">"|">="|"<"|"<=","value":数字}；
-  两机相对差值加可选 "compare_to":"SELF"|"A"，表示 subject.field - compare_to.field op value（如“A比我高300米”为 {"subject":"A","compare_to":"SELF","field":"altitude_m","op":">","value":300}）。
+- 原子条件：{"subject":"A"|"SELF","field":"altitude_m"|"speed_mps"|"heading_deg"|"vertical_mps"|"distance_m","op":">"|">="|"<"|"<=","value":数字}；键名必须写为 "op" 和 "value"（禁止写成 ">":数值）；distance_m 表示与目标机的距离，subject 必须写目标字母（如 "A"），不要写 "SELF" 或 "compare_to"。
+  两机相对差值加可选 "compare_to":"SELF"|"A"，表示 subject.field - compare_to.field op value（正差值例：“A比我高300米”为 {"subject":"A","compare_to":"SELF","field":"altitude_m","op":">","value":300}；低/慢/负差值 value 取负，例：“A比我慢12米每秒”为 {"subject":"A","compare_to":"SELF","field":"speed_mps","op":"<","value":-12}）。
   “A爬升/下降”为 vertical_mps > 1 或 < -1。“跟着爬升/下降”按单次小幅调整处理。
-- 复合条件：{"all":[条件,...]}（且）、{"any":[条件,...]}（或）、{"not":条件}（非，如“A没有爬升”为 {"not":{"subject":"A","field":"vertical_mps","op":">","value":1}}）。
+- 复合条件：{"all":[条件,...]}（且）、{"any":[条件,...]}（或）、{"not":条件}（非，如“A没有爬升”为 {"not":{"subject":"A","field":"vertical_mps","op":">","value":1}}）；子条件也须写满键名，如 {"all":[{"subject":"A","field":"altitude_m","op":">","value":6300},{"subject":"A","field":"distance_m","op":"<","value":1800}]}。
 - 不带“否则”的“如果/当/等到…就…”必须把条件写在步骤的 "when" 中，绝不使用 if/then；例：“如果A没有爬升，就稍微加速”输出 [{"when":{"not":{"subject":"A","field":"vertical_mps","op":">","value":1}},"accelerate_mps":"small"}]。
 - 仅在明确出现“否则”时才使用条件分支（即时判断一次），仍需放在数组中：[{"if":条件,"then":[步骤,...],"else":[步骤,...]}]。
-二、队列增量编辑或状态查询输出单个 JSON 对象：
+二、队列增量编辑或状态查询必须直接输出单个 JSON 对象（不要包裹在数组中）：
 - 追加到队尾：{"op":"append","steps":[步骤,...]}
 - 跳过当前步：{"op":"skip"}
 - 取消后续只留当前步：{"op":"trim"}
@@ -60,6 +60,10 @@ _CN_NUM_RE = re.compile(
     r"(半|[零〇一二两三四五六七八九十百千]+(?:点[零〇一二两三四五六七八九]+)?)"
     r"(?=米/秒|米每秒|M/S|公里|千米|KM|米|度|°|秒|M(?![A-Z]))"
 )
+
+
+class _LocalParseMiss(ValueError):
+    """本地规则语法未覆盖（非硬约束违规），可转交 LLM 解析。"""
 
 
 def _aircraft(name):
@@ -202,8 +206,10 @@ def validate_plan(plan: list[dict]) -> list[dict]:
 
 
 def validate_command(raw) -> dict:
-    """校验统一指令包，兼容直接传入飞行步骤数组作为整队替换。"""
+    """校验统一指令包，兼容直接传入飞行步骤数组或单元素 [{"op":...}] 封装。"""
     if isinstance(raw, list):
+        if len(raw) == 1 and isinstance(raw[0], dict) and "op" in raw[0]:
+            return validate_command(raw[0])
         return {"op": "replace", "steps": validate_plan(raw)}
     if not isinstance(raw, dict):
         raise ValueError("指令格式不正确")
@@ -329,7 +335,7 @@ def _fixed(text: str) -> dict:
                 match = re.fullmatch(r"(?:向)?(左转|右转|航向|爬升|上升|下降|高度|加速|减速|速度)"
                                      r"(到|至|调整到|设为|为)?(\d+(?:\.\d+)?)(米/秒|米每秒|M/S|公里|千米|KM|米|度|°|M)", item)
                 if not match:
-                    raise ValueError(f"无法解析“{item}”，请检查动作和单位")
+                    raise _LocalParseMiss(f"无法解析“{item}”，请检查动作和单位")
                 verb, absolute, number, unit = match.groups()
                 axis = 0 if unit in ("公里", "千米", "KM", "米", "M") else 1 if unit in ("度", "°") else 2
                 verbs = (("高度", "爬升", "上升", "下降"), ("航向", "左转", "右转"), ("速度", "加速", "减速"))[axis]
@@ -386,7 +392,7 @@ def _atom_condition(text: str, default_subject: str | None = None) -> dict:
         if default_subject:
             subject, body = default_subject, cleaned
         else:
-            raise ValueError("请指明条件所对应的飞机")
+            raise _LocalParseMiss("请指明条件所对应的飞机")
     else:
         subject, body = match.groups()
         if subject in ("本机", "我机", "我"):
@@ -396,7 +402,7 @@ def _atom_condition(text: str, default_subject: str | None = None) -> dict:
         return dict(subject=subject, field="vertical_mps", op=op, value=value)
     match = re.fullmatch(r"(高度|航向|垂直速度|速度|距离)?([^\d-]+)(-?\d+(?:\.\d+)?)(米每秒|米/秒|M/S|公里|千米|KM|米|度|°|M)", body)
     if not match or match[2] not in OPS:
-        raise ValueError("无法识别比较条件")
+        raise _LocalParseMiss("无法识别比较条件")
     field, op, value, unit = match.groups()
     field = field or "距离"
     expected = "度" if field == "航向" else "米" if field in ("高度", "距离") else "米/秒"
@@ -514,13 +520,21 @@ def _local(text: str) -> list[dict]:
 
 
 def _local_query(text: str) -> dict | None:
-    clean = text.rstrip("？?吗呢")
-    if re.search(r"\d+(?:\.\d+)?(?:米|度|°|秒|公里|千米|KM|M)|改成|改为|改到|设为|追?加|跳过|跟随|超过|超越|远离|脱离|如果|等到|直到|爬升|下降|左转|右转|加速|减速", clean):
+    clean = _cn_numbers(text).rstrip("？?吗呢")
+    if re.search(
+        r"\d+(?:\.\d+)?(?:米|度|°|秒|公里|千米|KM|M)|改成|改为|改到|设为|调成|调为|调到|"
+        r"追?加|添|补|跳过|取消|清空|删除|只保留|只执行|只做|跟随|伴飞|超过|超越|超了|远离|脱离|拉开|"
+        r"如果|等到|直到|爬升|下降|左转|右转|加速|减速|掉头|调头",
+        clean,
+    ):
         return None
-    if re.search(r"(?:什么|哪些|剩余|剩下|查看|查询|汇报|报告|当前|现在).*(?:任务|步骤|队列|计划)|(?:任务|步骤|队列|计划)(?:是什么|还有|剩)|(?:正在|在)(?:做什么|执行什么|干什么)", clean):
-        return {"op": "query", "topic": "queue"}
     if re.fullmatch(r"(?:汇报|报告|查询|查看)(?:当前|现在)?(?:飞行)?(?:状态|情况|态势)|(?:当前|现在)(?:飞行)?(?:状态|情况|态势)(?:怎么样|如何|是什么)?", clean):
         return {"op": "query", "topic": "all"}
+    if not re.search(r"飞机|双机|两架|全场|总体|全部", clean) and re.search(
+        r"(?:什么|哪些|剩余|剩下|查看|查询|汇报|报告|当前|现在).*(?:任务|步骤|队列|计划)|(?:任务|步骤|队列|计划)(?:是什么|还有|剩)|(?:正在|在)(?:做什么|执行什么|干什么)",
+        clean,
+    ):
+        return {"op": "query", "topic": "queue"}
     if re.search(r"多少|多高|多快|多远|在哪|什么|如何|怎么样|汇报|报告|查询|查看|方位|位置|距离", clean):
         if m := re.search(r"(?:目标机?|领机)?([A-Z])(?![A-Z/弯字型形])", clean):
             return {"op": "query", "topic": "leader", "target": m[1]}
@@ -562,16 +576,16 @@ def _local_modify(field_text: str, value_text: str) -> dict:
             return {"side": "right"}
     elif field_text in ("", "目标"):
         return _fixed(value_text)
-    raise ValueError(f"无法解析修改参数“{field_text} -> {value_text}”")
+    raise _LocalParseMiss(f"无法解析修改参数“{field_text} -> {value_text}”")
 
 
 def _local_command(text: str) -> dict:
-    if query := _local_query(text):
-        return query
     if re.fullmatch(r"(?:跳过|取消)(?:当前|这一?|本)(?:步|步骤|任务)|(?:直接)?(?:执行|进入)?下一步", text):
         return {"op": "skip"}
     if re.fullmatch(r"(?:取消|清空|删除)(?:后面|后续|剩余)(?:的)?(?:所有)?(?:步骤|任务)?|只(?:保留|执行|做)(?:当前|这一?)(?:步|步骤|任务)", text):
         return {"op": "trim"}
+    if query := _local_query(text):
+        return query
     if match := re.fullmatch(r"(?:在(?:当前|原有)?(?:任务|队列)?(?:后面|末尾))?(?:追加|新增|后面加上|接着追加)(?:一步)?[：:,，]?(.+)", text):
         return {"op": "append", "steps": _local(match[1])}
     if match := re.fullmatch(r"(?:把|将)?(?:当前|这一?|本)?(?:步|步骤|任务)?的?(?:目标)?(.*?)(?:修改|改|变更)(?:为|成|到|至)(.+)", text):
@@ -580,6 +594,63 @@ def _local_command(text: str) -> dict:
     if match := re.fullmatch(r"(?:把|将)?(?:当前|这一?|本)(?:步|步骤|任务)的?(?:目标)?(.*?)(?:调整|调)(?:为|成|到|至)(.+)", text):
         return {"op": "modify", "patch": _local_modify(match[1], match[2])}
     return {"op": "replace", "steps": _local(text)}
+
+
+_SEQ_SEP_RE = re.compile(
+    r"[;；]"
+    r"|[,，、]?(?:然后再?|紧接着|接着(?:再)?|随后|完事后|完了(?:就|再)?)"
+    r"|[,，、]最后(?:再)?(?!面|边|头|一步|的)"
+    r"|[,，、]?再(?![补加添改调问查看次遍圈一也]|追加|新增)"
+)
+_HOLD_CLAUSE_RE = re.compile(
+    r"^(?:一直|持续|再|就)?(?:保持|维持|稳飞|稳住|平飞|等待?|一直等|等到|直到)"
+)
+_COND_CUE_RE = re.compile(
+    r"如果|要是|只要|一旦|若|当(?!前)|等|直到|为止|否则|不然|时候|时|发现|判断|是不是"
+)
+
+
+def _split_sequential_clauses(text: str) -> list[str]:
+    """按显式多步序贯连接词拆分子句，过滤非序贯的“再”与空段，用于防 LLM 静默丢步。"""
+    clauses = []
+    start = 0
+    for match in _SEQ_SEP_RE.finditer(text):
+        left = text[start:match.start()].strip(",，、：:")
+        right = text[match.end():].strip(",，、：:")
+        if not left or not right:
+            continue
+        sep = match.group(0)
+        if sep.lstrip(",，、") == "再":
+            if left.endswith(("不", "别", "莫", "勿", "同时", "并", "且", "还", "又", "刚", "才")):
+                continue
+            if not sep.startswith((",", "，", "、")) and left.endswith(("时", "的时候", "之时", "了")):
+                continue
+            if (re.match(r"^(?:如果|当|等到|若|只要|一旦|等(?!待|[零〇一二两三四五六七八九十百千半\d]+秒))", left)
+                    and not re.search(r"[,，]|就|则", left)):
+                continue
+        clauses.append(left)
+        start = match.end()
+    tail = text[start:].strip(",，、：:")
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def _sequential_capacity(steps: list[dict]) -> tuple[int, int]:
+    """返回 (基础序贯步数, 可吸收保持/终止子句的合并步数)；if-else 按分支增量递归计步。"""
+    base, mergeable = 0, 0
+    for step in steps:
+        if "then" in step:
+            t_base, t_merge = _sequential_capacity(step["then"])
+            e_base, e_merge = _sequential_capacity(step["else"])
+            base += t_base + e_base - 1
+            mergeable += t_merge + e_merge
+        else:
+            base += 1
+            action_keys = step.keys() - {"when", "until", "seconds"}
+            if "until" in step or ("seconds" in step and action_keys):
+                mergeable += 1
+    return base, mergeable
 
 
 def _has_control_keyword(steps: list[dict], key: str) -> bool:
@@ -592,40 +663,44 @@ def _has_control_keyword(steps: list[dict], key: str) -> bool:
 
 
 def parse_command(text: str, client=None) -> dict:
-    """统一指令解析：交还口令始终本地执行，支持计划替换、队列编辑与实时状态查询。"""
+    """统一指令解析：先走本地规则解析与硬约束校验，仅语法未覆盖时转交 LLM 并做 Astra 强校验。"""
     text = re.sub(r"\s+", "", text).strip("。！!").upper()
     if text in RESUME:
         return {"op": "replace", "steps": []}
     if not text or len(text) > 512:
         raise ValueError("请输入不超过 512 字的飞行指令")
-    if client is not None:
+    try:
+        return validate_command(_local_command(text))
+    except _LocalParseMiss as local_exc:
+        if client is None:
+            raise
         try:
             reply = client.chat([LLMMessage("system", PROMPT), LLMMessage("user", text)],
                                 temperature=0, enable_thinking=False)
             cmd = validate_command(_extract_json(reply))
         except (RuntimeError, OSError, json.JSONDecodeError):
-            warnings.warn("LLM 服务不可用或返回格式异常，尝试本地解析", stacklevel=2)
-        else:
-            # 排除 S弯/Z字/U型/V形 等常见形态词，避免把非目标字母误判为漏掉领机。
-            named = set(re.findall(r"(?<![A-Z0-9./])([A-Z])(?![A-Z/弯字型形])", text))
-            if cmd["op"] in ("replace", "append"):
-                steps = cmd["steps"]
-                has_cond = _has_control_keyword(steps, "when") or _has_control_keyword(steps, "if") or _has_control_keyword(steps, "until")
-                if named - targets(cmd) or (re.search("如果|等到|若|当(?!前)|直到", text) and not has_cond):
-                    raise ValueError("解析结果遗漏目标或条件")
-                if "否则" in text and not _has_control_keyword(steps, "if"):
-                    raise ValueError("解析结果遗漏否则分支")
-            elif cmd["op"] == "query" and named and named - targets(cmd):
-                raise ValueError("查询结果遗漏目标飞机")
-            # 对本地也能读懂的句子，防止模型重排步骤、擅自定量或补上未要求的时长。
-            try:
-                expected = validate_command(_local_command(text))
-            except ValueError:
-                return cmd
-            if _canonical(cmd) != _canonical(expected):
-                raise ValueError("解析结果与指令中的目标、顺序或参数不一致")
-            return cmd
-    return validate_command(_local_command(text))
+            warnings.warn("LLM 服务不可用或返回格式异常，保留本地解析提示", stacklevel=2)
+            raise local_exc
+        # 排除 S弯/Z字/U型/V形 等常见形态词，避免把非目标字母误判为漏掉领机。
+        named = set(re.findall(r"(?<![A-Z0-9./])([A-Z])(?![A-Z/弯字型形])", text))
+        if cmd["op"] in ("replace", "append"):
+            steps = cmd["steps"]
+            has_cond = _has_control_keyword(steps, "when") or _has_control_keyword(steps, "if") or _has_control_keyword(steps, "until")
+            if named - targets(cmd) or (re.search("如果|等到|若|当(?!前)|直到", text) and not has_cond):
+                raise ValueError("解析结果遗漏目标或条件")
+            if has_cond and not _COND_CUE_RE.search(text):
+                raise ValueError("解析结果与原文条件不一致")
+            if "否则" in text and not _has_control_keyword(steps, "if"):
+                raise ValueError("解析结果遗漏否则分支")
+            clauses = _split_sequential_clauses(text)
+            if len(clauses) > 1:
+                base, mergeable = _sequential_capacity(steps)
+                hold_clauses = sum(bool(_HOLD_CLAUSE_RE.match(c)) for c in clauses[1:])
+                if base + min(mergeable, hold_clauses) < len(clauses):
+                    raise ValueError("解析结果遗漏后续步骤")
+        elif cmd["op"] == "query" and named and named - targets(cmd):
+            raise ValueError("查询结果遗漏目标飞机")
+        return cmd
 
 
 def parse_plan(text: str, client=None) -> list[dict]:

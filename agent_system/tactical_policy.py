@@ -144,7 +144,16 @@ def _infer_policy_space_from_state_dict(
 
     obs_space = spaces.Box(low=-10.0, high=10.0, shape=(obs_dim,))
 
-    # 1. 多离散子目标策略（无武器 MultiDiscrete 或 带弹 Tuple([MultiDiscrete, Discrete(2)])）
+    # 1. 端到端直接飞控策略（[41, 41, 41, 30]，需优先于 3 头子目标分支判断）
+    if all(f"act.action_outs.{idx}.logits_net.weight" in state_dict for idx in range(4)):
+        dims4 = tuple(int(state_dict[f"act.action_outs.{idx}.logits_net.weight"].shape[0]) for idx in range(4))
+        if dims4 == (41, 41, 41, 30):
+            has_shoot_head = any(key.startswith("act.action_outs.4.") for key in state_dict)
+            sub_space = spaces.MultiDiscrete([41, 41, 41, 30])
+            act_space = spaces.Tuple([sub_space, spaces.Discrete(2)]) if has_shoot_head else sub_space
+            return obs_space, act_space, "direct", has_shoot_head, None
+
+    # 2. 多离散子目标策略（无武器 MultiDiscrete 或 带弹 Tuple([MultiDiscrete, Discrete(2)])）
     if all(f"act.action_outs.{idx}.logits_net.weight" in state_dict for idx in range(3)):
         dims = tuple(int(state_dict[f"act.action_outs.{idx}.logits_net.weight"].shape[0]) for idx in range(3))
         has_shoot_head = any(key.startswith("act.action_outs.3.") for key in state_dict)
@@ -163,7 +172,7 @@ def _infer_policy_space_from_state_dict(
             raise ValueError(f"无法为子目标维度 {dims} 自动匹配物理刻度网格，请提供对应的任务配置。")
         return obs_space, act_space, "subgoal", bool(has_shoot_head or is_shoot), grid
 
-    # 2. 旧版离散战术原语策略（Discrete(12) 或 Tuple([Discrete(12), Discrete(2)])）
+    # 3. 旧版离散战术原语策略（Discrete(12) 或 Tuple([Discrete(12), Discrete(2)])）
     if "act.action_out.logits_net.weight" in state_dict:
         n_actions = int(state_dict["act.action_out.logits_net.weight"].shape[0])
         if n_actions != 12:
@@ -182,15 +191,6 @@ def _infer_policy_space_from_state_dict(
                 True,
                 None,
             )
-
-    # 3. 端到端直接飞控策略（[41, 41, 41, 30]）
-    if all(f"act.action_outs.{idx}.logits_net.weight" in state_dict for idx in range(4)):
-        dims = tuple(int(state_dict[f"act.action_outs.{idx}.logits_net.weight"].shape[0]) for idx in range(4))
-        if dims == (41, 41, 41, 30):
-            has_shoot_head = any(key.startswith("act.action_outs.4.") for key in state_dict)
-            sub_space = spaces.MultiDiscrete([41, 41, 41, 30])
-            act_space = spaces.Tuple([sub_space, spaces.Discrete(2)]) if has_shoot_head else sub_space
-            return obs_space, act_space, "direct", has_shoot_head, None
 
     raise ValueError("无法从权重 state_dict 识别支持的策略动作空间结构。")
 

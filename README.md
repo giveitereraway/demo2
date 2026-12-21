@@ -94,7 +94,7 @@ This will generate a `*.acmi` file. We can use [**TacView**](https://www.tacview
 python scripts/run_agent_app.py --instruction "先跟随 A 10 秒，再超过 A"
 ```
 
-领机 A 默认同向平飞，`--route gentle` 切换为缓转升降。若无法连接，可用 `--host` 和 `--port` 指定游戏显示的地址。默认将每条飞行指令发给 `.env` 配置的大模型解析一次。缺少 `SILICONFLOW_API_KEY`、请求超时或服务不可用时提示并尝试本地解析。无法完整解析或校验失败时保留原任务。“恢复自主”和“退出”始终在本地处理。
+领机 A 默认同向平飞，`--route gentle` 切换为缓转升降。若无法连接，可用 `--host` 和 `--port` 指定游戏显示的地址。默认**先经本地规则解析与硬约束校验**（规范指令直接命中、硬越界/冲突/单位错配即时拦截）；仅当本地语法未覆盖（如自然口语表达）时，才将指令发给 `.env` 配置的大模型解析并执行 Schema、目标预检与遗漏核验。缺少 `SILICONFLOW_API_KEY`、请求超时或服务不可用时提示并保留本地解析结果。无法完整解析或校验失败时保留原任务。“恢复自主”和“退出”始终在本地处理。
 
 加 `--local` 可禁用模型调用。`--offline` 只关闭游戏连接和终端输入。完全离线验证条件触发可运行
 
@@ -121,28 +121,38 @@ python scripts/run_agent_app.py --offline --local --route gentle --instruction "
 
 #### 用 Dogfight 2 回放 ACMI
 
-**人机协同训练仿真平台**在同一个 DogFight 2 原生窗口中提供 ACMI 2.1 回放和三种实时演示。Windows 下双击仓库根目录的 `启动人机协同训练仿真平台.cmd` 即可启动。脚本从 PATH 查找 Conda，并激活已安装项目依赖的 `jsbsim` 环境。也可以在仓库根目录运行以下命令。
+**人机协同训练仿真平台**在同一个 DogFight 2 原生窗口中提供 ACMI 2.1 回放和四种实时演示。Windows 下双击仓库根目录的 `启动人机协同训练仿真平台.cmd` 即可启动。脚本从 PATH 查找 Conda，并激活已安装项目依赖的 `jsbsim` 环境。也可以在仓库根目录运行以下命令。
 
 ```powershell
 conda activate jsbsim
 python dogfight2/launch_dogfight2.py --replay-workbench
 ```
 
-`.env` 中的 `DOGFIGHT2_DIR` 指向已解压的 DogFight 2 目录。点击 `Open ACMI...` 选择文件，通过 `Play` / `Pause`、底部时间轴和 `Speed` 控制回放，通过 `Follow aircraft` 切换跟随对象。包含多局的旧文件会显示 `Recording` 选项。也可以传入 `--acmi "hierarchy1_follow_hierarchy2.txt.acmi"`，启动时预先加载双机样例。
+启动后在首页选择 ACMI 回放、单机实时演示、双机实时演示、无武器人机对抗或自然语言协同。进入模式后可以点击「返回首页」，也可以从「模式」下拉菜单直接切换。演示中离开模式会结束本次演示并保存轨迹。再次进入原模式可回放本次结果。
 
-同一窗口的 `Mode` 可以切换到 `Single-aircraft demo`。点击 `Select model...` 选择与 Heading 场景兼容的 `actor_*.pt`，权重带有 `model_config.json` 时将两者保存在同一目录。点击 `Run preset` 运行平飞保持、转弯爬升、反向转弯减速和恢复平飞四个阶段，每阶段 30 个仿真秒。
+`.env` 中的 `DOGFIGHT2_DIR` 指向已解压的 DogFight 2 目录。点击「打开 ACMI 轨迹…」选择文件，通过「播放」「暂停」、底部时间轴和「倍速」控制回放，通过「跟随飞机」切换跟随对象。包含多局的旧文件会显示「记录片段」。也可以传入 `--acmi "hierarchy1_follow_hierarchy2.txt.acmi"`，启动时预先加载双机样例。
 
-飞行中可编辑绝对航向、高度和机体前向速度，单位为度、米和米每秒。点击 `Apply targets` 后，模型从下一次决策起跟踪新目标，同时暂停预设阶段计时。点击 `Resume preset` 会恢复该阶段原目标，并继续剩余时间。面板中的 `Error` 为目标减当前值，航向误差按最短角度计算。
+在「单机实时演示」中点击「选择飞控模型…」选择与 Heading 场景兼容的 `actor_*.pt`，权重带有 `model_config.json` 时将两者保存在同一目录。点击「运行预设任务」运行保持平飞、转弯爬升、反向转弯减速和恢复平飞四个阶段，每阶段 30 个仿真秒。
 
-单机演示在 `experiments/results/dogfight_heading_live/` 下为每次飞行保存 `flight.txt.acmi`、三轴目标值、实际值和误差的 `telemetry.csv`，以及会话信息 `session.json`。预设结束或点击 `Stop flight` 后，可以点击 `Replay this flight` 在当前窗口回放本次飞行。
+飞行中可编辑绝对航向、高度和机体前向速度，单位为度、米和米每秒。点击「应用目标」后，模型从下一次决策起跟踪新目标，同时暂停预设阶段计时。点击「恢复预设任务」会恢复该阶段原目标，并继续剩余时间。面板中的「误差」为目标值减当前值，航向误差按最短角度计算。
 
-在 `Mode` 选择 `Two-aircraft demo` 可运行无武器双机演示。红方选择 `1v1/NoWeapon/Selfplay` 的端到端 actor 权重，蓝方可选择同类权重或 `Rule baseline`。点击 `Run match` 从场景固定初态开始。`Camera` 提供红方跟随、蓝方跟随和双机同框，面板显示两机距离、航向、高度、前向速度和终局得分。
+单机演示在 `experiments/results/dogfight_heading_live/` 下为每次飞行保存 `flight.txt.acmi`、三轴目标值、实际值和误差的 `telemetry.csv`，以及会话信息 `session.json`。预设结束或点击「停止飞行」后，可以点击「回放本次飞行」在当前窗口回放。
 
-双机演示在 `experiments/results/dogfight_dual_live/` 下保存每局的 ACMI、遥测和会话信息。对局结束或手动停止后，点击 `Replay this match` 可以在原窗口打开本局轨迹。
+在「双机实时演示」中，红方选择 `1v1/NoWeapon/Selfplay` 的端到端 actor 权重，蓝方可选择同类权重或规则基线。点击「开始对局」从场景固定初态开始。「相机视角」提供跟随红方、跟随蓝方和双机同框，面板显示两机距离、航向、高度、前向速度和终局得分。
 
-在 `Mode` 选择 `Human vs AI`，点击 `Select blue model...` 选择同类端到端权重，再点击 `Run match`。红机由玩家操纵，蓝机由模型操纵，沿用无武器双机演示的固定开局。W/S 抬头和低头，A/D 左右滚转，Q/E 左右偏航，R/F 增减油门。松开方向键后舵量平滑回中，油门保持。按 P 或点击 `Pause (P)` 可暂停，窗口失去焦点也会暂停。回到窗口后按 P 或点击 `Resume (P)` 继续。
+双机演示在 `experiments/results/dogfight_dual_live/` 下保存每局的 ACMI、遥测和会话信息。对局结束或手动停止后，点击「回放本局」可以在原窗口打开本局轨迹。
 
-人机模式显示两机状态和红机的舵量、油门。结束或点击 `Stop match` 后，点击 `Replay this match` 可在同一个窗口打开本局 ACMI。轨迹、遥测和会话信息保存在 `experiments/results/dogfight_human_live/` 的本局目录。
+在「无武器人机对抗」中点击「选择蓝方模型…」选择同类端到端权重，再点击「开始对局」。红机由玩家操纵，蓝机由模型操纵，沿用无武器双机演示的固定开局。W/S 抬头和低头，A/D 左右滚转，Q/E 左右偏航，R/F 增减油门。松开操纵方向的按键后舵量平滑回中，油门保持。按 P 或点击「暂停 (P)」可暂停，窗口失去焦点也会暂停。回到窗口后按 P 或点击「继续 (P)」。
+
+人机模式显示两机状态和红机的舵量、油门。结束或点击「停止对局」后，点击「回放本局」可在同一个窗口打开本局 ACMI。轨迹、遥测和会话信息保存在 `experiments/results/dogfight_human_live/` 的本局目录。
+
+在「自然语言协同」中可运行**自然语言干预 + RL 自主决策**实时仿真。红机选择第四章 KEEP / KeepHold 分层权重或仓库其他无武器 1v1 RL 权重（KEEP 可按指纹自动匹配第三章低层飞控）。目标机 A 可选「PID 平飞」「PID 缓转」「PID 航线」「规则基线」或「RL 模型」。点击「开始协同飞行」后会自动弹出中文指令控制台，可用中文输入法下达指令、查看任务队列与状态播报、暂停或继续仿真，以及「恢复 RL 自主」。无人工指令时由 RL 模型自主决策，并全程启用隐状态保活与航电柔性包线护栏。轨迹、遥测和事件日志保存在 `experiments/results/dogfight_nl_live/`，停止后可直接在原 3D 窗口点击「回放本局」。
+
+第五章离线闭环评测与消融实验（4 组动态剧本 × 3 组消融：完整协同、无隐状态保活、无航电安全护栏）可通过下方命令运行：
+
+```shell
+python experiments/chapter5_closedloop_eval.py --local
+```
 
 通过 `launch_dogfight2.py` 启动的仿真平台和 `Network mode` 会自动用 `dogfight2/assets/f16/` 下的极简蓝/红中性涂装覆盖原版 F-16 贴图（单机默认蓝方冷灰，双机按阵营色自动区分），不修改外部 DogFight 2 发行包文件。
 
