@@ -55,6 +55,8 @@ def test_mt_unarmed_macro_step_bounds_and_radar_clock():
             assert env._degraders[uid].transform_count - before_counts[uid] == 4
             tgt = env.task.mt_targets[uid]
             assert tgt.heading_frame == "los"
+            assert tgt.substep_live_los is True
+            assert tgt.latched_dpsi_deg is not None
             np.testing.assert_array_equal(tgt.spd_levels, [-80.0, -30.0, 0.0, 25.0, 60.0])
             assert (tgt.alt_low, tgt.alt_high) == (3000.0, 10000.0)
             assert (tgt.spd_low, tgt.spd_high) == (160.0, 315.0)
@@ -242,18 +244,26 @@ def test_mt_vs_end_to_end_mixed_timescale_and_fingerprint_check(tmp_path):
             e2e_env._radar_track_overrides["A0100"][:2] = [ego_p[0], ego_p[1] + 5000.0]  # 正东方 90°
             ctrl_mt.mt_state.latch([3, 7, 2], e2e_env.agents["A0100"], env=e2e_env, agent_id="A0100")
             assert ctrl_mt.mt_state.psi_ref == pytest.approx(90.0, abs=1e-4)
+            # 模拟宏步内部子步敌机退化雷达航迹转至正北方 0°，锁存偏角 Δψ*=+10°（索引 9）应实时更新为 10°
+            ctrl_mt.mt_state.latch([3, 9, 2], e2e_env.agents["A0100"], env=e2e_env, agent_id="A0100")
+            assert ctrl_mt.mt_state.psi_ref == pytest.approx(100.0, abs=1e-4)
+            e2e_env._radar_track_overrides["A0100"][:2] = [ego_p[0] + 5000.0, ego_p[1]]  # 正北方 0°
+            ctrl_mt.mt_state.refresh_live_los(e2e_env.agents["A0100"], env=e2e_env, agent_id="A0100")
+            assert ctrl_mt.mt_state.psi_ref == pytest.approx(10.0, abs=1e-4)
         finally:
             e2e_env._radar_track_overrides = None
 
         legacy_cfg = json.loads((mt_dir / "model_config.json").read_text(encoding="utf-8"))
         legacy_cfg["mt_interface"]["version"] = "mt_v1"
         legacy_cfg["mt_interface"].pop("heading_frame", None)
+        legacy_cfg["mt_interface"].pop("substep_live_los", None)
         legacy_cfg["mt_interface"].pop("smdp_gamma", None)
         (mt_dir / "model_config.json").write_text(json.dumps(legacy_cfg), encoding="utf-8")
         ctrl_legacy = eval_1v1.load_controller("actor_a", mt_dir / "actor_latest.pt", mt_guidance_targets.MT_SHOOT_SCENARIO, ll_pol, device)
         assert ctrl_legacy.mt_spec.get("heading_frame") is None
         ctrl_legacy.act(obs[0], env=e2e_env, agent_id="A0100")
         assert ctrl_legacy.mt_state.heading_frame == "ego"
+        assert ctrl_legacy.mt_state.substep_live_los is False
 
         # 篡改保存的底层指纹后加载必须拒绝，防止误传不匹配底层权重
         bad_cfg = json.loads((mt_dir / "model_config.json").read_text(encoding="utf-8"))
@@ -300,8 +310,10 @@ def test_mt_selfplay_runner_smoke(tmp_path):
         runner.run()
         saved_cfg = json.loads((tmp_path / "model_config.json").read_text(encoding="utf-8"))
         assert saved_cfg["mt_interface"]["macro_steps"] == 4
+        assert saved_cfg["mt_interface"]["substep_live_los"] is True
         assert (tmp_path / "actor_latest.pt").is_file()
         assert (tmp_path / "actor_best.pt").is_file()
+        assert (tmp_path / "actor_highest_elo.pt").is_file()
     finally:
         eval_envs.close()
         envs.close()
@@ -315,17 +327,18 @@ def test_mt_artillery_zero_sum_reward_and_fsp_milestone_warmstart(tmp_path):
         art_rf = env.task.reward_functions[-1]
         assert art_rf.__class__.__name__ == "ArtilleryCombatReward"
 
-        # 模拟 A0100 对 B0100 造成 25 点机炮伤害（hp_weight=2.0）并最终机炮击落：奖励必须严格零和且补齐 +200 机炮击杀分
+        # 模拟 A0100 对 B0100 造成 25 点机炮伤害（hp_weight=5.0）并最终机炮击落：奖励必须严格零和且补齐 +200 机炮击杀分
+        assert art_rf.hp_weight == pytest.approx(5.0)
         env.agents["B0100"].bloods = 75.0
         r_a = art_rf.get_reward(env.task, env, "A0100")
         r_b = art_rf.get_reward(env.task, env, "B0100")
-        assert r_a == pytest.approx(50.0)
-        assert r_b == pytest.approx(-50.0)
+        assert r_a == pytest.approx(125.0)
+        assert r_b == pytest.approx(-125.0)
 
         env.agents["B0100"].bloods = 0.0
         env.agents["B0100"].shotdown()
         r_a_kill = art_rf.get_reward(env.task, env, "A0100")
-        assert r_a + r_a_kill == pytest.approx(400.0)
+        assert r_a + r_a_kill == pytest.approx(700.0)
 
         # 验证 v3_gun 角态势函数严格反对称，且正对瞄准（AO=2°, TA=179.8°）严格高于 -90° 侧闪（AO=90°, TA=155°）
         posture_rf = next(rf for rf in env.task.reward_functions if rf.__class__.__name__ == "PostureReward")

@@ -555,6 +555,8 @@ class MTSingleCombatTask(HierarchicalSingleCombatTask):
             self.mt_targets[agent_id].latch(
                 np.asarray(action).reshape(-1)[:3], env.agents[agent_id], env=env, agent_id=agent_id
             )
+        else:
+            self.mt_targets[agent_id].refresh_live_los(env.agents[agent_id], env=env, agent_id=agent_id)
         delta = self.mt_targets[agent_id].normalized_error(env.agents[agent_id])
         return self._run_mt_lowlevel_policy(env, agent_id, delta)
 

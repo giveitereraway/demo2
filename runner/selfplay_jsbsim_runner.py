@@ -18,6 +18,7 @@ class SelfplayJSBSimRunner(JSBSimRunner):
     def __init__(self, config):
         self.no_improvement_evals = 0
         self.convergence_recorded = False
+        self.best_elo = -np.inf
         super().__init__(config)
 
     def load(self):
@@ -416,6 +417,10 @@ class SelfplayJSBSimRunner(JSBSimRunner):
         return float(eval_infos['eval_average_episode_rewards'])
 
     def update_eval_checkpoint(self, eval_reward, episode):
+        if np.isfinite(getattr(self, "latest_elo", -np.inf)) and self.latest_elo > getattr(self, "best_elo", -np.inf):
+            self.best_elo = float(self.latest_elo)
+            self.save_checkpoint("highest_elo")
+            logging.info("保存最高 ELO checkpoint：训练轮次 %d，ELO %.2f", episode + 1, self.best_elo)
         improved = super().update_eval_checkpoint(eval_reward, episode)
         if self.convergence_recorded:
             return

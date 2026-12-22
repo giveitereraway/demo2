@@ -19,6 +19,7 @@ MT_SCENARIOS = frozenset({MT_UNARMED_SCENARIO, MT_SHOOT_SCENARIO})
 
 DEFAULT_MT_MACRO_STEPS = 4
 DEFAULT_MT_HEADING_FRAME = "los"
+DEFAULT_MT_SUBSTEP_LIVE_LOS = True
 DEFAULT_MT_SMDP_GAMMA = 0.99
 DEFAULT_MT_ALTITUDE_LEVELS_M = (-800.0, -400.0, -150.0, 0.0, 150.0, 400.0, 800.0)
 DEFAULT_MT_HEADING_LEVELS_DEG = (
@@ -59,6 +60,17 @@ def parse_mt_spec(config) -> dict:
     if heading_frame not in {"los", "ego"}:
         raise ValueError(f"mt_heading_frame 仅支持 'los' 或 'ego'，当前={heading_frame}")
 
+    raw_live_los = getattr(
+        config,
+        "mt_substep_live_los",
+        DEFAULT_MT_SUBSTEP_LIVE_LOS if heading_frame == "los" else False,
+    )
+    if isinstance(raw_live_los, str):
+        substep_live_los = raw_live_los.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        substep_live_los = bool(raw_live_los)
+    substep_live_los = bool(substep_live_los and heading_frame == "los")
+
     smdp_gamma = float(getattr(config, "mt_smdp_gamma", DEFAULT_MT_SMDP_GAMMA))
     if not np.isfinite(smdp_gamma) or not (0.0 < smdp_gamma <= 1.0):
         raise ValueError(f"mt_smdp_gamma 必须位于 (0, 1] 区间，当前={smdp_gamma}")
@@ -87,6 +99,7 @@ def parse_mt_spec(config) -> dict:
         "version": MT_VERSION if heading_frame == "los" else "mt_v1",
         "macro_steps": macro_steps,
         "heading_frame": heading_frame,
+        "substep_live_los": substep_live_los,
         "smdp_gamma": smdp_gamma,
         "altitude_levels_m": [float(x) for x in alt_levels],
         "heading_levels_deg": [float(x) for x in hdg_levels],
@@ -168,8 +181,10 @@ class MTGuidanceTargetState:
 
     def __init__(self, spec: dict, sim):
         self.macro_steps = int(spec["macro_steps"])
-        # 旧版 mt_v1 model_config.json 未记录 heading_frame 时默认回退 'ego'，保证历史权重 100% 兼容
+        # 旧版 mt_v1 / mt_v2 model_config.json 未记录字段时默认回退 'ego' 与 False，保证历史权重 100% 兼容
         self.heading_frame = str(spec.get("heading_frame", "ego")).strip().lower()
+        self.substep_live_los = bool(spec.get("substep_live_los", False)) and self.heading_frame == "los"
+        self.latched_dpsi_deg: float | None = None
         self.alt_levels = np.asarray(spec["altitude_levels_m"], dtype=np.float64)
         self.hdg_levels = np.asarray(spec["heading_levels_deg"], dtype=np.float64)
         self.spd_levels = np.asarray(spec["speed_levels_mps"], dtype=np.float64)
@@ -204,8 +219,15 @@ class MTGuidanceTargetState:
         residual = self.normalized_error(sim)
         return np.clip(np.concatenate((base, residual), axis=0), -10.0, 10.0)
 
+    def refresh_live_los(self, sim, env=None, agent_id: str | None = None) -> None:
+        """在宏步内部子步 (5Hz) 基于最新退化雷达航迹实时刷新 ψ_LOS(t+k) + Δψ*，消除近距高速交汇的 0.6s 惯性视线滞后。"""
+        if not self.substep_live_los or self.latched_dpsi_deg is None:
+            return
+        base_psi = measured_los_heading_deg(sim, env=env, agent_id=agent_id)
+        self.psi_ref = float((base_psi + self.latched_dpsi_deg) % 360.0)
+
     def latch(self, action_indices, sim, env=None, agent_id: str | None = None) -> np.ndarray:
-        """在宏步起点解码三维离散制导指令（mt_v2 航向锚定退化雷达视线角 ψ_LOS + Δψ*），更新并锁存惯性系参考目标。"""
+        """在宏步起点解码三维离散制导指令（mt_v2 航向锚定退化雷达视线角 ψ_LOS + Δψ*），更新并锁存参考目标。"""
         idx = np.asarray(action_indices, dtype=np.int64).reshape(-1)
         if idx.size < 3:
             raise ValueError(f"MT 高层制导动作至少包含 3 个离散索引，当前={idx.shape}")
@@ -214,11 +236,14 @@ class MTGuidanceTargetState:
             c.attitude_psi_deg,
             c.velocities_u_mps,
         ])
+        dpsi_cmd = float(self.hdg_levels[idx[1]])
         if self.heading_frame == "los":
             base_psi = measured_los_heading_deg(sim, env=env, agent_id=agent_id)
+            self.latched_dpsi_deg = dpsi_cmd
         else:
             base_psi = float(psi_cur)
+            self.latched_dpsi_deg = None
         self.h_ref = float(np.clip(float(h_cur) + self.alt_levels[idx[0]], self.alt_low, self.alt_high))
-        self.psi_ref = float((base_psi + self.hdg_levels[idx[1]]) % 360.0)
+        self.psi_ref = float((base_psi + dpsi_cmd) % 360.0)
         self.u_ref = float(np.clip(float(u_cur) + self.spd_levels[idx[2]], self.spd_low, self.spd_high))
         return self.normalized_error(sim)

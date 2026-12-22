@@ -574,6 +574,8 @@ class ActorController(TacticalMissileAwareMixin):
                 self.mt_state.latch(raw_action[:3], sim, env=env, agent_id=agent_id)
                 if self.is_shoot:
                     self._mt_shoot_cmd = int(raw_action[-1])
+            else:
+                self.mt_state.refresh_live_los(sim, env=env, agent_id=agent_id)
             self._mt_substep += 1
 
             delta = self.mt_state.normalized_error(sim)
