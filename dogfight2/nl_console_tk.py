@@ -62,6 +62,9 @@ class NLConsoleApp:
         self.root.geometry("680x620")
         self.root.minsize(560, 480)
         self.root.configure(bg="#0E1A2B")
+        self.root.columnconfigure(0, weight=1)
+        # 调整窗口高度时只伸缩日志行，为快捷按钮和输入栏留出空间。
+        self.root.rowconfigure(2, weight=1)
 
         font_title = ("Microsoft YaHei UI", 11, "bold")
         font_body = ("Microsoft YaHei UI", 9)
@@ -69,7 +72,7 @@ class NLConsoleApp:
 
         # 1. 顶栏状态与控制按钮
         top = tk.Frame(self.root, bg="#14263D", padx=10, pady=8)
-        top.pack(fill=tk.X)
+        top.grid(row=0, column=0, sticky="ew")
 
         self.mode_badge = tk.Label(
             top, text="连接仿真中...", font=font_title, bg="#4A5568", fg="#FFFFFF", padx=10, pady=4
@@ -96,7 +99,7 @@ class NLConsoleApp:
 
         # 2. 实时遥测与任务队列双栏
         mid = tk.Frame(self.root, bg="#0E1A2B", padx=10, pady=8)
-        mid.pack(fill=tk.X)
+        mid.grid(row=1, column=0, sticky="ew")
 
         left_box = tk.LabelFrame(mid, text="双机实时态势", font=font_body, bg="#132338", fg="#8ECAE6", padx=8, pady=6)
         left_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
@@ -118,7 +121,7 @@ class NLConsoleApp:
         log_box = tk.LabelFrame(
             self.root, text="指令解析回执与仿真播报", font=font_body, bg="#132338", fg="#8ECAE6", padx=8, pady=6
         )
-        log_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
+        log_box.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
         self.log = scrolledtext.ScrolledText(
             log_box, state=tk.DISABLED, wrap=tk.WORD, font=font_body,
             bg="#0A1421", fg="#E6F1FA", insertbackground="#FFFFFF", relief=tk.FLAT,
@@ -133,7 +136,7 @@ class NLConsoleApp:
 
         # 4. 快捷指令按钮栏
         quick_frame = tk.Frame(self.root, bg="#0E1A2B", padx=10, pady=2)
-        quick_frame.pack(fill=tk.X)
+        quick_frame.grid(row=3, column=0, sticky="ew")
         tk.Label(quick_frame, text="快捷：", font=font_body, bg="#0E1A2B", fg="#94A3B8").pack(side=tk.LEFT)
         for label, cmd_text in QUICK_COMMANDS:
             tk.Button(
@@ -145,7 +148,13 @@ class NLConsoleApp:
 
         # 5. 中文指令输入栏
         bottom = tk.Frame(self.root, bg="#14263D", padx=10, pady=10)
-        bottom.pack(fill=tk.X)
+        bottom.grid(row=4, column=0, sticky="ew")
+        tk.Button(
+            bottom, text="发送指令", font=font_title, bg="#1971C2", fg="#FFFFFF",
+            activebackground="#1864AB", activeforeground="#FFFFFF", relief=tk.FLAT, padx=14, pady=4,
+            command=self._on_enter,
+        ).pack(side=tk.RIGHT)
+
         self.entry = tk.Entry(
             bottom, font=("Microsoft YaHei UI", 10), bg="#0A1421", fg="#FFFFFF",
             insertbackground="#FFFFFF", relief=tk.FLAT,
@@ -155,12 +164,6 @@ class NLConsoleApp:
         self.entry.bind("<Up>", self._history_prev)
         self.entry.bind("<Down>", self._history_next)
         self.entry.focus_set()
-
-        tk.Button(
-            bottom, text="发送指令", font=font_title, bg="#1971C2", fg="#FFFFFF",
-            activebackground="#1864AB", activeforeground="#FFFFFF", relief=tk.FLAT, padx=14, pady=4,
-            command=self._on_enter,
-        ).pack(side=tk.RIGHT)
 
         self._append_log("系统就绪：无指令时由 RL 模型自主决策，输入中文自然语言即可实时干预。", "sys")
 

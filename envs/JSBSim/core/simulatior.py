@@ -258,6 +258,14 @@ class AircraftSimulator(BaseSimulator):
         # v_down -> v_up
         self._velocity[2] = -self._velocity[2]
 
+    def log(self, *, include_throttle=False):
+        message = super().log()
+        if include_throttle:
+            throttle = self.get_property_value(Catalog.fcs_throttle_cmd_norm)
+            if np.isfinite(throttle):
+                message += f",Throttle={throttle:.6f}"
+        return message
+
     def get_sim_time(self):
         """ Gets the simulation time from JSBSim, a float. """
         return self.jsbsim_exec.get_sim_time()

@@ -34,11 +34,16 @@ LABEL_COLORS = {
 
 
 @dataclass(frozen=True)
-class AircraftTrack:
+class ReplayTrack:
     object_id: str
     color: str
     times: np.ndarray
     poses: list[Pose]
+    throttle_samples: list[tuple[float, float]]
+    is_missile: bool
+    removed_at: float | None
+    is_explosion: bool = False
+    explosion_radius: float | None = None
 
     def pose_at(self, timestamp: float) -> Pose:
         upper = bisect_right(self.times, timestamp)
@@ -51,20 +56,23 @@ class AircraftTrack:
         return self.poses[lower].interpolate(self.poses[upper], fraction)
 
 
-def load_tracks(path: Path) -> list[AircraftTrack]:
-    """读取本项目 ACMI 2.1 导出的绝对经纬度、高度和三个姿态角。"""
-    return _load_recordings(path, allow_restarts=False)[0]
+def load_tracks(path: Path) -> list[ReplayTrack]:
+    """读取供 Network mode 机位使用的飞机轨迹。"""
+    return _load_recordings(path, allow_restarts=False, include_scene_objects=False)[0]
 
 
-def load_recordings(path: Path) -> list[list[AircraftTrack]]:
-    """读取单局文件，或将项目旧日志中从零重新计时的多局分开。"""
-    return _load_recordings(path, allow_restarts=True)
+def load_recordings(path: Path) -> list[list[ReplayTrack]]:
+    """读取飞机、导弹和爆炸事件，并按从零重新计时的位置分局。"""
+    return _load_recordings(path, allow_restarts=True, include_scene_objects=True)
 
 
-def _load_recordings(path: Path, *, allow_restarts: bool) -> list[list[AircraftTrack]]:
+def _load_recordings(path: Path, *, allow_restarts: bool, include_scene_objects: bool) -> list[list[ReplayTrack]]:
     recordings = []
     samples = {}
     colors = {}
+    throttles = {}
+    missiles = {}
+    explosions = {}
     timestamp = None
     with path.open(encoding="utf-8-sig") as source:
         if (source.readline().strip() != "FileType=text/acmi/tacview"
@@ -76,23 +84,58 @@ def _load_recordings(path: Path, *, allow_restarts: bool) -> list[list[AircraftT
                 if line.startswith("#"):
                     next_time = float(line[1:])
                     if allow_restarts and next_time == 0.0 and timestamp and timestamp > 0.0:
-                        recordings.append(_build_tracks(samples, colors))
-                        samples, colors = {}, {}
+                        recordings.append(_build_tracks(samples, colors, throttles, missiles, explosions))
+                        samples, colors, throttles, missiles = {}, {}, {}, {}
+                        explosions = {}
                         timestamp = None
                     if not math.isfinite(next_time) or next_time < (timestamp or 0.0):
                         raise ValueError("时间戳必须是非负有限值，且按时间顺序排列")
                     timestamp = next_time
                     continue
                 object_id, _, fields = line.partition(",")
-                if object_id == "0" or object_id.startswith("-") or timestamp is None:
+                if object_id == "0" or timestamp is None:
+                    continue
+                if object_id.startswith("-"):
+                    removed_id = object_id[1:]
+                    if removed_id in missiles and missiles[removed_id] is None:
+                        missiles[removed_id] = timestamp
                     continue
                 properties = dict(field.split("=", 1) for field in fields.split(",") if "=" in field)
+                object_types = properties.get("Type", "").casefold().split("+")
+                if "explosion" in object_types:
+                    if object_id not in explosions:
+                        # 首次标记为爆炸的记录才是特效起点。
+                        samples.pop(object_id, None)
+                        explosions[object_id] = None
+                elif "misc" in object_types:
+                    continue
+                if "missile" in object_types or properties.get("Name", "").upper().startswith("AIM-"):
+                    missiles.setdefault(object_id, None)
+                is_explosion = object_id in explosions
+                if not include_scene_objects and (object_id in missiles or is_explosion):
+                    samples.pop(object_id, None)
+                    continue
+                if missiles.get(object_id) is not None or (is_explosion and object_id in samples):
+                    continue
+                if is_explosion and "Radius" in properties:
+                    try:
+                        radius = float(properties["Radius"])
+                    except ValueError:
+                        radius = math.nan
+                    if math.isfinite(radius) and radius > 0:
+                        explosions[object_id] = radius
+                if "Throttle" in properties:
+                    try:
+                        throttle = float(properties["Throttle"])
+                    except ValueError:
+                        throttle = math.nan
+                    if math.isfinite(throttle):
+                        throttles.setdefault(object_id, {})[timestamp] = throttle
                 if "T" not in properties:
                     continue
-                # 项目导出的武器轨迹和爆炸记录没有可用的飞机机位。
-                if properties.get("Name", "").upper().startswith("AIM-") or "Misc" in properties.get("Type", ""):
-                    continue
                 coordinates = tuple(float(value) for value in properties["T"].split("|"))
+                if is_explosion and len(coordinates) == 3:
+                    coordinates += (0.0, 0.0, 0.0)
                 if len(coordinates) != 6 or not all(map(math.isfinite, coordinates)):
                     raise ValueError(f"对象 {object_id} 的 T 字段需要 6 个有限数值")
                 lon, lat = coordinates[:2]
@@ -105,16 +148,17 @@ def _load_recordings(path: Path, *, allow_restarts: bool) -> list[list[AircraftT
             except ValueError as error:
                 raise ValueError(f"ACMI 第 {line_number} 行：{error}") from error
 
-    recordings.append(_build_tracks(samples, colors))
+    recordings.append(_build_tracks(samples, colors, throttles, missiles, explosions))
     return recordings
 
 
-def _build_tracks(samples, colors) -> list[AircraftTrack]:
-    if not 1 <= len(samples) <= 2:
-        raise ValueError(f"读到 {len(samples)} 条飞机轨迹。首版支持 1 条或 2 条飞机轨迹")
+def _build_tracks(samples, colors, throttles, missiles, explosions) -> list[ReplayTrack]:
+    aircraft = [track for object_id, track in samples.items() if object_id not in missiles and object_id not in explosions]
+    if not 1 <= len(aircraft) <= 2:
+        raise ValueError(f"读到 {len(aircraft)} 条飞机轨迹。首版支持 1 条或 2 条飞机轨迹")
 
-    # 所有飞机用同一地理原点，才能保留两架飞机的间距和相对方向。
-    reference_track = min(samples.values(), key=lambda track: next(iter(track)))
+    # 飞机、导弹和爆炸事件共用飞机的地理原点和时间零点。
+    reference_track = min(aircraft, key=lambda track: next(iter(track)))
     start_time = next(iter(reference_track))
     ref_lon, ref_lat = reference_track[start_time][:2]
     tracks = []
@@ -131,11 +175,17 @@ def _build_tracks(samples, colors) -> list[AircraftTrack]:
             Pose(position, rotation, velocity)
             for position, rotation, velocity in zip(positions, rotations, velocities)
         ]
-        tracks.append(AircraftTrack(object_id, colors.get(object_id, ""), times, poses))
+        throttle_samples = [(time - start_time, throttle) for time, throttle in throttles.get(object_id, {}).items()]
+        removed_at = missiles.get(object_id)
+        tracks.append(ReplayTrack(
+            object_id, colors.get(object_id, ""), times, poses, throttle_samples,
+            is_missile=object_id in missiles, removed_at=None if removed_at is None else removed_at - start_time,
+            is_explosion=object_id in explosions, explosion_radius=explosions.get(object_id),
+        ))
     return tracks
 
 
-def assign_planes(tracks: list[AircraftTrack], available: list[str]) -> list[str]:
+def assign_planes(tracks: list[ReplayTrack], available: list[str]) -> list[str]:
     if len(available) < len(tracks):
         raise ValueError(f"需要 {len(tracks)} 个机位，Network mode 当前只有 {len(available)} 个")
     preferred = ["ennemy_1" if track.color.casefold() == "blue" else "ally_2" for track in tracks]
@@ -146,7 +196,7 @@ def assign_planes(tracks: list[AircraftTrack], available: list[str]) -> list[str
     return assigned
 
 
-def replay(client: DogfightClient, tracks: list[AircraftTrack], speed: float) -> None:
+def replay(client: DogfightClient, tracks: list[ReplayTrack], speed: float) -> None:
     duration = max(track.times[-1] for track in tracks)
     wall_duration = float(duration) / speed
     if not math.isfinite(wall_duration):

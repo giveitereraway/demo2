@@ -43,6 +43,7 @@ from envs.JSBSim.utils.utils import in_range_deg
 
 
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "experiments" / "results" / "chapter_5" / "closedloop_eval"
+DEFAULT_SHOWCASE_OUTPUT_DIR = REPO_ROOT / "experiments" / "results" / "chapter_5" / "closedloop_showcase"
 DEFAULT_KEEP_CANDIDATE = (
     REPO_ROOT
     / "scripts/results/SingleCombat/1v1/NoWeapon/HierarchySelfplay"
@@ -98,6 +99,38 @@ VARIANTS: tuple[AblationVariant, ...] = (
     AblationVariant("no_warm", "无隐状态保活", False, True),
     AblationVariant("no_guardrail", "无航电安全护栏", True, False),
 )
+
+
+def build_showcase_scenario() -> ClosedLoopScenario:
+    """构造单条四阶段分时干预主展示轨迹（平飞领机 A + 右转平飞自动交还 + 爬升左转主动交还，无交叉无越界）。"""
+    return ClosedLoopScenario(
+        scenario_id="S1_four_stage_showcase",
+        title="自然语言干预与 RL 自主协同闭环三维飞行轨迹",
+        short_title="S1 四阶段主展示",
+        opponent_mode="pid_level",
+        initial_mode="follow",
+        duration_sec=58.0,
+        instructions=(
+            ScheduledInstruction(
+                6.0,
+                "向右转四十度稳住八秒",
+                "右转40度保持8秒",
+                label="干预1: 右转平飞保持",
+            ),
+            ScheduledInstruction(
+                26.0,
+                "把海拔拉到六千八百米，同时向左转三十五度，到达后保持二十秒",
+                "爬升到6800米，同时左转35度保持20秒",
+                label="干预2: 爬升左转保持",
+            ),
+            ScheduledInstruction(
+                44.0,
+                "恢复自主",
+                is_handover=True,
+                label="主动恢复自主",
+            ),
+        ),
+    )
 
 
 def build_scenarios(combat_opponent_mode: str = "baseline") -> list[ClosedLoopScenario]:
@@ -1103,6 +1136,343 @@ def plot_figures(
     plt.close(fig)
 
 
+def write_showcase_markdown_summary(
+    output_dir: Path,
+    scenario: ClosedLoopScenario,
+    result: dict[str, Any],
+    *,
+    actor_path: Path,
+    use_llm: bool,
+) -> None:
+    m = result["metrics"]
+    steps = result.get("step_evaluations", ())
+    injs = result.get("injections", ())
+    reject_part = (
+        f"非法指令零破坏拦截=`{m['invalid_zero_disruption']}/{m['invalid_total']}`，"
+        if m.get("invalid_total", 0) > 0
+        else ""
+    )
+    lines = [
+        "# 第五章主展示轨迹：自然语言干预与 RL 自主闭环汇总",
+        "",
+        f"- **展示剧本**：`{scenario.title}`（领机 A：`{scenario.opponent_mode}`，时长 `{scenario.duration_sec:.0f} s`）",
+        f"- **本机自主 RL 权重**：`{actor_path.name}`",
+        f"- **解析模式**：`{'规则–LLM 协同解析' if use_llm else '本地规则解析（离线复现）'}`",
+        f"- **闭环状态**：存活=`{'是' if m['survived'] else '否'}`，合法指令受理=`{m['valid_accepted']}/{m['valid_total']}`，"
+        f"{reject_part}"
+        f"步骤达标(自动/有效/总数)=`{m['steps_auto_completed']}/{m['steps_effective_pass']}/{m['steps_total']}`，"
+        f"交还峰值 Δnz=`{m['handover_peak_dnz_g']:.3f} g`",
+        f"- **生成时间**：`{datetime.now().isoformat(timespec='seconds')}`",
+        "",
+        "## 一、人工干预逐步骤达标评估",
+        "",
+        "| 步骤 | 执行时段 (s) | 到达耗时 (s) | 目标规格 | 稳态/终态实测与误差 | 护栏介入 | 达标判定 |",
+        "|---|---:|---:|---|---|---:|---|",
+    ]
+    for st in steps:
+        arr = f"{st['arrival_sec']:.1f}" if st["arrival_sec"] is not None else "—"
+        guard_str = f"{st['guardrail_steps']}步" if st["guardrail_steps"] else "0"
+        lines.append(
+            f"| 步{st['step_index']}：{st['description']} | {st['start_sec']:.1f}–{st['end_sec']:.1f} | {arr} | "
+            f"{st['target_summary']} | {st['steady_summary']} | {guard_str} | **{st['status']}** |"
+        )
+
+    lines += [
+        "",
+        "## 二、自然语言指令注入与解析记录",
+        "",
+        "| 注入时刻 (s) | 标签 | 原始中文指令 | 受理 | 耗时 (ms) | 解析/拦截说明 |",
+        "|---:|---|---|---:|---:|---|",
+    ]
+    for inj in injs:
+        ok = "受理" if inj["accepted"] else "拦截"
+        note = inj["error"] if not inj["accepted"] else (inj.get("event") or f"op={inj.get('parsed_op')}")
+        lines.append(
+            f"| {inj['time_sec']:.1f} | {inj['label']} | `{inj['instruction']}` | {ok} | {inj['parse_ms']:.1f} | {note} |"
+        )
+    (output_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def plot_showcase_figures(
+    output_dir: Path,
+    scenario: ClosedLoopScenario,
+    result: dict[str, Any],
+) -> None:
+    """为单条主展示轨迹生成清晰直观的 fig1（单幅大画幅 3D 轨迹）与 fig2（无毛刺三轴跟踪曲线）。"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import MaxNLocator
+    from mpl_toolkits.mplot3d import proj3d
+
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    plt.rcParams["pdf.fonttype"] = 42
+
+    fig_dir = output_dir / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = output_dir / "runs" / scenario.scenario_id / "full"
+    rows = _load_csv_rows(run_dir / "telemetry.csv")
+
+    t = np.array([float(r["time_sec"]) for r in rows])
+    own_e = np.array([float(r["own_east_m"]) / 1000.0 for r in rows])
+    own_n = np.array([float(r["own_north_m"]) / 1000.0 for r in rows])
+    own_z = np.array([float(r["own_alt_m"]) / 1000.0 for r in rows])
+    opp_e = np.array([float(r["opp_east_m"]) / 1000.0 for r in rows])
+    opp_n = np.array([float(r["opp_north_m"]) / 1000.0 for r in rows])
+    opp_z = np.array([float(r["opp_alt_m"]) / 1000.0 for r in rows])
+    sources = [r["source"] for r in rows]
+    guards = [int(r["guardrail"]) for r in rows]
+    manual_mask = np.array([s == "manual" for s in sources])
+
+    # -------------------------------------------------------------------------
+    # 新图 1：单幅大画幅三维空间轨迹（无底面投影，保留领机 A 参考线与清晰阶段标注）
+    # -------------------------------------------------------------------------
+    fig = plt.figure(figsize=(10.2, 6.8), dpi=FIGURE_DPI)
+    ax = fig.add_subplot(1, 1, 1, projection="3d")
+
+    z_min = float(min(own_z.min(), opp_z.min()))
+    z_max = float(max(own_z.max(), opp_z.max()))
+    z_span = max(0.5, z_max - z_min)
+    z_floor = z_min - 0.10 * z_span
+    z_ceil = z_max + 0.14 * z_span
+
+    segs = _phase_segments(sources, guards)
+    # 三维主轨迹：领机 A 笔直基线 + 本机分段着色（不画底面投影，保持立体层次极简清晰）
+    ax.plot(opp_e, opp_n, opp_z, "--", color="#666666", lw=1.6, alpha=0.88, zorder=3)
+    for s_idx, e_idx, col in segs:
+        ax.plot(own_e[s_idx:e_idx + 1], own_n[s_idx:e_idx + 1], own_z[s_idx:e_idx + 1],
+                color=col, lw=2.6, zorder=4)
+
+    # 起点标记
+    ax.scatter([own_e[0]], [own_n[0]], [own_z[0]], s=46, color=COLOR_NOWARM,
+               edgecolors="#FFFFFF", linewidths=0.9, depthshade=False, zorder=6)
+
+    # 收集标注节点：起点 + 所有注入点 + 自动完成交还点
+    ann_items: list[tuple[float, float, float, str, bool, tuple[float, float]]] = [
+        (float(own_e[0]), float(own_n[0]), float(own_z[0]), "0s RL 自主起步", False, (-14, -8)),
+    ]
+    handover_times = list(result.get("handover_times", ()))
+    inj_list = list(result.get("injections", ()))
+    inj_times = {round(float(inj["time_sec"]), 1) for inj in inj_list}
+    auto_handovers = [ht for ht in handover_times if all(abs(ht - it) > 1.0 for it in inj_times)]
+
+    inj_offsets = [
+        (-16, 18),   # 干预 1: 右转平飞保持
+        (18, 6),     # 干预 2: 爬升左转保持
+        (18, 12),    # 主动恢复自主
+    ]
+    for idx_i, inj in enumerate(inj_list):
+        idx = int(np.argmin(np.abs(t - float(inj["time_sec"]))))
+        is_rej = bool(inj["expect_reject"])
+        marker = "x" if is_rej else "o"
+        mcol = "#222222" if is_rej else COLOR_GREEN
+        kw: dict[str, Any] = {
+            "s": 54 if is_rej else 44,
+            "color": mcol,
+            "marker": marker,
+            "depthshade": False,
+            "linewidths": 1.6 if is_rej else 0.8,
+            "zorder": 7,
+        }
+        if not is_rej:
+            kw["edgecolors"] = "#FFFFFF"
+        ax.scatter([own_e[idx]], [own_n[idx]], [own_z[idx]], **kw)
+        off = inj_offsets[idx_i] if idx_i < len(inj_offsets) else (14, 12)
+        ann_items.append((
+            float(own_e[idx]), float(own_n[idx]), float(own_z[idx]),
+            f"{inj['time_sec']:.0f}s {inj['label']}", is_rej, off,
+        ))
+
+    for ht in auto_handovers:
+        idx = int(np.argmin(np.abs(t - float(ht))))
+        ax.scatter(
+            [own_e[idx]], [own_n[idx]], [own_z[idx]],
+            s=48, color=COLOR_NOWARM, marker="D", edgecolors="#FFFFFF",
+            linewidths=0.8, depthshade=False, zorder=7,
+        )
+        ann_items.append((
+            float(own_e[idx]), float(own_n[idx]), float(own_z[idx]),
+            f"{ht:.1f}s 自动完成交还 RL", False, (-4, -20),
+        ))
+
+    ax.set_zlim(z_floor, z_ceil)
+    ax.view_init(elev=22, azim=-56)
+    ax.set_box_aspect((1.15, 1.55, 0.85))
+    for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+        axis.pane.fill = False
+        axis.pane.set_edgecolor("#D9DEE5")
+        axis._axinfo["grid"]["color"] = (0.76, 0.80, 0.86, 0.45)
+        axis._axinfo["grid"]["linestyle"] = ":"
+        axis._axinfo["grid"]["linewidth"] = 0.65
+    ax.zaxis.pane.fill = True
+    ax.zaxis.pane.set_facecolor((0.975, 0.982, 0.992, 0.85))
+    ax.xaxis.set_major_locator(MaxNLocator(6))
+    ax.yaxis.set_major_locator(MaxNLocator(6))
+    ax.zaxis.set_major_locator(MaxNLocator(5))
+    ax.tick_params(axis="both", which="major", labelsize=8.8, pad=3)
+    ax.tick_params(axis="z", which="major", labelsize=8.8, pad=4)
+
+    ax.set_title(scenario.title, fontsize=12.0, pad=6)
+    ax.set_xlabel("东向位置 (km)", fontsize=9.8, labelpad=8)
+    ax.set_ylabel("北向位置 (km)", fontsize=9.8, labelpad=9)
+    ax.set_zlabel("高度 (km)", fontsize=9.8, labelpad=7)
+
+    proj_matrix = ax.get_proj()
+    for x, y, z, tag, is_rej, (dx, dy) in ann_items:
+        x2, y2, _ = proj3d.proj_transform(x, y, z, proj_matrix)
+        ax.annotate(
+            tag,
+            xy=(x2, y2),
+            xytext=(dx, dy),
+            textcoords="offset points",
+            fontsize=8.3,
+            color="#222222" if is_rej else "#1F2933",
+            ha="right" if dx < 0 else "left",
+            va="top" if dy < 0 else "bottom",
+            arrowprops={"arrowstyle": "-", "color": "#7A869A", "lw": 0.75, "alpha": 0.8},
+            bbox={"boxstyle": "round,pad=0.22", "facecolor": "#FFFFFF", "edgecolor": "#E2E8F0", "alpha": 0.86},
+            zorder=9,
+        )
+
+    has_reject = any(bool(inj.get("expect_reject")) for inj in inj_list)
+    legend_handles = [
+        Line2D([0], [0], color=COLOR_NOWARM, lw=2.5, label="本机 RL 自主"),
+        Line2D([0], [0], color=COLOR_FULL, lw=2.5, label="本机自然语言干预"),
+        Line2D([0], [0], color="#666666", lw=1.6, ls="--", label="领机 A（平飞参考）"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=COLOR_GREEN, markersize=7.0, label="合法指令注入"),
+        Line2D([0], [0], marker="D", color="w", markerfacecolor=COLOR_NOWARM, markersize=6.5, label="自动完成交还"),
+    ]
+    if any(guards):
+        legend_handles.insert(2, Line2D([0], [0], color=COLOR_NOGUARD, lw=2.5, label="航电护栏介入"))
+    if has_reject:
+        legend_handles.append(
+            Line2D([0], [0], marker="x", color="#222222", linestyle="None", markersize=7.0, markeredgewidth=1.6, label="非法指令拦截")
+        )
+    legend_ncol = len(legend_handles) if len(legend_handles) <= 5 else 3
+    fig.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.98),
+        ncol=legend_ncol,
+        frameon=False,
+        fontsize=8.9,
+        columnspacing=1.25,
+        handlelength=1.9,
+    )
+    fig.subplots_adjust(left=0.02, right=0.98, bottom=0.04, top=0.88 if legend_ncol == len(legend_handles) else 0.855)
+    _save_figure(fig, fig_dir, "fig1_closedloop_trajectories")
+    plt.close(fig)
+
+    # -------------------------------------------------------------------------
+    # 新图 2 & 新增 fig1_2：三轴跟踪与交还曲线
+    # - fig2_tracking_and_handover：仅在自然语言干预期绘制红色目标虚线（清爽展示人工跟踪）
+    # - fig1_2：同步绘制 RL 自主控制区间的半透明红色目标虚线（完整展示全流程指令/目标值）
+    # -------------------------------------------------------------------------
+    specs = [
+        ("own_alt_m", "tgt_alt_m", "高度 (m)", False),
+        ("own_hdg_deg", "tgt_hdg_deg", "航向 (°)", True),
+        ("own_spd_mps", "tgt_spd_mps", "前向速度 (m/s)", False),
+    ]
+    steps = result.get("step_evaluations", ())
+    reject_injs = [inj for inj in result.get("injections", ()) if inj.get("expect_reject")]
+
+    def _render_tracking_figure(stem: str, *, include_rl_targets: bool) -> None:
+        fig, axes = plt.subplots(3, 1, figsize=(10.2, 7.6), sharex=True, dpi=FIGURE_DPI)
+        for ax_idx, (ax, (act_col, tgt_col, ylabel, wrap_deg)) in enumerate(zip(axes, specs)):
+            act = np.array([float(r[act_col]) for r in rows])
+            tgt = np.array([float(r[tgt_col]) for r in rows])
+            if wrap_deg:
+                act = ((act + 180.0) % 360.0) - 180.0
+                tgt = ((tgt + 180.0) % 360.0) - 180.0
+            tgt_manual = np.where(manual_mask, tgt, np.nan)
+
+            ax.plot(t, act, color=COLOR_NOWARM, lw=2.1, label="本机实测", zorder=3)
+            ax.plot(t, tgt_manual, "--", color=COLOR_FULL, lw=1.7, label="自然语言指令目标", zorder=4)
+            if include_rl_targets:
+                tgt_auto = np.where(~manual_mask, tgt, np.nan)
+                ax.plot(t, tgt_auto, "--", color=COLOR_FULL, lw=1.35, alpha=0.55, label="RL 自主指令目标", zorder=2.5)
+
+            ymin, ymax = ax.get_ylim()
+            span = max(1e-3, ymax - ymin)
+            top_pad = 0.28 * span if ax_idx == 0 else 0.14 * span
+            ymin, ymax = ymin - 0.08 * span, ymax + top_pad
+            ax.set_ylim(ymin, ymax)
+
+            # 区分阴影着色：自然语言干预区间
+            ax.fill_between(
+                t, ymin, ymax, where=manual_mask,
+                color=COLOR_FULL, alpha=0.09, label="自然语言干预区间", zorder=1,
+            )
+            # 在自动/主动交还点画细灰竖线
+            for ht in handover_times:
+                ax.axvline(float(ht), color="#64748B", ls=":", lw=1.05, alpha=0.88, zorder=2)
+            if ax_idx == 1:
+                for ht in handover_times:
+                    is_auto = all(abs(float(ht) - float(it)) > 1.0 for it in inj_times)
+                    ht_tag = f"{float(ht):.1f}s 自动交还" if is_auto else f"{float(ht):.0f}s 主动交还"
+                    # 自动交还放在竖线右侧，主动交还放在竖线左侧（避开交还后航向瞬态回拉）
+                    x_pos = float(ht) + 0.6 if is_auto else float(ht) - 0.6
+                    ha_align = "left" if is_auto else "right"
+                    ax.text(
+                        x_pos, 0.05, ht_tag,
+                        transform=ax.get_xaxis_transform(),
+                        ha=ha_align, va="bottom", fontsize=7.6, color="#475569",
+                        bbox={"boxstyle": "round,pad=0.18", "facecolor": "#FFFFFF", "edgecolor": "#CBD5E1", "alpha": 0.90},
+                        zorder=5,
+                    )
+            # 在顶部子图标注非法指令拦截时刻
+            if ax_idx == 0:
+                for rj in reject_injs:
+                    rt = float(rj["time_sec"])
+                    r_idx = int(np.argmin(np.abs(t - rt)))
+                    ax.axvline(rt, color="#222222", ls="-.", lw=0.95, alpha=0.75, zorder=2)
+                    ax.scatter([rt], [act[r_idx]], marker="x", s=48, color="#222222", linewidths=1.5, zorder=6)
+                    ax.annotate(
+                        f"{rt:.0f}s {rj['label']}\n(零破坏拦截)",
+                        xy=(rt, act[r_idx]),
+                        xytext=(12, 26),
+                        textcoords="offset points",
+                        fontsize=7.6,
+                        color="#222222",
+                        arrowprops={"arrowstyle": "-", "color": "#555555", "lw": 0.75},
+                        bbox={"boxstyle": "round,pad=0.22", "facecolor": "#F8FAFC", "edgecolor": "#94A3B8", "alpha": 0.94},
+                        zorder=7,
+                    )
+
+            ax.set_ylabel(ylabel, fontsize=9.5)
+            ax.grid(True, linestyle=":", alpha=0.45)
+            legend_loc = "lower right" if ax_idx == 2 else "upper right"
+            ax.legend(loc=legend_loc, fontsize=8.0 if include_rl_targets else 8.2, framealpha=0.92)
+
+        title = (
+            "四阶段分时干预全流程指令目标（含 RL 自主目标）与三轴跟踪过程"
+            if include_rl_targets
+            else "四阶段分时干预三轴跟踪、稳态达标与 RL 自主交还过程"
+        )
+        axes[0].set_title(title, fontsize=11.5)
+        y0_lo, y0_hi = axes[0].get_ylim()
+        y0_span = y0_hi - y0_lo
+        for st in steps:
+            mid_t = 0.5 * (float(st["start_sec"]) + float(st["end_sec"]))
+            note = f"干预{st['step_index']}：{st['status']}\n{st['steady_summary']}"
+            axes[0].text(
+                mid_t, y0_hi - 0.04 * y0_span, note,
+                ha="center", va="top", fontsize=7.9,
+                bbox={"boxstyle": "round,pad=0.28", "facecolor": "#FFF8F6", "edgecolor": COLOR_FULL, "alpha": 0.92},
+                zorder=6,
+            )
+        axes[-1].set_xlabel("仿真时间 (s)", fontsize=9.5)
+        axes[-1].set_xlim(0.0, float(t[-1]))
+        fig.tight_layout()
+        _save_figure(fig, fig_dir, stem)
+        plt.close(fig)
+
+    _render_tracking_figure("fig2_tracking_and_handover", include_rl_targets=False)
+    _render_tracking_figure("fig1_2", include_rl_targets=True)
+
+
 def load_saved_results(
     output_dir: Path,
     scenarios: Sequence[ClosedLoopScenario],
@@ -1123,11 +1493,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--actor-path", type=Path, help="本机自主 RL 权重路径（默认读取 .env 或仓库 KEEP 权重）")
     parser.add_argument("--lowlevel-actor-path", type=Path, help="配套第三章低层飞控权重（KEEP 可按指纹自动匹配）")
     parser.add_argument("--opponent-model", type=Path, help="C4 对抗场景可选蓝机 RL 权重；省略则使用内置规则基线")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="结果与图表输出目录")
+    parser.add_argument("--output-dir", type=Path, default=None, help="结果与图表输出目录（默认按模式分目录存放）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--llm", action="store_true", help="启用规则–LLM 协同解析")
     mode.add_argument("--local", dest="llm", action="store_false", help="仅使用本地规则离线复现（默认）")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--showcase", action="store_true", help="运行单条清晰四阶段主展示轨迹并生成独立 fig1/fig2（不覆盖原 closedloop_eval）")
     parser.add_argument("--dry-run", action="store_true", help="仅校验剧本与模型配置，不运行完整仿真")
     parser.add_argument("--replot", action="store_true", help="仅基于已有 runs/*/telemetry.csv 与 session.json 离线重绘图表")
     parser.set_defaults(llm=False)
@@ -1139,11 +1510,88 @@ def main(argv: Sequence[str] | None = None) -> int:
     torch.set_num_threads(1)
     AgentSettings.load()
 
+    if args.showcase:
+        scenario = build_showcase_scenario()
+        output_dir = (args.output_dir or DEFAULT_SHOWCASE_OUTPUT_DIR).resolve()
+        if args.replot:
+            session_path = output_dir / "runs" / scenario.scenario_id / "full" / "session.json"
+            if not session_path.is_file():
+                raise FileNotFoundError(f"--replot 缺少已保存会话文件：{session_path}")
+            result = json.loads(session_path.read_text(encoding="utf-8"))
+            plot_showcase_figures(output_dir, scenario, result)
+            print(f"[replot] 已重绘主展示轨迹 fig1/fig1_2/fig2：{output_dir / 'figures'}", flush=True)
+            return 0
+
+        actor_path = _resolve_default_actor(args.actor_path)
+        print(
+            f"[showcase] 本机权重={actor_path.name} | 剧本={scenario.scenario_id} | "
+            f"解析={'规则+LLM' if args.llm else '本地规则'} | 输出={output_dir}",
+            flush=True,
+        )
+        if args.dry_run:
+            cfg = NLSimConfig(
+                actor_path=actor_path,
+                lowlevel_actor_path=args.lowlevel_actor_path,
+                opponent_mode=scenario.opponent_mode,
+                duration_sec=1.0,
+                use_llm=False,
+            )
+            sess = NLJSBSimSession(cfg)
+            try:
+                snap = sess.step()
+                print(f"[dry-run] 主展示会话自检通过：policy_mode={snap['policy_mode']} opponent={snap['opponent_mode']}")
+            finally:
+                sess.close()
+            return 0
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        shared_llm = None
+        if args.llm:
+            settings = AgentSettings.load()
+            if not settings.has_llm_credentials:
+                raise RuntimeError("已指定 --llm，但未在 .env 中检测到 SILICONFLOW_API_KEY")
+            shared_llm = _CachingLLMClient(SiliconFlowClient(timeout=30))
+
+        run_dir = output_dir / "runs" / scenario.scenario_id / "full"
+        result = run_single_episode(
+            scenario,
+            VARIANTS[0],
+            actor_path=actor_path,
+            lowlevel_actor_path=args.lowlevel_actor_path,
+            opponent_model_path=None,
+            use_llm=args.llm,
+            seed=args.seed,
+            run_dir=run_dir,
+            llm_client=shared_llm,
+        )
+        summary_json = {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "mode": "showcase",
+            "actor_path": str(actor_path),
+            "use_llm": args.llm,
+            "seed": args.seed,
+            "scenario_id": scenario.scenario_id,
+            "metrics": result["metrics"],
+            "step_evaluations": result["step_evaluations"],
+            "injections": result["injections"],
+            "handover_times": result["handover_times"],
+        }
+        (output_dir / "summary.json").write_text(json.dumps(summary_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_showcase_markdown_summary(output_dir, scenario, result, actor_path=actor_path, use_llm=args.llm)
+        plot_showcase_figures(output_dir, scenario, result)
+        m = result["metrics"]
+        print(
+            f"[done] 主展示轨迹生成完成：end={m['end_reason']} steps={m['steps_auto_completed']}/{m['steps_effective_pass']}/{m['steps_total']} "
+            f"reject={m['invalid_zero_disruption']}/{m['invalid_total']} dnz={m['handover_peak_dnz_g']:.3f}g | {output_dir}",
+            flush=True,
+        )
+        return 0
+
     combat_opp = "rl" if args.opponent_model is not None else "baseline"
     scenarios = build_scenarios(combat_opponent_mode=combat_opp)
+    output_dir = (args.output_dir or DEFAULT_OUTPUT_DIR).resolve()
 
     if args.replot:
-        output_dir = args.output_dir.resolve()
         results = load_saved_results(output_dir, scenarios)
         plot_figures(output_dir, scenarios, results)
         print(f"[replot] 已基于既有实测数据重绘 PNG 与矢量 PDF：{output_dir / 'figures'}", flush=True)
@@ -1174,7 +1622,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             sess.close()
         return 0
 
-    output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     results: dict[tuple[str, str], dict[str, Any]] = {}
 

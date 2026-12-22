@@ -12,6 +12,8 @@ import torch
 
 from dogfight2.dogfight_client import dogfight_quaternion
 from dogfight2.flight_recording import REPO_ROOT, checkpoint_info, create_recording_dir
+from dogfight2.follow_simulation import DURATION_SEC, LEADER_SPEED_MPS, ROUTE
+from dogfight2.leader_pid import LEADER_ACTION_VARS, LeaderPIDController, route_reference
 from envs.JSBSim.core.catalog import Catalog as c
 from envs.JSBSim.envs.singlecombat_env import SingleCombatEnv
 
@@ -32,6 +34,35 @@ class FixedStartEnv(SingleCombatEnv):
         for sim in self.agents.values():
             sim.reload(sim.init_state.copy())
         self._tempsims.clear()
+
+
+class PresetRouteEnv(FixedStartEnv):
+    def __init__(self):
+        super().__init__(MODEL_SCENARIO)
+        self.blue = self.agents[self.enm_ids[0]]
+        self.blue_controller = LeaderPIDController(dt=1.0 / self.sim_freq)
+        self.physics_ticks = 0
+        _, heading, altitude = ROUTE[0]
+        self.blue.init_state = dict(
+            self.blue.init_state, ic_psi_true_deg=heading,
+            ic_h_sl_ft=altitude / 0.3048, ic_u_fps=LEADER_SPEED_MPS / 0.3048,
+        )
+
+    def reset_simulators(self):
+        self.physics_ticks = 0
+        self.blue_controller.reset()
+        super().reset_simulators()
+
+    def _run_physics_substep(self):
+        if self.blue.is_alive:
+            heading, altitude, heading_rate, climb_rate = route_reference(self.physics_ticks / self.sim_freq, ROUTE)
+            controls = self.blue_controller.compute(
+                self.blue, heading, altitude, LEADER_SPEED_MPS,
+                ff_heading_rate_dps=heading_rate, ff_climb_rate_mps=climb_rate,
+            )
+            self.blue.set_property_values(LEADER_ACTION_VARS, controls)
+        super()._run_physics_substep()
+        self.physics_ticks += 1
 
 
 class DualFlight:
@@ -65,6 +96,7 @@ class DualFlight:
                 "heading": sim.get_property_value(c.attitude_psi_deg) % 360.0,
                 "altitude": sim.get_property_value(c.position_h_sl_m),
                 "speed": sim.get_property_value(c.velocities_u_mps),
+                "throttle": sim.get_property_value(c.fcs_throttle_cmd_norm),
                 "alive": bool(sim.is_alive),
             })
         return {
@@ -80,13 +112,34 @@ class DualFlight:
         }
 
 
-def publish(flight, writer):
+class PresetRouteFlight(DualFlight):
+    def actions(self):
+        # 占位动作满足双机接口，蓝方舵量在物理积分前由 PID 写入。
+        return np.stack((self.controllers[0].act(self.obs[0]), (20, 20, 20, 15)))
+
+    def step(self):
+        super().step()
+        if self.env.physics_ticks >= DURATION_SEC * self.env.sim_freq:
+            self.done = True
+
+    def snapshot(self):
+        frame = super().snapshot()
+        heading, altitude, _, _ = route_reference(frame["time"], ROUTE)
+        frame["blue_target"] = {"heading": heading % 360.0, "altitude": altitude, "speed": LEADER_SPEED_MPS}
+        return frame
+
+
+def record_frame(flight, writer):
     frame = flight.snapshot()
-    flight.env.render(mode="txt", filepath=str(flight.recording))
+    flight.env.render(mode="txt", filepath=str(flight.recording), include_throttle=True)
     fields = ("heading", "altitude", "speed", "alive")
     telemetry = [plane[field] for plane in frame["aircraft"] for field in fields]
     writer.writerow([frame["time"], frame["distance"], *telemetry, frame["score"], *frame.get("pilot", ())])
-    send_frame(frame)
+    return frame
+
+
+def publish(flight, writer):
+    send_frame(record_frame(flight, writer))
 
 
 def send_frame(frame):
@@ -103,14 +156,16 @@ def run(args):
         for side, path in zip(("Red", "Blue"), model_paths)
     ]
     checkpoints = [checkpoint_info(path) for path in model_paths]
-    scenario = MODEL_SCENARIO if args.blue_model else BASELINE_SCENARIO
-    env = FixedStartEnv(scenario)
+    scenario = MODEL_SCENARIO if args.blue_model or args.blue_preset else BASELINE_SCENARIO
+    env = PresetRouteEnv() if args.blue_preset else FixedStartEnv(scenario)
     try:
-        if env.task.use_artillery or env.num_agents != len(controllers):
+        if env.task.use_artillery or env.num_agents != len(controllers) + int(args.blue_preset):
             raise ValueError("1v1 场景与所选无武器配置不匹配。")
         output = create_recording_dir(args.output_root)
-        flight = DualFlight(env, controllers, output / "flight.txt.acmi")
+        flight_type = PresetRouteFlight if args.blue_preset else DualFlight
+        flight = flight_type(env, controllers, output / "flight.txt.acmi")
         reason = "interrupted"
+        final_frame = None
         try:
             with (output / "telemetry.csv").open("x", encoding="utf-8", newline="") as stream:
                 writer = csv.writer(stream)
@@ -118,19 +173,28 @@ def run(args):
                 publish(flight, writer)
                 for _ in sys.stdin:
                     flight.step()
-                    publish(flight, writer)
+                    frame = record_frame(flight, writer)
                     if flight.done:
+                        final_frame = frame
                         break
+                    send_frame(frame)
             reason = "finished" if flight.done else "stopped"
         finally:
             summary = {
                 "scenario": scenario, "seed": SEED, "initial_state": "fixed",
                 "red_model": checkpoints[0], "blue_model": checkpoints[1] if args.blue_model else None,
-                "blue_baseline": None if args.blue_model else env.config.baseline_type,
+                "blue_baseline": getattr(env.config, "baseline_type", None) if scenario == BASELINE_SCENARIO else None,
                 "simulation_sec": round(env.current_step * env.time_interval, 8),
                 "end_reason": reason, "red_score": flight.score, "recording": flight.recording.name,
             }
+            if args.blue_preset:
+                summary["blue_preset"] = {
+                    "route": "follow_demo", "duration_sec": DURATION_SEC,
+                    "speed_mps": LEADER_SPEED_MPS, "nodes": ROUTE,
+                }
             (output / "session.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        if final_frame is not None:
+            send_frame(final_frame)
     finally:
         env.close()
 
@@ -138,7 +202,9 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("red_model", type=Path)
-    parser.add_argument("--blue-model", type=Path)
+    opponent = parser.add_mutually_exclusive_group()
+    opponent.add_argument("--blue-model", type=Path)
+    opponent.add_argument("--blue-preset", action="store_true", help="让蓝方沿预设航线飞行")
     parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
     args = parser.parse_args()
     args.output_root = args.output_root.resolve()

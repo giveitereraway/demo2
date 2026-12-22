@@ -25,6 +25,11 @@ def main():
             "times": track.times.tolist(),
             "positions": [pose.position.tolist() for pose in track.poses],
             "rotations": [pose.rotation.tolist() for pose in track.poses],
+            "throttle_samples": track.throttle_samples,
+            "is_missile": track.is_missile,
+            "removed_at": track.removed_at,
+            "is_explosion": track.is_explosion,
+            "explosion_radius": track.explosion_radius,
         }
         for track in tracks
     ] for tracks in recordings], sys.stdout, separators=(",", ":"), allow_nan=False)

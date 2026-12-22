@@ -145,6 +145,10 @@ def test_heading_live_recording_can_replay_after_stop_or_completion(tmp_path, mo
         rows = list(csv.DictReader(stream))
     track, = load_tracks(tmp_path / summary["recording"])
     assert track.times.tolist() == [float(row["time_sec"]) for row in rows] == [0.0, env.time_interval]
+    assert [sample[0] for sample in track.throttle_samples] == track.times.tolist()
+    assert [sample[1] for sample in track.throttle_samples] == pytest.approx(
+        [frames[0]["throttle"], frames[-1]["throttle"]], abs=1e-6,
+    )
     assert summary["simulation_sec"] == env.time_interval
     assert summary["end_reason"] == frames[-1]["end_reason"] == end_reason
     assert frames[-1]["recording"] == str(tmp_path / summary["recording"])

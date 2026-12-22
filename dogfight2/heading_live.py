@@ -12,6 +12,7 @@ import torch
 
 from dogfight2.dogfight_client import dogfight_quaternion
 from dogfight2.flight_recording import REPO_ROOT, checkpoint_info, create_recording_dir
+from envs.JSBSim.core.catalog import Catalog as c
 from experiments import evaluate_lowlevel_controller as heading
 
 
@@ -100,6 +101,7 @@ class HeadingFlight:
             "interval": self.env.time_interval,
             "position": [east, self.aircraft.get_geodetic()[2], north],
             "rotation": dogfight_quaternion(self.aircraft.get_rpy()).tolist(),
+            "throttle": self.aircraft.get_property_value(c.fcs_throttle_cmd_norm),
             "stage": "manual" if self.manual else heading.FIXED_SEQUENCE[self.stage_index][0],
             "target": [values["target_heading_deg"], values["target_altitude_m"], values["target_speed_mps"]],
             "current": [values["initial_heading_deg"], values["initial_altitude_m"], values["initial_speed_mps"]],
@@ -145,7 +147,7 @@ def record_flight(flight, output, model, requests):
 
 
 def record_frame(flight, recording, writer, frame):
-    flight.env.render(mode="txt", filepath=str(recording))
+    flight.env.render(mode="txt", filepath=str(recording), include_throttle=True)
     writer.writerow([frame["time"], frame["stage"], *frame["target"], *frame["current"], *frame["error"]])
     frame["recording"] = str(recording)
     return frame["time"]

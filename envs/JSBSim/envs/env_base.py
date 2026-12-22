@@ -200,7 +200,7 @@ class BaseEnv(gymnasium.Env):
         self._jsbsims.clear()
         self._tempsims.clear()
 
-    def render(self, mode="txt", filepath='./JSBSimRecording.txt.acmi', tacview=None):
+    def render(self, mode="txt", filepath='./JSBSimRecording.txt.acmi', tacview=None, *, include_throttle=False):
         """Renders the environment.
 
         The set of supported modes varies per environment. (And some
@@ -231,7 +231,7 @@ class BaseEnv(gymnasium.Env):
                 timestamp = self.current_step * self.time_interval
                 f.write(f"#{timestamp:.2f}\n")
                 for sim in self._jsbsims.values():
-                    log_msg = sim.log()
+                    log_msg = sim.log(include_throttle=True) if include_throttle else sim.log()
                     if log_msg is not None:
                         f.write(log_msg + "\n")
                 for sim in self._tempsims.values():

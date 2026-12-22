@@ -250,7 +250,7 @@ def print_flight_summary(flight_data: Dict[str, Dict[str, List]]):
 def main():
     """主函数"""
     # 数据文件路径
-    data_file = 'experiments\\results\\tacticalshoot_2A_vs_shootselfB_20260525_130151\\acmi/episode_0000.txt.acmi'
+    data_file = r'experiments\results\chapter_4\1v1\带导弹\mt_shoot_spo_igru_1e8_vs_direct_shoot_spo_igru_2e8_radar_artillery_off\E4\acmi\episode_0000.txt.acmi'
     
     print("开始解析飞行轨迹数据...")
     

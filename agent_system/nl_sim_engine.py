@@ -652,6 +652,7 @@ class NLJSBSimSession:
             "heading": float(sim.get_property_value(c.attitude_psi_deg) % 360.0),
             "altitude": float(sim.get_property_value(c.position_h_sl_m)),
             "speed": float(sim.get_property_value(c.velocities_u_mps)),
+            "throttle": float(sim.get_property_value(c.fcs_throttle_cmd_norm)),
             "vz": float(vel[2]),
             "roll_deg": round(roll_deg, 2),
             "pitch_deg": round(pitch_deg, 2),
@@ -697,8 +698,10 @@ class NLJSBSimSession:
             "end_reason": self.end_reason,
         }
 
-    def acmi_frame_text(self) -> str:
-        return f"#{self.tick / PHYSICS_HZ:.2f}\n{self.own.log()}\n{self.opponent.log()}\n"
+    def acmi_frame_text(self, *, include_throttle: bool = False) -> str:
+        own = self.own.log(include_throttle=include_throttle)
+        opponent = self.opponent.log(include_throttle=include_throttle)
+        return f"#{self.tick / PHYSICS_HZ:.2f}\n{own}\n{opponent}\n"
 
     @torch.inference_mode()
     def step(self, *, recording: str | None = None) -> dict[str, Any]:

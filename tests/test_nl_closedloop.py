@@ -331,3 +331,64 @@ def test_chapter5_closedloop_replot_3d_and_pdf(tmp_path):
     for stem in ("fig1_closedloop_trajectories", "fig2_tracking_and_handover", "fig3_closedloop_ablation"):
         assert (fig_dir / f"{stem}.png").stat().st_size > 1024
         assert (fig_dir / f"{stem}.pdf").stat().st_size > 1024
+
+
+def test_chapter5_showcase_replot_and_summary(tmp_path):
+    """验证 --showcase --replot 可独立输出单幅 3D fig1 与无毛刺三轴 fig2（PNG + 矢量 PDF）。"""
+    sc = eval2.build_showcase_scenario()
+    header = (
+        "time_sec,mode,source,guardrail,own_alt_m,own_hdg_deg,own_spd_mps,"
+        "own_roll_deg,own_pitch_deg,own_nz_g,own_east_m,own_north_m,"
+        "tgt_alt_m,tgt_hdg_deg,tgt_spd_mps,opp_alt_m,opp_hdg_deg,opp_spd_mps,"
+        "opp_east_m,opp_north_m,distance_m,ao_deg,ta_deg,hidden_norm,queue_len\n"
+    )
+    sample_rows = (
+        "0.00,autonomous,autonomous,0,6096.0,0.0,244.0,0.0,0.0,1.0,0.0,0.0,6096.0,0.0,244.0,6096.0,0.0,252.0,-50.0,1000.0,1001.0,0.0,0.0,1.0,0\n"
+        "8.00,manual,manual,0,6500.0,35.0,235.0,10.0,4.0,1.3,500.0,2000.0,6800.0,40.0,235.0,6096.0,0.0,252.0,-50.0,3000.0,1150.0,10.0,5.0,1.2,1\n"
+        "28.00,autonomous,autonomous,0,6800.0,40.0,232.0,0.0,0.0,1.0,2200.0,6500.0,6800.0,40.0,232.0,6096.0,0.0,252.0,-50.0,7500.0,2460.0,15.0,10.0,1.3,0\n"
+        "46.00,manual,manual,0,6350.0,5.0,250.0,-8.0,-3.0,1.1,2600.0,11000.0,6200.0,0.0,255.0,6096.0,0.0,252.0,-50.0,12000.0,2830.0,12.0,8.0,1.4,1\n"
+        "66.00,autonomous,autonomous,0,6200.0,0.0,254.0,0.0,0.0,1.0,2600.0,16000.0,6200.0,0.0,254.0,6096.0,0.0,252.0,-50.0,17000.0,2830.0,10.0,6.0,1.4,0\n"
+    )
+    run_dir = tmp_path / "runs" / sc.scenario_id / "full"
+    run_dir.mkdir(parents=True)
+    (run_dir / "telemetry.csv").write_text(header + sample_rows, encoding="utf-8")
+    payload = {
+        "scenario_id": sc.scenario_id,
+        "variant": "full",
+        "metrics": {
+            "survived": True, "valid_accepted": 3, "valid_total": 3,
+            "invalid_zero_disruption": 0, "invalid_total": 0,
+            "steps_auto_completed": 1, "steps_effective_pass": 2, "steps_total": 2,
+            "handover_peak_dnz_g": 1.6,
+        },
+        "step_evaluations": [
+            {
+                "step_index": 1, "description": "转向40° 8秒",
+                "start_sec": 6.0, "end_sec": 18.0, "arrival_sec": 4.0,
+                "target_summary": "航向40.0° 保持8s", "steady_summary": "向40.0°(±0.5°)",
+                "guardrail_steps": 0, "status": "自动完成达标",
+            },
+            {
+                "step_index": 2, "description": "高度6800米、转向-40° 20秒",
+                "start_sec": 28.0, "end_sec": 48.0, "arrival_sec": 7.0,
+                "target_summary": "高度6800m 航向320.0° 保持20s", "steady_summary": "高6800m(±4.0m) 向320.0°(±0.8°)",
+                "guardrail_steps": 0, "status": "主轴达标-人为切换",
+            },
+        ],
+        "injections": [
+            {"time_sec": 6.0, "label": "干预1: 右转平飞保持", "instruction": "向右转四十度稳住八秒", "accepted": True, "parse_ms": 500.0, "error": "", "expect_reject": False},
+            {"time_sec": 28.0, "label": "干预2: 爬升左转保持", "instruction": "把海拔拉到六千八百米，同时向左转四十度，到达后保持二十秒", "accepted": True, "parse_ms": 520.0, "error": "", "expect_reject": False},
+            {"time_sec": 48.0, "label": "主动恢复自主", "instruction": "恢复自主", "accepted": True, "parse_ms": 0.1, "error": "", "expect_reject": False},
+        ],
+        "handover_times": [18.0, 48.0],
+    }
+    (run_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    eval2.write_showcase_markdown_summary(tmp_path, sc, payload, actor_path=Path("actor_best.pt"), use_llm=True)
+    assert "人工干预逐步骤达标评估" in (tmp_path / "summary_table.md").read_text(encoding="utf-8")
+
+    assert eval2.main(["--showcase", "--replot", "--output-dir", str(tmp_path)]) == 0
+    fig_dir = tmp_path / "figures"
+    for stem in ("fig1_closedloop_trajectories", "fig1_2", "fig2_tracking_and_handover"):
+        assert (fig_dir / f"{stem}.png").stat().st_size > 1024
+        assert (fig_dir / f"{stem}.pdf").stat().st_size > 1024

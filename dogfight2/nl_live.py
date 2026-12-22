@@ -307,7 +307,7 @@ def run(args: argparse.Namespace) -> None:
                 csv_path.open("x", encoding="utf-8", newline="") as csv_f, \
                 jsonl_path.open("x", encoding="utf-8") as log_f:
             acmi.write("FileType=text/acmi/tacview\nFileVersion=2.1\n0,ReferenceTime=2020-04-01T00:00:00Z\n")
-            acmi.write(session.acmi_frame_text())
+            acmi.write(session.acmi_frame_text(include_throttle=True))
             writer = csv.writer(csv_f)
             writer.writerow(TELEMETRY_FIELDS)
             _write_telemetry_row(writer, last_frame)
@@ -356,7 +356,7 @@ def run(args: argparse.Namespace) -> None:
 
                 last_frame = session.step(recording=str(acmi_path))
                 last_frame["paused"] = False
-                acmi.write(session.acmi_frame_text())
+                acmi.write(session.acmi_frame_text(include_throttle=True))
                 _write_telemetry_row(writer, last_frame)
                 log_f.write(json.dumps({
                     "time": last_frame["time"],
